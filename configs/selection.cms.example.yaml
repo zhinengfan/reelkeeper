@@ -1,0 +1,20 @@
+filters:
+  year_tolerance: 1
+  area_conflict: true
+  area_whitelist: []
+  type_blacklist: ["短剧", "反转爽剧", "爽剧", "记录片"]
+
+scoring:
+  title_exact: 100          # normalize 后完全相等
+  title_prefix: 50          # 以关键词开头
+  title_contains: 20        # 包含关键词（★ 弱信号，单独不可能过 60 门槛）
+  type_match: 30            # class 命中 type_whitelist
+  area_match: 25            # vod_area 命中目标地区（auto 用匹配结果的出品国）
+  has_actor: 10             # vod_actor 非空
+  remarks_complete: 5       # vod_remarks 含「完结」
+  site_bonus: {}            # {demoalpha: 5, demobeta: 3}
+
+type_whitelist: ["韩剧", "美剧", "国产剧", "日剧", "港剧", "台剧", "电影", "动漫", "综艺"]
+
+min_score: 60               # 最高分低于此 → 报错列候选
+require_unique: true        # 最高分并列，或同名（标题精确）有多条 → 报错列候选

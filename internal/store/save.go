@@ -1,0 +1,365 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+	"time"
+
+	"github.com/zhinengfan/reelkeeper/internal/registry"
+)
+
+// CreateSaveIntent inserts one explicit save intent. The first version only
+// enables mode "on"; follow_favorite is representable but refused here so no
+// planner can start downloads from a favorite without an explicit decision.
+//
+// The active/paused scope is unique in SQLite (NULL-safe partial index), so a
+// second live intent for the same coordinate returns ErrExists.
+func (s *Store) CreateSaveIntent(ctx context.Context, intent registry.LocalSaveIntent) (registry.LocalSaveIntent, error) {
+	if intent.State == "" {
+		intent.State = registry.SaveIntentActive
+	}
+	if intent.State != registry.SaveIntentActive {
+		return registry.LocalSaveIntent{}, fmt.Errorf("create save intent tmdb=%d: new intent must be active: %w",
+			intent.TMDBID, ErrInvalidTransition)
+	}
+	if err := registry.ValidSaveIntent(&intent); err != nil {
+		return registry.LocalSaveIntent{}, err
+	}
+	if !registry.SaveModeEnabled(intent.Mode) {
+		return registry.LocalSaveIntent{}, fmt.Errorf("create save intent tmdb=%d: %w",
+			intent.TMDBID, ErrSaveModeUnsupported)
+	}
+	if intent.Revision == 0 {
+		intent.Revision = 1
+	}
+	if intent.Revision != 1 {
+		return registry.LocalSaveIntent{}, fmt.Errorf("create save intent tmdb=%d: new intent revision must be 1", intent.TMDBID)
+	}
+	now := time.Now().Unix()
+	if intent.CreatedAt == 0 {
+		intent.CreatedAt = now
+	}
+	if intent.UpdatedAt == 0 {
+		intent.UpdatedAt = now
+	}
+
+	result, err := s.db.ExecContext(ctx, `
+INSERT INTO local_save_intent (
+  tmdb_id, media_type, scope, season, episode, mode, target_quality,
+  state, revision, created_at, updated_at, canceled_at
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+		intent.TMDBID, intent.MediaType, intent.Scope, intent.Season, intent.Episode,
+		intent.Mode, intent.TargetQuality, intent.State, intent.Revision,
+		intent.CreatedAt, intent.UpdatedAt)
+	if err != nil {
+		if isConstraintViolation(err) {
+			return registry.LocalSaveIntent{}, fmt.Errorf("create save intent tmdb=%d %s: %w",
+				intent.TMDBID, intent.Scope, ErrExists)
+		}
+		return registry.LocalSaveIntent{}, fmt.Errorf("create save intent tmdb=%d: %w", intent.TMDBID, err)
+	}
+	id, err := result.LastInsertId()
+	if err != nil {
+		return registry.LocalSaveIntent{}, fmt.Errorf("create save intent tmdb=%d: last insert id: %w", intent.TMDBID, err)
+	}
+	return s.GetSaveIntent(ctx, id)
+}
+
+// GetSaveIntent returns one intent by id.
+func (s *Store) GetSaveIntent(ctx context.Context, id int64) (registry.LocalSaveIntent, error) {
+	return getSaveIntent(ctx, s.db, id)
+}
+
+func getSaveIntent(ctx context.Context, q queryer, id int64) (registry.LocalSaveIntent, error) {
+	row := q.QueryRowContext(ctx, `
+SELECT id, tmdb_id, media_type, scope, season, episode, mode, target_quality,
+       state, revision, created_at, updated_at, canceled_at
+FROM local_save_intent
+WHERE id = ?`, id)
+	var intent registry.LocalSaveIntent
+	err := row.Scan(&intent.ID, &intent.TMDBID, &intent.MediaType, &intent.Scope,
+		&intent.Season, &intent.Episode, &intent.Mode, &intent.TargetQuality,
+		&intent.State, &intent.Revision, &intent.CreatedAt, &intent.UpdatedAt,
+		&intent.CanceledAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return registry.LocalSaveIntent{}, fmt.Errorf("save intent %d: %w", id, ErrNotFound)
+	}
+	if err != nil {
+		return registry.LocalSaveIntent{}, fmt.Errorf("get save intent %d: %w", id, err)
+	}
+	return intent, nil
+}
+
+// ListSaveIntents returns intents oldest first. tmdbID 0 means every work;
+// includeCanceled includes the history a planner normally ignores.
+func (s *Store) ListSaveIntents(ctx context.Context, tmdbID int64, includeCanceled bool) ([]registry.LocalSaveIntent, error) {
+	where := `(? = 0 OR tmdb_id = ?)`
+	if !includeCanceled {
+		where += ` AND state <> 'canceled'`
+	}
+	return querySaveIntents(ctx, s.db, where, tmdbID, tmdbID)
+}
+
+// ListTitleSaveIntents reads the intents used to protect this registry title.
+// An orphaned artifact has no known media type, so keep same-ID protection.
+func (s *Store) ListTitleSaveIntents(ctx context.Context, tmdbID int64) ([]registry.LocalSaveIntent, error) {
+	return listTitleSaveIntents(ctx, s.db, tmdbID)
+}
+
+func listTitleSaveIntents(ctx context.Context, db queryer, tmdbID int64) ([]registry.LocalSaveIntent, error) {
+	return querySaveIntents(ctx, db, `tmdb_id = ? AND state <> 'canceled'
+  AND NOT EXISTS (
+    SELECT 1 FROM title t WHERE t.tmdb_id = local_save_intent.tmdb_id
+      AND t.media_type IN ('movie', 'tv') AND t.media_type <> local_save_intent.media_type
+  )`, tmdbID)
+}
+
+func querySaveIntents(ctx context.Context, db queryer, where string, args ...any) ([]registry.LocalSaveIntent, error) {
+	rows, err := db.QueryContext(ctx, `
+SELECT id, tmdb_id, media_type, scope, season, episode, mode, target_quality,
+       state, revision, created_at, updated_at, canceled_at
+FROM local_save_intent
+WHERE `+where+` ORDER BY id`, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list save intents: %w", err)
+	}
+	defer rows.Close()
+
+	var out []registry.LocalSaveIntent
+	for rows.Next() {
+		var intent registry.LocalSaveIntent
+		if err := rows.Scan(&intent.ID, &intent.TMDBID, &intent.MediaType, &intent.Scope,
+			&intent.Season, &intent.Episode, &intent.Mode, &intent.TargetQuality,
+			&intent.State, &intent.Revision, &intent.CreatedAt, &intent.UpdatedAt,
+			&intent.CanceledAt); err != nil {
+			return nil, fmt.Errorf("list save intents: scan row: %w", err)
+		}
+		out = append(out, intent)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list save intents: %w", err)
+	}
+	return out, nil
+}
+
+// WithUnprotectedSaveCoordinate holds the SQLite writer reservation across the
+// final intent check and a bounded file operation. The callback must not use
+// the Store: another connection cannot write until this transaction ends.
+func (s *Store) WithUnprotectedSaveCoordinate(ctx context.Context, tmdbID int64, season, episode int, apply func() error) error {
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// database/sql rolls back automatically when the transaction context is
+	// canceled. Keep the reservation until the filesystem operation returns.
+	return s.withUnprotectedSaveCoordinate(context.WithoutCancel(ctx), tmdbID, season, episode, func(_ *sql.Tx) error {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		return apply()
+	})
+}
+
+func (s *Store) withUnprotectedSaveCoordinate(ctx context.Context, tmdbID int64, season, episode int, apply func(*sql.Tx) error) error {
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		intents, err := listTitleSaveIntents(ctx, tx, tmdbID)
+		if err != nil {
+			return err
+		}
+		if registry.SaveIntentsCover(intents, tmdbID, season, episode) {
+			return ErrSaveIntentProtected
+		}
+		return apply(tx)
+	})
+}
+
+// PauseSaveIntent moves an active intent to paused with a revision CAS. Pausing
+// stops new work; it never touches local files.
+func (s *Store) PauseSaveIntent(ctx context.Context, id, expectedRevision int64) (registry.LocalSaveIntent, error) {
+	var out registry.LocalSaveIntent
+	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		current, err := getSaveIntent(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if !registry.ValidSaveIntentTransition(current.State, registry.SaveIntentPaused) {
+			return fmt.Errorf("pause save intent %d from %s: %w", id, current.State, ErrInvalidTransition)
+		}
+		if current.Revision != expectedRevision {
+			return fmt.Errorf("pause save intent %d revision %d (want %d): %w",
+				id, current.Revision, expectedRevision, ErrVersionConflict)
+		}
+		result, err := tx.ExecContext(ctx, `
+UPDATE local_save_intent
+SET state = ?, revision = revision + 1, updated_at = ?
+WHERE id = ? AND revision = ? AND state = ?`,
+			registry.SaveIntentPaused, time.Now().Unix(), id, expectedRevision, registry.SaveIntentActive)
+		if err != nil {
+			return fmt.Errorf("pause save intent %d: %w", id, err)
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("pause save intent %d: rows affected: %w", id, err)
+		}
+		if affected == 0 {
+			return fmt.Errorf("pause save intent %d: %w", id, ErrVersionConflict)
+		}
+		out, err = getSaveIntent(ctx, tx, id)
+		return err
+	})
+	return out, err
+}
+
+// CancelSaveIntent cancels an active or paused intent with a revision CAS.
+// Canceling stops new work; it never deletes local files.
+func (s *Store) CancelSaveIntent(ctx context.Context, id, expectedRevision int64) (registry.LocalSaveIntent, error) {
+	var out registry.LocalSaveIntent
+	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		current, err := getSaveIntent(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		if !registry.ValidSaveIntentTransition(current.State, registry.SaveIntentCanceled) {
+			return fmt.Errorf("cancel save intent %d from %s: %w", id, current.State, ErrInvalidTransition)
+		}
+		if current.Revision != expectedRevision {
+			return fmt.Errorf("cancel save intent %d revision %d (want %d): %w",
+				id, current.Revision, expectedRevision, ErrVersionConflict)
+		}
+		now := time.Now().Unix()
+		result, err := tx.ExecContext(ctx, `
+UPDATE local_save_intent
+SET state = ?, revision = revision + 1, updated_at = ?, canceled_at = ?
+WHERE id = ? AND revision = ? AND state IN (?, ?)`,
+			registry.SaveIntentCanceled, now, now, id, expectedRevision,
+			registry.SaveIntentActive, registry.SaveIntentPaused)
+		if err != nil {
+			return fmt.Errorf("cancel save intent %d: %w", id, err)
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("cancel save intent %d: rows affected: %w", id, err)
+		}
+		if affected == 0 {
+			return fmt.Errorf("cancel save intent %d: %w", id, ErrVersionConflict)
+		}
+		out, err = getSaveIntent(ctx, tx, id)
+		return err
+	})
+	return out, err
+}
+
+// AddExclusion persists one active "do not auto-save" marker. Re-adding the
+// same active coordinate is idempotent; a restored coordinate gets a new active
+// row so the history stays intact.
+func (s *Store) AddExclusion(ctx context.Context, exclusion registry.LocalSaveExclusion) (id int64, created bool, err error) {
+	if err := registry.ValidSaveExclusion(&exclusion); err != nil {
+		return 0, false, err
+	}
+	if exclusion.CreatedAt == 0 {
+		exclusion.CreatedAt = time.Now().Unix()
+	}
+	err = s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		result, err := tx.ExecContext(ctx, `
+INSERT INTO local_save_exclusion (tmdb_id, media_type, season, episode, reason, created_at, restored_at)
+VALUES (?, ?, ?, ?, ?, ?, NULL)
+ON CONFLICT DO NOTHING`,
+			exclusion.TMDBID, exclusion.MediaType, exclusion.Season, exclusion.Episode,
+			exclusion.Reason, exclusion.CreatedAt)
+		if err != nil {
+			return fmt.Errorf("add exclusion tmdb=%d: %w", exclusion.TMDBID, err)
+		}
+		affected, err := result.RowsAffected()
+		if err != nil {
+			return fmt.Errorf("add exclusion tmdb=%d: rows affected: %w", exclusion.TMDBID, err)
+		}
+		active, err := findActiveExclusion(ctx, tx, exclusion)
+		if err != nil {
+			return err
+		}
+		if active == nil {
+			return fmt.Errorf("add exclusion tmdb=%d: active row not found after insert", exclusion.TMDBID)
+		}
+		id, created = active.ID, affected > 0
+		return nil
+	})
+	return id, created, err
+}
+
+// RestoreExclusion soft-restores exactly one active marker. It returns false
+// when the row was already restored or does not exist.
+func (s *Store) RestoreExclusion(ctx context.Context, id, at int64) (bool, error) {
+	if id <= 0 {
+		return false, errors.New("restore exclusion: id is zero")
+	}
+	if at == 0 {
+		at = time.Now().Unix()
+	}
+	result, err := s.db.ExecContext(ctx, `
+UPDATE local_save_exclusion
+SET restored_at = ?
+WHERE id = ? AND restored_at IS NULL`, at, id)
+	if err != nil {
+		return false, fmt.Errorf("restore exclusion %d: %w", id, err)
+	}
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return false, fmt.Errorf("restore exclusion %d: rows affected: %w", id, err)
+	}
+	return affected > 0, nil
+}
+
+// ListExclusions returns active markers by default; includeRestored adds the
+// history. tmdbID 0 means every work.
+func (s *Store) ListExclusions(ctx context.Context, tmdbID int64, includeRestored bool) ([]registry.LocalSaveExclusion, error) {
+	query := `
+SELECT id, tmdb_id, media_type, season, episode, reason, created_at, restored_at
+FROM local_save_exclusion
+WHERE (? = 0 OR tmdb_id = ?)`
+	args := []any{tmdbID, tmdbID}
+	if !includeRestored {
+		query += `
+  AND restored_at IS NULL`
+	}
+	query += `
+ORDER BY id`
+	rows, err := s.db.QueryContext(ctx, query, args...)
+	if err != nil {
+		return nil, fmt.Errorf("list exclusions (tmdb=%d): %w", tmdbID, err)
+	}
+	defer rows.Close()
+
+	var out []registry.LocalSaveExclusion
+	for rows.Next() {
+		var exclusion registry.LocalSaveExclusion
+		if err := rows.Scan(&exclusion.ID, &exclusion.TMDBID, &exclusion.MediaType,
+			&exclusion.Season, &exclusion.Episode, &exclusion.Reason,
+			&exclusion.CreatedAt, &exclusion.RestoredAt); err != nil {
+			return nil, fmt.Errorf("list exclusions (tmdb=%d): scan row: %w", tmdbID, err)
+		}
+		out = append(out, exclusion)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("list exclusions (tmdb=%d): %w", tmdbID, err)
+	}
+	return out, nil
+}
+
+func findActiveExclusion(ctx context.Context, q queryer, exclusion registry.LocalSaveExclusion) (*registry.LocalSaveExclusion, error) {
+	row := q.QueryRowContext(ctx, `
+SELECT id, tmdb_id, media_type, season, episode, reason, created_at, restored_at
+FROM local_save_exclusion
+WHERE tmdb_id = ? AND season IS ? AND episode IS ? AND restored_at IS NULL`,
+		exclusion.TMDBID, exclusion.Season, exclusion.Episode)
+	var out registry.LocalSaveExclusion
+	err := row.Scan(&out.ID, &out.TMDBID, &out.MediaType, &out.Season, &out.Episode,
+		&out.Reason, &out.CreatedAt, &out.RestoredAt)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil, nil
+	}
+	if err != nil {
+		return nil, fmt.Errorf("read active exclusion tmdb=%d: %w", exclusion.TMDBID, err)
+	}
+	return &out, nil
+}

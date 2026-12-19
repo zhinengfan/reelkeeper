@@ -1,0 +1,8 @@
+[extend]
+useDefault = true
+
+[[rules]]
+id = "reelkeeper-credential"
+description = "ReelKeeper credential assigned a literal value"
+regex = '''(?i)\b(?:FNTV_TOKEN|FNTV_AUTHX_SALT|FNTV_AUTHX_API_KEY|TMDB_API_KEY|PROWLARR_API_KEY|QB_PASSWORD|QAS_TOKEN)["']?[ \t]*[:=][ \t]*["']?([^\s"'$`{}#<>]{4,})'''
+secretGroup = 1

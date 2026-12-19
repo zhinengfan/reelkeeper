@@ -1,0 +1,53 @@
+# 本地构建
+/rk
+/reelkeeper
+/bin/
+/dist/
+
+# 私有配置和凭据。configs 只提交示例。
+.env
+.env.*
+*.env
+/config/
+/configs/*
+!/configs/*.example.yaml
+*.local.yaml
+*.local.yml
+/compose*.yaml
+/compose*.yml
+/docker-compose*.yaml
+/docker-compose*.yml
+!/docker-compose.example.yaml
+*.pem
+*.key
+*.p12
+*.pfx
+/secrets/
+
+# 数据、下载和备份
+*.db
+*.db-*
+*.sqlite
+*.sqlite3
+*.sqlite-*
+*.sqlite3-*
+*.jsonl
+*.torrent
+*.strm
+*.bak
+*.bak-*
+.rules-backups/
+db-snapshots/
+data/
+/downloads/
+/media/
+*.log
+logs/
+
+# 本地工具
+.note/
+.openviking/
+.DS_Store
+.idea/
+.vscode/
+*.swp

@@ -1,0 +1,5 @@
+library restore mode=preview
+Preview only. Apply lifts selected markers and keeps history. No files are recreated or deleted.
+tmdb=72896 title="我家的熊孩子" scope=title unchanged marker_missing No marker in this scope
+  Expected remaining markers none
+summary: status=preview requested=1 planned=0 unchanged=1 failed=0 not_run=0

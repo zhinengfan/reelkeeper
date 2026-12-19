@@ -1,0 +1,59 @@
+# ReelKeeper 部署模板（复制成 docker-compose.yaml 再改）
+#
+# ★ 三条必须改的：
+#   1. volumes 里的媒体库路径 —— 必须是**宿主机本地路径**，不能是 CIFS
+#   2. user —— 必须能读写媒体库（用 `id 你的用户` 看 UID:GID）
+#   3. TMDB_API_KEY —— 从 https://www.themoviedb.org/settings/api 拿
+#
+# 环境变量放在同目录的 .env 里（不要提交）：
+#   TMDB_API_KEY=xxx
+#   RK_SERVE_URL=  # 可选，覆盖 ./config/sources.yaml 中的 playback.serve_url
+# 推荐持久配置 playback.serve_url 为播放器可达地址，如 http://nas.example:7570。
+# --serve-url 优先级最高，仅当前进程有效。其他 CLI 不继承服务参数。
+# episode fetch 默认写入，预览加 --dry-run。episode backfill 默认预览，写入加 --apply。
+#   FNTV_TOKEN=            # 可选，留空则只用 inotify 自动扫描
+#   PROWLARR_API_KEY=        # 可选，BT 源需要
+#   QB_USERNAME=
+#   QB_PASSWORD=
+
+services:
+  reelkeeper:
+    build: .
+    # 或者用现成镜像：image: ghcr.io/<你的>/reelkeeper:latest
+    container_name: reelkeeper
+    restart: unless-stopped
+
+    ports:
+      - "7570:7570"
+
+    # 以下分开挂载的示例适用于串流。BT 还需要下载目录，并且暂存目录与媒体库之间
+    # 必须能创建硬链接。见 docs/bt.md 的单一父目录挂载示例。
+    volumes:
+      # 媒体库：必须绑到宿主机本地文件系统（不是 SMB/CIFS）
+      - /path/to/your/media:/data/media
+      # 默认命令使用 /config，配置文件、registry.db 与 downloads 都在这里
+      - ./config:/config
+      # 额外数据目录，避免在这里放第二份 registry.db
+      - ./data:/data
+
+    environment:
+      TZ: Asia/Shanghai
+      RK_SERVE_URL: ${RK_SERVE_URL:-}
+      MIKAN_BASE: ${MIKAN_BASE:-}
+      TMDB_API_KEY: ${TMDB_API_KEY:-}
+      FNTV_TOKEN: ${FNTV_TOKEN:-}
+      FNTV_AUTHX_SALT: ${FNTV_AUTHX_SALT:-}
+      FNTV_AUTHX_API_KEY: ${FNTV_AUTHX_API_KEY:-}
+      PROWLARR_API_KEY: ${PROWLARR_API_KEY:-}
+      QB_USERNAME: ${QB_USERNAME:-}
+      QB_PASSWORD: ${QB_PASSWORD:-}
+
+    # 让容器以能读写媒体库的身份跑（用 `id` 查你自己的 UID:GID）
+    user: "1000:1000"
+
+    healthcheck:
+      test: ["CMD", "wget", "-qO-", "http://127.0.0.1:7570/health"]
+      interval: 30s
+      timeout: 3s
+      retries: 3
+      start_period: 10s

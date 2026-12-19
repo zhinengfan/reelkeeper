@@ -1,0 +1,114 @@
+# 备份、恢复与停用 ReelKeeper
+
+以下命令使用[当前配置目录](configuration.md#配置目录)。如果只是想让某部剧重新入库，见[解除撤下标记](withdraw.md#解除标记)。`rk library restore` 不恢复数据库。
+
+## 保存登记库快照
+
+先确认 `RK_CONFIG` 指向目标配置目录。容器部署时，在容器内执行 `rk` 命令，或使用 `docker compose exec reelkeeper rk`。
+
+```bash
+rk db check
+rk db snapshot --list
+```
+
+`db check` 只读检查 SQLite 完整性，包括已提交的预写日志。缺库时命令报错，不建库也不升级。检查通过仍需核对数据库版本和媒体文件。
+
+确认有足够空间后，创建快照。
+
+```bash
+rk db snapshot --json
+```
+
+检查退出码。成功时，`created.path` 指向这次生成的独立副本。把副本复制到另一处受保护的存储。`db-snapshots/` 与原库位于同一配置目录，无法防止整块磁盘损坏。
+
+快照可在服务运行时创建。`rk` 使用 SQLite 在线备份接口，检查副本完整性后才发布。不要直接复制运行中的 `registry.db`。部分提交可能还在 `registry.db-wal` 中。运行中不要移动或删除 `-wal` 和 `-shm` 文件。
+
+### 处理空间和轮换问题
+
+- 先用 `rk db snapshot --list --json` 查看时间、字节数、配额和可用空间。列表只读。创建命令可能更新源库旁的 SQLite 辅助文件。
+- 快照最多保留 3 份。已有 3 份时，最旧一份至少保留 2 小时。所有快照与临时文件共用 1 GiB 额度。已有两份各 350 MiB 的快照时，第三份 350 MiB 会超额。先另存需要长期保留的副本。
+- 使用支持目录锁、扩展属性和硬链接的 Linux 或 macOS 本地文件系统。快照目录权限为 `0700`，文件权限为 `0600`。不要往目录里放其他文件。
+- 创建时只有一个进程能持有目录锁。遇到锁竞争先等当前操作完成。若创建中断，下次创建时会核对文件身份与摘要，再恢复或清理。遇到不明文件或摘要不符时，保留现场，先确认文件归属。
+- `rk` 不会定时创建快照或自动恢复。命令失败时，不要把列表里已有的文件当成本次结果。
+
+### 直接备份到其他磁盘
+
+已安装 SQLite 命令行工具时，也可以用 `.backup` 直接生成独立副本。下例在已挂载且可写的备份目录中创建新目录。先替换示例路径。确认 `RK_CONFIG` 是目录，当前账号有权读写登记库。部分系统在打开数据库时需要创建 SQLite 辅助文件。
+
+```bash
+(
+	cd "${RK_CONFIG:?先指定配置目录}" || exit 1
+	rk db check --config . || exit 1
+	backup=$(mktemp -d /mnt/backup/reelkeeper.XXXXXXXX) || exit 1
+	sqlite3 'file:registry.db?mode=rw' ".backup '$backup/registry.db'" &&
+		rk db check --config "$backup"
+)
+```
+
+## 升级前检查来源设置
+
+如果旧版依靠内置地址或按站点名自动限流，升级前先检查 [sources.yaml](configuration.md#来源地址与限流)。保留原来的站点键，已有播放链接可能引用它。
+
+- 需要按站限流时，把[示例配置](../configs/sources.example.yaml)中的 `api_policy` 段复制到对应的 CMS 站点，取消注释。原先自动生效的严格限流参数与示例相同。
+- 使用网盘搜索时，填写 `pan[].base`。程序不再连接默认实例。
+- 使用 `source: mikan` 时，给服务设置 `MIKAN_BASE`。不用时，删除对应的发现项。
+
+## 下载登记库升级
+
+1. 停止所有 `rk serve` 进程、定时任务和写入命令。升级期间不要同时运行新旧程序。
+2. [备份登记库](#保存登记库快照)。在同一停写期间保存全部 YAML 配置、规则备份和整个 `downloads/`。单独备份媒体目录和部署凭据。`downloads/staging` 可能含有升级前的正片，不能当作缓存清空。
+3. 预留重建下载表和索引的磁盘空间。用新版本首次以可迁移方式打开登记库，例如启动已启用自动任务的服务。开启任务前核对路由和写入范围。
+4. 运行 `rk db check` 和 `rk library list`。核对下载任务和作品。出现兼容性错误时停止写入，按下节恢复同一时间点的备份。
+
+当前登记库格式为 v3。支持在事务中将本项目的 v1 或 v2 升至 v3。迁移失败会回滚。旧程序无法打开 v3。此迁移不转换旧式播放地址。
+
+- v1 升级时补齐画质、升级来源、文件选择和搜索记录等字段。旧种子不会自动获得选集权限。
+- v3 保留原任务编号、版本和授权。新任务须明确授权。已有任务的授权凭证和升级来源不可修改。无效授权仍会被拒绝。
+- 只读命令不触发升级。`download why` 和 BT 预览可读 v2、v3，遇到 v1 会退出。撤下与恢复标记的 `--apply` 可写 v2、v3，不触发升级。
+
+## 恢复登记库
+
+**恢复数据库不会撤销下载器任务或磁盘上的改动。** 先核对备份时间、媒体目录和下载器状态。回退版本时，使用升级前的程序、配置、登记库和 `downloads/`。
+
+### 1. 在临时目录验证副本
+
+在有 `rk` 的机器上操作。把 `bak` 换成已保存的独立 SQLite 副本路径。不要在原库上试恢复。
+
+```bash
+bak=/mnt/backup/reelkeeper.ABC12345/registry.db
+verify=$(mktemp -d) || exit 1
+cp "$bak" "$verify/registry.db" &&
+	rk db check --config "$verify" &&
+	rk library list --config "$verify"
+```
+
+只在检查通过且作品符合预期时继续。若当前程序读不了旧格式，先换回相应版本。有 SQLite 命令行工具时，也可记录 `title` 和 `artifact` 表的行数，供恢复后比较。
+
+### 2. 停写并保留原库
+
+1. 停止服务和所有写入进程。Compose 部署运行 `docker compose stop reelkeeper`。确认服务已停止后再操作文件。
+2. 在目标配置目录中创建一个新的归档子目录。先确认目标路径和挂载。若本应存在的原库不见了，停止操作。
+3. 把 `registry.db` 及同目录下已有的 `registry.db-wal`、`registry.db-shm` 一起移入归档目录。任何一步失败都保持停机。原位置不能残留旧辅助文件。
+4. 把验证过的独立备份复制为配置目录下的 `registry.db`。核对服务账号的读写权限。需要恢复配套数据时，先保留现有配置和 `downloads/`，再放回同一时间点的版本。
+
+### 3. 核对后启动
+
+1. 用目标版本执行 `rk db check` 和 `rk library list`。Compose 服务停机时，可在部署目录运行 `docker compose run --rm --no-deps reelkeeper db check`，同样执行 `library list`。
+2. 核对作品、任务和文件登记数量。若与备份不符，先检查配置目录和卷挂载。不要直接运行清理或修复命令。
+3. 启动服务。Compose 配置未变时运行 `docker compose start reelkeeper`。检查 `rk status`，再[验证一条旧播放链接](artifact-verify.md)并在播放器上打开。
+4. 确认恢复结果前，保留原库归档和外部备份。
+
+## 停用服务
+
+前台运行时按 `Ctrl+C`。Compose 部署在部署目录运行 `docker compose stop reelkeeper`。配置和媒体文件保留。依赖 `rk serve` 的 `.strm` 会停止播放。外部下载器的任务可能继续。
+
+若要移除容器，先备份并核对挂载。保留容器直到核对结束。下面的命令只显示挂载信息。
+
+```bash
+docker inspect "$(docker compose ps -aq reelkeeper)" --format \
+	'{{range .Mounts}}{{.Type}} {{.Name}} {{.Source}} -> {{.Destination}}{{"\n"}}{{end}}'
+```
+
+逐项对照 Compose 文件里的源目录和容器路径。媒体库、共享目录和下载目录可能由其他服务使用。不能只凭卷名前缀判断归属。
+
+确认该 Compose 项目可以整体停用后，运行 `docker compose down`。不要加 `-v`，以免删除数据卷。单独保管宿主机目录、命名卷和备份。仅在确认归属且不再需要时，逐项移除。

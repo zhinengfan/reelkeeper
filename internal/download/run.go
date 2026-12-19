@@ -1,0 +1,379 @@
+package download
+
+import (
+	"context"
+	"fmt"
+	"os"
+	"path/filepath"
+	"sort"
+	"time"
+
+	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
+	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/store"
+)
+
+func (r *Runner) RunDue(ctx context.Context, limit int) (RunReport, error) {
+	// One executor tick is one round: stamp it so every transition line of the
+	// tick shares an id. A caller that already stamped the round (`rk auto`
+	// does) keeps its id.
+	ctx, _ = rklog.EnsureRound(ctx)
+	report := RunReport{}
+	unlock, err := r.cfg.Locks.LockScheduler(ctx)
+	if err != nil {
+		return report, err
+	}
+	defer unlock()
+	policy, err := r.cfg.Policy.CurrentPolicy()
+	if err != nil {
+		return report, err
+	}
+	cfg := policy.DownloadConfig().Effective()
+	if limit <= 0 {
+		limit = cfg.MaxTasksPerRound
+	}
+	if limit > cfg.MaxTasksPerRound {
+		limit = cfg.MaxTasksPerRound
+	}
+	report.Errors = append(report.Errors, r.retrySelections(ctx)...)
+	now := r.now()
+	jobs, err := r.cfg.Store.ListJobs(ctx, store.JobFilter{ActiveOnly: true})
+	if err != nil {
+		return report, fmt.Errorf("download: list due jobs: %w", err)
+	}
+	type dueJob struct {
+		id, version int64
+		at          time.Time
+		queued      bool
+	}
+	var due []dueJob
+	for _, job := range jobs {
+		at := time.Unix(job.UpdatedAt, 0)
+		if at.After(now) {
+			at = now
+		}
+		switch job.State {
+		case registry.JobWaiting:
+			if job.NextAttemptAt == nil {
+				continue
+			}
+			at = time.Unix(*job.NextAttemptAt, 0)
+		case registry.JobDownloading:
+			attempts, err := r.cfg.Store.ListAttempts(ctx, job.ID)
+			if err != nil {
+				report.Errors = append(report.Errors, err.Error())
+				continue
+			}
+			if len(attempts) > 0 && attempts[0].StallSince != nil && attempts[0].LastSeenAt != nil {
+				at = time.Unix(*attempts[0].LastSeenAt, 0).Add(cfg.PollInterval)
+				if stall := time.Unix(*attempts[0].StallSince, 0).Add(cfg.StallAfter); stall.Before(at) {
+					at = stall
+				}
+			}
+		}
+		if !at.After(now) {
+			due = append(due, dueJob{id: job.ID, version: job.Version, at: at, queued: job.State == registry.JobQueued})
+		}
+	}
+	sort.SliceStable(due, func(i, j int) bool {
+		if due[i].at.Equal(due[j].at) {
+			return due[i].queued && !due[j].queued
+		}
+		return due[i].at.Before(due[j].at)
+	})
+	for _, candidate := range due {
+		if report.Advanced >= limit {
+			break
+		}
+		if err := ctx.Err(); err != nil {
+			return report, err
+		}
+		job, err := r.cfg.Store.GetJob(ctx, candidate.id)
+		if err != nil {
+			report.Errors = append(report.Errors, err.Error())
+			continue
+		}
+		if job.Version != candidate.version {
+			continue
+		}
+		_, step, err := r.stepJob(ctx, job, nil)
+		report.Advanced++
+		if err != nil {
+			report.Errors = append(report.Errors, fmt.Sprintf("job %d: %v", job.ID, err))
+		}
+		report.Steps = append(report.Steps, step)
+	}
+	return report, ctx.Err()
+}
+
+func (r *Runner) stepJob(ctx context.Context, job registry.DownloadJob, scope []int64) (registry.DownloadJob, JobStep, error) {
+	out, reason, err := r.advanceOne(ctx, job, scope...)
+	return out, JobStep{JobID: job.ID, From: job.State, To: out.State, Reason: reason}, err
+}
+
+func (r *Runner) resumeWaiting(ctx context.Context, job registry.DownloadJob) (registry.DownloadJob, string, error) {
+	if job.ResumeState == nil {
+		return job, "waiting", fmt.Errorf("download: waiting job has no resume_state")
+	}
+	resume := registry.JobState(*job.ResumeState)
+	if resume == registry.JobIngesting {
+		return r.advanceIngesting(ctx, job)
+	}
+	if resume == registry.JobQueued || resume == registry.JobDownloading || resume == registry.JobVerifying {
+		attempt, err := r.latestAttempt(ctx, job.ID)
+		if err != nil {
+			return job, "attempt", err
+		}
+		if _, _, err := r.authorizeAttempt(ctx, job, attempt); err != nil {
+			if resume == registry.JobQueued {
+				return r.queuedDenial(ctx, job, attempt, err)
+			}
+			return r.authorizationFailure(ctx, job, err)
+		}
+	} else if _, err := r.authorize(ctx, job); err != nil {
+		return r.authorizationFailure(ctx, job, err)
+	}
+	out, err := r.transition(ctx, job, resume, registry.JobTransition{})
+	return out, "resume", err
+}
+
+func (r *Runner) advanceOne(ctx context.Context, job registry.DownloadJob, scope ...int64) (registry.DownloadJob, string, error) {
+	switch job.State {
+	case registry.JobWaiting:
+		if job.NextAttemptAt != nil && time.Unix(*job.NextAttemptAt, 0).After(r.now()) {
+			return job, "waiting", nil
+		}
+		return r.resumeWaiting(ctx, job)
+	case registry.JobRequested:
+		if _, err := r.authorize(ctx, job); err != nil {
+			return r.authorizationFailure(ctx, job, err)
+		}
+		out, err := r.transition(ctx, job, registry.JobSearching, registry.JobTransition{})
+		return out, "searching", err
+	case registry.JobSearching:
+		return r.advanceSearching(ctx, job, scope...)
+	case registry.JobQueued:
+		return r.advanceQueued(ctx, job)
+	case registry.JobDownloading:
+		return r.advanceDownloading(ctx, job)
+	case registry.JobVerifying:
+		return r.advanceVerifying(ctx, job)
+	case registry.JobIngesting:
+		return r.advanceIngesting(ctx, job)
+	default:
+		return job, "terminal", nil
+	}
+}
+
+func (r *Runner) Recover(ctx context.Context) (RecoveryReport, error) {
+	// A recovery pass is one round for the executor; it shares the id when the
+	// caller already stamped one (the serve tick recovers then runs due in one).
+	ctx, _ = rklog.EnsureRound(ctx)
+	report := RecoveryReport{}
+	unlock, err := r.cfg.Locks.LockScheduler(ctx)
+	if err != nil {
+		return report, err
+	}
+	defer unlock()
+	report.Errors = append(report.Errors, r.retrySelections(ctx)...)
+	ingests, err := r.cfg.Store.ListIngests(ctx, store.IngestFilter{States: []registry.IngestState{
+		registry.IngestPrepared, registry.IngestPublished, registry.IngestRollingBack, registry.IngestCommitted,
+	}})
+	if err != nil {
+		return report, err
+	}
+	for _, ingest := range ingests {
+		if ingest.State == registry.IngestCommitted && ingest.CleanedAt != nil && (ingest.ScanNotifiedAt != nil || r.cfg.ScanNotifier == nil) {
+			continue
+		}
+		attempt, err := r.cfg.Store.GetAttempt(ctx, ingest.AttemptID)
+		if err != nil {
+			report.Errors = append(report.Errors, err.Error())
+			continue
+		}
+		job, err := r.cfg.Store.GetJob(ctx, attempt.JobID)
+		if err != nil {
+			report.Errors = append(report.Errors, err.Error())
+			continue
+		}
+		if _, _, err := r.recoverIngest(ctx, job, attempt, ingest); err != nil {
+			report.Errors = append(report.Errors, err.Error())
+		} else {
+			report.Ingests++
+		}
+	}
+	jobs, err := r.cfg.Store.ListJobs(ctx, store.JobFilter{ActiveOnly: true})
+	if err != nil {
+		return report, err
+	}
+	sort.SliceStable(jobs, func(i, j int) bool { return jobs[i].ID < jobs[j].ID })
+	for _, job := range jobs {
+		if job.State == registry.JobRequested || job.State == registry.JobWaiting {
+			continue
+		}
+		if job.State == registry.JobSearching {
+			resume, err := r.resumableAttempt(ctx, job)
+			if err != nil {
+				report.Errors = append(report.Errors, err.Error())
+				continue
+			}
+			if !resume {
+				continue
+			}
+			if _, err := r.transition(ctx, job, registry.JobQueued, registry.JobTransition{}); err != nil {
+				report.Errors = append(report.Errors, err.Error())
+			}
+			continue
+		}
+		if job.State == registry.JobIngesting {
+			continue
+		}
+		if job.State == registry.JobQueued {
+			a, err := r.latestAttempt(ctx, job.ID)
+			if err != nil {
+				report.Errors = append(report.Errors, err.Error())
+				continue
+			}
+			c, err := attemptCandidate(a)
+			if err != nil {
+				report.Errors = append(report.Errors, err.Error())
+				continue
+			}
+			if c.Selective && a.SubmittedAt == nil {
+				continue
+			}
+		}
+		if _, _, err := r.advanceOne(ctx, job); err != nil {
+			report.Errors = append(report.Errors, err.Error())
+		} else {
+			report.Reconciled++
+		}
+	}
+	return report, nil
+}
+
+func (r *Runner) recoverIngest(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, ingest registry.LibraryIngest) (registry.DownloadJob, string, error) {
+	switch ingest.State {
+	case registry.IngestPrepared:
+		return r.publishIngest(ctx, job, attempt, ingest)
+	case registry.IngestPublished:
+		return r.commitIngest(ctx, job, attempt, ingest)
+	case registry.IngestRollingBack, registry.IngestRolledBack:
+		return r.rollbackIngest(ctx, job, ingest)
+	case registry.IngestCommitted:
+		return r.finishCommitted(ctx, job, ingest)
+	default:
+		return job, "ingest_state", fmt.Errorf("download: recover unknown ingest state %s", ingest.State)
+	}
+}
+
+func (r *Runner) Cancel(ctx context.Context, jobID, expectedVersion int64) (registry.DownloadJob, error) {
+	unlock, err := r.cfg.Locks.LockScheduler(ctx)
+	if err != nil {
+		return registry.DownloadJob{}, err
+	}
+	defer unlock()
+	job, err := r.cfg.Store.GetJob(ctx, jobID)
+	if err != nil {
+		return registry.DownloadJob{}, err
+	}
+	if job.Version != expectedVersion {
+		return job, fmt.Errorf("cancel download job %d version %d (want %d): %w", job.ID, job.Version, expectedVersion, store.ErrVersionConflict)
+	}
+	if job.State == registry.JobCompleted {
+		return job, nil
+	}
+	attempts, err := r.cfg.Store.ListAttempts(ctx, jobID)
+	if err != nil {
+		return job, err
+	}
+	alreadyCanceled := job.State == registry.JobCanceled
+	var ingests []registry.LibraryIngest
+	if len(attempts) > 0 {
+		ingests, err = r.cfg.Store.ListIngests(ctx, store.IngestFilter{AttemptID: attempts[0].ID})
+		if err != nil {
+			return job, err
+		}
+		if !alreadyCanceled && len(ingests) > 0 && ingests[0].State == registry.IngestCommitted {
+			finished, _, err := r.finishCommitted(ctx, job, ingests[0])
+			return finished, err
+		}
+		if len(ingests) == 0 {
+			if err := r.removeUnpreparedStaging(ctx, job, attempts[0]); err != nil {
+				return job, err
+			}
+		}
+	}
+	if !alreadyCanceled {
+		job, err = r.transition(ctx, job, registry.JobCanceled, registry.JobTransition{})
+		if err != nil {
+			return job, err
+		}
+	}
+	if len(ingests) > 0 && ingests[0].State != registry.IngestRolledBack {
+		job, _, err = r.recoverIngest(ctx, job, attempts[0], ingests[0])
+		if err != nil {
+			return job, err
+		}
+	}
+	if len(attempts) > 0 && attempts[0].ExternalID != nil {
+		a := attempts[0]
+		if alreadyCanceled && (a.FailureClass == nil || *a.FailureClass != "selection_pending") {
+			return job, nil
+		}
+		c, _ := attemptCandidate(a)
+		if c.Selective {
+			if !r.matchesAttemptTarget(a) {
+				return job, ErrSelectionPending
+			}
+			if err := r.releaseSelection(ctx, *a.ExternalID); err != nil {
+				return job, fmt.Errorf("%w: %s", ErrSelectionPending, selectionReason(err))
+			}
+		}
+	}
+	return job, nil
+}
+
+// Before PrepareIngest the verified episode ledger owns the staging evidence.
+// Clean it before recording cancellation so a restarted runner can retry the
+// operation without leaving a staged file attached to a terminal job.
+func (r *Runner) removeUnpreparedStaging(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt) error {
+	if job.Season == nil || job.Episode == nil {
+		return nil
+	}
+	ledger, err := r.ledgerFor(ctx, attempt.ID, job)
+	if err != nil {
+		return err
+	}
+	if ledger.State != registry.AttemptEpisodeVerified || ledger.SourceRelPath == nil || ledger.Bytes == nil || ledger.SHA256 == nil {
+		return nil
+	}
+	rel := filepath.Join(fmt.Sprintf("job-%d-attempt-%d", job.ID, attempt.ID), filepath.Base(*ledger.SourceRelPath))
+	path := filepath.Join(r.cfg.StagingDir, rel)
+	stageDir, err := os.Lstat(filepath.Dir(path))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	if !stageDir.IsDir() || stageDir.Mode().Perm() != 0o700 {
+		return fmt.Errorf("download: refusing to remove unprepared staging outside a private directory")
+	}
+	_, dev, ino, err := regularIdentity(path)
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	path, err = sourcePathUnderRoot(r.cfg.StagingDir, rel)
+	if err != nil {
+		return err
+	}
+	if err := removeExactFile(path, dev, ino, *ledger.Bytes, *ledger.SHA256); err != nil {
+		return err
+	}
+	return libraryfile.SyncDir(filepath.Dir(path))
+}

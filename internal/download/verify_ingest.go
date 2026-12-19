@@ -1,0 +1,600 @@
+package download
+
+import (
+	"context"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
+	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
+	"github.com/zhinengfan/reelkeeper/internal/store"
+)
+
+func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob) (registry.DownloadJob, string, error) {
+	attempt, err := r.latestAttempt(ctx, job.ID)
+	if err != nil {
+		return job, "attempt", err
+	}
+	authorization, candidate, err := r.authorizeAttempt(ctx, job, attempt)
+	if err != nil {
+		return r.authorizationFailure(ctx, job, err)
+	}
+	if !r.matchesAttemptTarget(attempt) {
+		return r.waitForAttemptTarget(ctx, job)
+	}
+	ledger, err := r.ledgerFor(ctx, attempt.ID, job)
+	if err != nil {
+		return r.failStep(ctx, job, "ledger", err.Error())
+	}
+	if ledger.SourceRelPath == nil || ledger.Bytes == nil {
+		return r.failStep(ctx, job, "ledger", "selected source evidence missing")
+	}
+	handle := r.adapterHandle(*attempt.ExternalID)
+	state, found, err := r.cfg.Adapter.Inspect(ctx, handle)
+	if err != nil || !found || !exactExternalState(state, handle, r.cfg.SavePath, r.cfg.Category) || (!candidate.Selective && (!state.Complete || state.Progress < 1)) {
+		return r.failStep(ctx, job, "torrent_changed", "torrent is no longer the exact complete managed task")
+	}
+	var selected ExternalFile
+	if candidate.Selective {
+		selected, err = r.boundFile(ctx, job, attempt, state)
+		if err != nil || ledger.SourceFileIndex == nil || *ledger.SourceFileIndex != selected.Index {
+			return r.failStep(ctx, job, "invalid_torrent_file", "bound file changed")
+		}
+	} else {
+		files, err := r.cfg.Adapter.ListFiles(ctx, handle)
+		if err != nil {
+			return r.failStep(ctx, job, "files_changed", err.Error())
+		}
+		selected, err = selectEpisodeFile(files, state.SavePath, *job.Season, *job.Episode)
+		if err != nil {
+			return r.failStep(ctx, job, "invalid_torrent_file", err.Error())
+		}
+	}
+	if selected.Progress != 1 || selected.Priority <= 0 || selected.Size != *ledger.Bytes || filepath.ToSlash(selected.Name) != *ledger.SourceRelPath {
+		return r.failStep(ctx, job, "invalid_torrent_file", "selected file changed after downloading observation")
+	}
+	source, err := sourcePathUnderRoot(state.SavePath, selected.Name)
+	if err != nil {
+		return r.sourceFailure(ctx, job, err)
+	}
+	episode, err := r.cfg.Store.GetEpisode(ctx, job.TMDBID, *job.Season, *job.Episode)
+	if ctx.Err() != nil {
+		return job, "episode_metadata", ctx.Err()
+	}
+	if errors.Is(err, context.DeadlineExceeded) {
+		out, waitErr := r.wait(ctx, job, "episode_metadata", "episode lookup timed out", r.now().Add(authorization.config.PollInterval))
+		return out, "episode_metadata", waitErr
+	}
+	if err != nil {
+		return r.failStep(ctx, job, "episode_metadata", err.Error())
+	}
+	stageDir := filepath.Join(r.cfg.StagingDir, fmt.Sprintf("job-%d-attempt-%d", job.ID, attempt.ID))
+	if err := os.MkdirAll(stageDir, 0o700); err != nil {
+		return job, "staging", err
+	}
+	if job.UpgradeFrom != nil {
+		if err := r.checkPrivateUpgradeDir(stageDir); err != nil {
+			if !errors.Is(err, errUpgradeChanged) {
+				return job, "staging", err
+			}
+			return r.failStep(ctx, job, "staging", "upgrade staging directory is not private")
+		}
+	}
+	if err := os.Chmod(stageDir, 0o700); err != nil {
+		return job, "staging", err
+	}
+	mediaInfo, err := os.Stat(r.cfg.MediaRoot)
+	if err != nil {
+		return job, "staging_filesystem", err
+	}
+	stageInfo, err := os.Stat(stageDir)
+	if err != nil {
+		return job, "staging_filesystem", err
+	}
+	mediaDev, _, mediaOK := deviceInode(mediaInfo)
+	stageDev, _, stageOK := deviceInode(stageInfo)
+	if !mediaOK || !stageOK || mediaDev != stageDev {
+		return r.failStep(ctx, job, "staging_filesystem", "private staging and destination media root are on different filesystems")
+	}
+	stagePath := filepath.Join(stageDir, filepath.Base(selected.Name))
+	_, dev, ino, digest, err := copyToStaging(ctx, source, stagePath, selected.Size)
+	if errors.Is(err, os.ErrNotExist) {
+		return r.sourceFailure(ctx, job, err)
+	}
+	if err != nil {
+		return r.failStep(ctx, job, "staging", err.Error())
+	}
+	if err := r.hook(ctx, "staging", map[string]any{"job_id": job.ID, "attempt_id": attempt.ID, "path": stagePath, "dev": dev, "ino": ino, "sha256": digest}); err != nil {
+		return job, "staging", err
+	}
+	policy := verifyPolicy(authorization.config.Verify, job, episode, digest)
+	verification, err := r.cfg.Verifier.Verify(ctx, stagePath, policy)
+	if err == nil {
+		err = ValidateVerification(verification, policy)
+	}
+	ledger.MeasuredQuality = measuredQuality(verification)
+	if job.UpgradeFrom != nil && err == nil {
+		old, oldKnown := rules.QualityRank(authorization.localQuality)
+		measured, known := rules.QualityRank(ledger.MeasuredQuality)
+		target, targetKnown := rules.QualityRank(job.TargetQuality)
+		if !oldKnown || !known || !targetKnown || measured <= old || measured < target {
+			err = fmt.Errorf("%w: measured %dx%d cannot upgrade %s to %s", ErrVerification, verification.Width, verification.Height, authorization.localQuality, job.TargetQuality)
+		}
+	}
+	if err != nil {
+		if removeErr := removeExactFile(stagePath, dev, ino, selected.Size, digest); removeErr != nil {
+			return r.failStep(ctx, job, "staging_cleanup", removeErr.Error())
+		}
+		if reason := verificationRejection(verification, err, digest); reason != "" && (candidate.Manifest || job.UpgradeFrom != nil) {
+			return r.rejectFile(ctx, job, attempt, ledger.MeasuredQuality, reason, candidate.Manifest)
+		}
+		if toolUnavailable(err) {
+			out, err := r.wait(ctx, job, "verifier_unavailable", "ffmpeg or ffprobe unavailable", r.now().Add(authorization.config.PollInterval))
+			return out, "verifier_unavailable", err
+		}
+		return r.failStep(ctx, job, "verification", err.Error())
+	}
+	ledger.State = registry.AttemptEpisodeVerified
+	ledger.Bytes, ledger.SHA256 = int64Ptr(verification.Bytes), stringPtr(verification.SHA256)
+	if err := r.cfg.Store.UpsertAttemptEpisode(ctx, ledger); err != nil {
+		return job, "ledger", err
+	}
+	out, err := r.transition(ctx, job, registry.JobIngesting, registry.JobTransition{})
+	return out, "ingesting", err
+}
+
+func verifyPolicy(cfg rules.DownloadVerifyRules, job registry.DownloadJob, episode registry.Episode, digest string) VerifyPolicy {
+	expected := time.Duration(0)
+	if episode.RuntimeMinutes != nil && *episode.RuntimeMinutes > 0 {
+		expected = time.Duration(*episode.RuntimeMinutes) * time.Minute
+	}
+	return VerifyPolicy{
+		Probe: cfg.Probe, Decode: cfg.Decode, Hash: cfg.Hash,
+		EnforceQualityFloor: cfg.EnforceQualityFloor, MinWidth: cfg.MinWidth, MinHeight: cfg.MinHeight,
+		ResolutionTolerance: cfg.ResolutionTolerance, TargetQuality: job.TargetQuality,
+		MinDuration: cfg.MinDuration, ExpectedDuration: expected,
+		DurationTolerance: cfg.TMDBDurationTolerance, ExpectedSHA256: digest,
+	}
+}
+
+func (r *Runner) ledgerFor(ctx context.Context, attemptID int64, job registry.DownloadJob) (registry.DownloadAttemptEpisode, error) {
+	rows, err := r.cfg.Store.ListAttemptEpisodes(ctx, attemptID)
+	if err != nil {
+		return registry.DownloadAttemptEpisode{}, err
+	}
+	for _, row := range rows {
+		if row.Season == *job.Season && row.Episode == *job.Episode {
+			return row, nil
+		}
+	}
+	return registry.DownloadAttemptEpisode{}, fmt.Errorf("download: attempt ledger row missing: %w", store.ErrNotFound)
+}
+
+func (r *Runner) resumeIngest(ctx context.Context, job registry.DownloadJob) (registry.DownloadJob, error) {
+	if job.State != registry.JobWaiting {
+		return job, nil
+	}
+	return r.transition(ctx, job, registry.JobIngesting, registry.JobTransition{})
+}
+
+func (r *Runner) advanceIngesting(ctx context.Context, job registry.DownloadJob) (registry.DownloadJob, string, error) {
+	attempt, err := r.latestAttempt(ctx, job.ID)
+	if err != nil {
+		return job, "attempt", err
+	}
+	ingests, err := r.cfg.Store.ListIngests(ctx, store.IngestFilter{AttemptID: attempt.ID})
+	if err != nil {
+		return job, "ingest_lookup", err
+	}
+	if len(ingests) > 0 {
+		return r.recoverIngest(ctx, job, attempt, ingests[0])
+	}
+	auth, _, err := r.authorizeAttempt(ctx, job, attempt)
+	if err != nil {
+		if deniedGrant(err) {
+			if cleanErr := r.removeUnpreparedStaging(ctx, job, attempt); cleanErr != nil {
+				return job, "staging", cleanErr
+			}
+		}
+		return r.authorizationFailure(ctx, job, err)
+	}
+	if job.State == registry.JobWaiting {
+		out, err := r.resumeIngest(ctx, job)
+		return out, "resume", err
+	}
+	return r.prepareIngest(ctx, job, attempt, auth.title)
+}
+
+func (r *Runner) prepareIngest(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, title *registry.Title) (registry.DownloadJob, string, error) {
+	ledger, err := r.ledgerFor(ctx, attempt.ID, job)
+	if err != nil {
+		return r.failStep(ctx, job, "ledger", err.Error())
+	}
+	if ledger.State != registry.AttemptEpisodeVerified || ledger.SourceRelPath == nil || ledger.Bytes == nil || ledger.SHA256 == nil {
+		return r.failStep(ctx, job, "ledger", "verification evidence is incomplete")
+	}
+	stagePath := filepath.Join(r.cfg.StagingDir, fmt.Sprintf("job-%d-attempt-%d", job.ID, attempt.ID), filepath.Base(*ledger.SourceRelPath))
+	info, dev, ino, err := regularIdentity(stagePath)
+	if err != nil {
+		return r.failStep(ctx, job, "staging", err.Error())
+	}
+	if info.Size() != *ledger.Bytes {
+		return r.failStep(ctx, job, "staging", "staging size changed")
+	}
+	if err := verifyFileEvidence(stagePath, dev, ino, *ledger.Bytes, *ledger.SHA256); err != nil {
+		return r.failStep(ctx, job, "staging", err.Error())
+	}
+	finalPath, err := r.cfg.Library.ExpectedPath(title, *job.Season, *job.Episode, job.TargetQuality, filepath.Ext(*ledger.SourceRelPath))
+	if err != nil {
+		return r.failStep(ctx, job, "final_path", err.Error())
+	}
+	if !filepath.IsAbs(finalPath) || !libraryfile.WithinRoot(r.cfg.MediaRoot, finalPath) {
+		return r.failStep(ctx, job, "final_path", "final path is outside the configured media root")
+	}
+	if _, statErr := os.Lstat(finalPath); statErr == nil {
+		if job.UpgradeFrom != nil || verifyFileEvidence(finalPath, dev, ino, *ledger.Bytes, *ledger.SHA256) != nil {
+			return r.failStep(ctx, job, "destination_exists", "final path is occupied by another file")
+		}
+	} else if !os.IsNotExist(statErr) {
+		return r.failStep(ctx, job, "destination_exists", statErr.Error())
+	}
+	var oldID *int64
+	var oldPath, oldSHA, archivePath *string
+	if job.UpgradeFrom != nil {
+		archivePath = stringPtr(r.upgradeArchivePath(job, attempt.ID))
+	} else {
+		oldID, oldPath, oldSHA, err = r.oldStrmEvidence(ctx, job)
+		if err != nil {
+			return r.failStep(ctx, job, "old_strm", err.Error())
+		}
+	}
+	rootInfo, err := os.Stat(r.cfg.MediaRoot)
+	if err != nil {
+		return r.failStep(ctx, job, "media_root", err.Error())
+	}
+	rootDev, rootIno, ok := deviceInode(rootInfo)
+	if !ok {
+		return r.failStep(ctx, job, "media_root", "media root identity unavailable")
+	}
+	rootID := fmt.Sprintf("%d:%d", rootDev, rootIno)
+	format := strings.TrimPrefix(strings.ToLower(filepath.Ext(finalPath)), ".")
+	ingest, err := r.cfg.Store.PrepareIngest(ctx, registry.LibraryIngest{
+		AttemptID: attempt.ID, MediaType: job.MediaType, TMDBID: job.TMDBID,
+		Season: job.Season, Episode: job.Episode, State: registry.IngestPrepared,
+		MediaRootID: stringPtr(rootID), StagingPath: stagePath, StagedDev: int64(dev), StagedIno: int64(ino),
+		StagedSHA256: *ledger.SHA256, StagedBytes: *ledger.Bytes, Format: format,
+		FinalPath: finalPath, OldStrmArtifactID: oldID, OldStrmPath: oldPath, OldStrmSHA256: oldSHA,
+		RollbackArchivePath: archivePath,
+	})
+	if err != nil {
+		return job, "prepare_ingest", err
+	}
+	if err := r.hook(ctx, "prepared", map[string]any{"job_id": job.ID, "ingest_id": ingest.ID, "path": stagePath}); err != nil {
+		return job, "prepared", err
+	}
+	return job, "prepared", nil
+}
+
+func (r *Runner) oldStrmEvidence(ctx context.Context, job registry.DownloadJob) (*int64, *string, *string, error) {
+	artifacts, err := r.cfg.Store.ListArtifactsFiltered(ctx, store.ArtifactFilter{TMDBID: job.TMDBID, Kind: "strm"})
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	var found *registry.Artifact
+	for i := range artifacts {
+		artifact := &artifacts[i]
+		if artifact.Season != nil && artifact.Episode != nil && *artifact.Season == *job.Season && *artifact.Episode == *job.Episode && artifact.Path != nil {
+			if found != nil {
+				return nil, nil, nil, errors.New("download: multiple strm artifacts for one episode")
+			}
+			found = artifact
+		}
+	}
+	if found == nil {
+		return nil, nil, nil, nil
+	}
+	info, err := os.Lstat(*found.Path)
+	if err != nil || !info.Mode().IsRegular() || info.Mode()&os.ModeSymlink != 0 {
+		return nil, nil, nil, nil
+	}
+	digest, _, err := libraryfile.HashLocalFile(ctx, *found.Path)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+	return int64Ptr(found.ID), stringPtr(*found.Path), stringPtr(digest), nil
+}
+
+func (r *Runner) publishIngest(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, ingest registry.LibraryIngest) (registry.DownloadJob, string, error) {
+	prepared := PreparedFile{Path: ingest.FinalPath, Dev: uint64(ingest.StagedDev), Ino: uint64(ingest.StagedIno), Size: ingest.StagedBytes, SHA256: ingest.StagedSHA256}
+	_, statErr := os.Lstat(ingest.FinalPath)
+	finalExists := statErr == nil
+	if !finalExists && !os.IsNotExist(statErr) {
+		return job, "final_path", statErr
+	}
+	if !finalExists || job.UpgradeFrom != nil {
+		if err := checkIngestBytes(ingest.StagingPath, ingest); err != nil {
+			return r.ingestFailure(ctx, job, ingest, err)
+		}
+		unlock, err := r.cfg.Locks.LockLibrary(ctx)
+		if err != nil {
+			return job, "library_lock", err
+		}
+		defer unlock()
+		current, err := r.cfg.Store.GetJob(ctx, job.ID)
+		if err != nil {
+			return job, "job", err
+		}
+		if current.State == registry.JobCanceled {
+			return r.rollbackIngest(ctx, job, ingest)
+		}
+		if _, _, err := r.authorizeAttempt(ctx, current, attempt); err != nil {
+			return r.ingestFailure(ctx, job, ingest, err)
+		}
+		if job.UpgradeFrom != nil {
+			if err := r.backupUpgrade(ctx, current, ingest); err != nil {
+				return r.ingestFailure(ctx, job, ingest, err)
+			}
+		}
+	}
+	job, err := r.resumeIngest(ctx, job)
+	if err != nil {
+		return job, "resume", err
+	}
+	source := ingest.StagingPath
+	if finalExists {
+		source = ingest.FinalPath
+	}
+	file, err := r.cfg.Library.Publish(ctx, source, ingest.FinalPath, prepared)
+	if err != nil {
+		if errors.Is(err, libraryfile.ErrDestinationExists) {
+			return r.rollbackIngest(ctx, job, ingest)
+		}
+		return job, "publish", err
+	}
+	if file.Path != prepared.Path || file.Dev != prepared.Dev || file.Ino != prepared.Ino || file.Size != prepared.Size || !strings.EqualFold(file.SHA256, prepared.SHA256) {
+		return r.rollbackIngest(ctx, job, ingest)
+	}
+	published, err := r.cfg.Store.TransitionIngest(ctx, ingest.ID, ingest.Version, registry.IngestPublished, "")
+	if err != nil {
+		return job, "publish_state", err
+	}
+	if err := r.hook(ctx, "published", map[string]any{"job_id": job.ID, "ingest_id": published.ID}); err != nil {
+		return job, "published", err
+	}
+	return job, "published", nil
+}
+
+func (r *Runner) commitIngest(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, ingest registry.LibraryIngest) (registry.DownloadJob, string, error) {
+	if job.UpgradeFrom == nil {
+		if err := checkIngestBytes(ingest.FinalPath, ingest); err != nil {
+			return r.ingestFailure(ctx, job, ingest, err)
+		}
+	}
+	if err := r.hook(ctx, "transaction_b_before", map[string]any{"job_id": job.ID, "ingest_id": ingest.ID}); err != nil {
+		return job, "transaction_b_before", err
+	}
+	var unlock func()
+	var err error
+	if job.UpgradeFrom != nil {
+		unlock, err = r.cfg.Locks.LockLibrary(ctx)
+		if err != nil {
+			return job, "library_lock", err
+		}
+		old, err := r.verifyUpgradeFiles(ctx, job, ingest)
+		if err == nil {
+			err = checkLinks(old, old.FinalPath)
+		}
+		if err == nil {
+			_, _, err = r.authorizeAttempt(ctx, job, attempt)
+		}
+		if err != nil {
+			defer unlock()
+			return r.ingestFailure(ctx, job, ingest, err)
+		}
+	}
+	job, err = r.resumeIngest(ctx, job)
+	if err != nil {
+		if unlock != nil {
+			unlock()
+		}
+		return job, "resume", err
+	}
+	committed, err := r.cfg.Store.CommitDownloadIngest(ctx, ingest.ID, ingest.Version)
+	if unlock != nil {
+		unlock()
+	}
+	if errors.Is(err, store.ErrArtifactConflict) {
+		return r.rollbackIngest(ctx, job, ingest)
+	}
+	if err != nil {
+		// Commit result unknown: re-read SQLite before any replay/compensation.
+		current, readErr := r.cfg.Store.GetIngest(ctx, ingest.ID)
+		if readErr == nil && current.State == registry.IngestCommitted {
+			committed = current
+		} else {
+			return job, "commit_unknown", err
+		}
+	}
+	if err := r.hook(ctx, "transaction_b_after", map[string]any{"job_id": job.ID, "ingest_id": committed.ID}); err != nil {
+		return job, "transaction_b_after", err
+	}
+	return r.finishCommitted(ctx, job, committed)
+}
+
+func (r *Runner) finishCommitted(ctx context.Context, job registry.DownloadJob, ingest registry.LibraryIngest) (registry.DownloadJob, string, error) {
+	current, err := r.cfg.Store.GetJob(ctx, job.ID)
+	if err != nil {
+		return job, "job", err
+	}
+	current, err = r.resumeIngest(ctx, current)
+	if err != nil {
+		return job, "resume", err
+	}
+	if current.UpgradeFrom != nil && ingest.CleanedAt == nil {
+		if err := r.retireUpgrade(ctx, current, ingest); err != nil {
+			return current, "retire_upgrade", err
+		}
+	}
+	if current.State == registry.JobIngesting {
+		current, err = r.transition(ctx, current, registry.JobCompleted, registry.JobTransition{})
+		if err != nil {
+			return current, "complete_job", err
+		}
+	}
+	// Cleanup-side failures are secondary to the committed fact: the job is
+	// already recorded as Completed and the ingest is never rolled back. They
+	// are recorded (a log line plus the returned error) instead of skipping the
+	// rest of the finalization — the scan notification must not wait on staging
+	// housekeeping. CleanedAt stays nil, so the next Recover retries the cleanup.
+	// The ingest is only replaced when a mark actually lands: a failed mark
+	// returns a zero row, and overwriting the committed ingest with it would
+	// send the scan notification an empty path and mark it under id 0.
+	var tailErr error
+	if ingest.CleanedAt == nil {
+		if err := r.cleanupStaging(ingest); err != nil {
+			r.logStagingCleanupFailed(job, ingest, err)
+			tailErr = fmt.Errorf("staging cleanup: %w", err)
+		} else {
+			marked, markErr := r.cfg.Store.MarkIngestCleaned(ctx, ingest.ID, ingest.Version, r.now().Unix())
+			if markErr != nil {
+				tailErr = fmt.Errorf("mark ingest cleaned: %w", markErr)
+			} else {
+				ingest = marked
+			}
+		}
+	}
+	if ingest.ScanNotifiedAt == nil && r.cfg.ScanNotifier != nil {
+		if err := r.cfg.ScanNotifier.Notify(ctx, ingest.FinalPath); err != nil {
+			return current, "scan", joinErrors(tailErr, err)
+		}
+		ingest, err = r.cfg.Store.MarkIngestScanNotified(ctx, ingest.ID, ingest.Version, r.now().Unix())
+		if err != nil {
+			return current, "scan_state", joinErrors(tailErr, err)
+		}
+	}
+	return current, "completed", tailErr
+}
+
+// joinErrors joins the non-nil errors only. errors.Join with a single non-nil
+// argument still wraps it in a *joinError: errors.Is and errors.As walk through
+// it anyway (its Unwrap reports the members), but a direct type assertion
+// err.(T) on the original would miss — when only one failure exists, its own
+// type is what must survive. Two or more failures join as usual.
+func joinErrors(errs ...error) error {
+	var nonNil []error
+	for _, err := range errs {
+		if err != nil {
+			nonNil = append(nonNil, err)
+		}
+	}
+	switch len(nonNil) {
+	case 0:
+		return nil
+	case 1:
+		return nonNil[0]
+	default:
+		return errors.Join(nonNil...)
+	}
+}
+
+// logStagingCleanupFailed records the one cleanup failure the round cannot fix
+// by itself: staging housekeeping failed after the ingest committed. The error
+// also travels back through the step so the round report carries it.
+func (r *Runner) logStagingCleanupFailed(job registry.DownloadJob, ingest registry.LibraryIngest, err error) {
+	if r.cfg.Logger == nil {
+		return
+	}
+	r.cfg.Logger.Warn("download.staging_cleanup_failed", map[string]any{
+		"job_id":    job.ID,
+		"ingest_id": ingest.ID,
+		"error":     rklog.Redact(err.Error()),
+		"detail":    "staging not marked cleaned; the next Recover retries the cleanup",
+	})
+}
+
+func (r *Runner) cleanupStaging(ingest registry.LibraryIngest) error {
+	if _, err := os.Lstat(ingest.StagingPath); os.IsNotExist(err) {
+		return nil
+	} else if err != nil {
+		return err
+	}
+	if err := removeExactFile(ingest.StagingPath, uint64(ingest.StagedDev), uint64(ingest.StagedIno), ingest.StagedBytes, ingest.StagedSHA256); err != nil {
+		return err
+	}
+	if err := libraryfile.SyncDir(filepath.Dir(ingest.StagingPath)); err != nil {
+		// The delete completed but is not on disk yet: a persistence fact must
+		// be voiced, never swallowed.
+		return fmt.Errorf("sync staging directory after cleanup: %w", err)
+	}
+	return nil
+}
+
+func (r *Runner) rollbackIngest(ctx context.Context, job registry.DownloadJob, ingest registry.LibraryIngest) (registry.DownloadJob, string, error) {
+	reason := "ingest authorization or evidence failed"
+	if ingest.RollbackReason != nil && strings.TrimSpace(*ingest.RollbackReason) != "" {
+		reason = *ingest.RollbackReason
+	}
+	if ingest.State == registry.IngestRolledBack {
+		// Only cleanup and the job transition remain. The library path may
+		// already belong to someone else after a restart.
+		return r.finishRollback(ctx, job, ingest, reason, nil)
+	}
+	if ingest.State != registry.IngestRollingBack {
+		var err error
+		ingest, err = r.cfg.Store.RollbackIngest(ctx, ingest.ID, ingest.Version, reason)
+		if err != nil {
+			return job, "rollback_intent", err
+		}
+	}
+	if err := r.hook(ctx, "rolling_back", map[string]any{"job_id": job.ID, "ingest_id": ingest.ID}); err != nil {
+		return job, "rolling_back", err
+	}
+	// tailErr collects the secondary facts after the rollback decision lands
+	// (directory fsync, staging cleanup). The rollback itself continues — state
+	// advancement matters more than cleanup — but lost facts are reported
+	// through the return value.
+	var tailErr error
+	if _, err := os.Lstat(ingest.FinalPath); err == nil {
+		if job.UpgradeFrom != nil {
+			if valid, err := r.validUpgradePath(ingest); err != nil {
+				return job, "rollback", err
+			} else if !valid {
+				return job, "rollback", errors.New("download: refusing to roll back outside the original media root")
+			}
+		}
+		if removeErr := removeExactFile(ingest.FinalPath, uint64(ingest.StagedDev), uint64(ingest.StagedIno), ingest.StagedBytes, ingest.StagedSHA256); removeErr != nil {
+			return job, "rollback", fmt.Errorf("refusing to remove non-identical final path: %w", removeErr)
+		}
+		if err := libraryfile.SyncDir(filepath.Dir(ingest.FinalPath)); err != nil {
+			tailErr = fmt.Errorf("final path removed but directory sync failed: %w", err)
+		}
+	} else if !os.IsNotExist(err) {
+		return job, "rollback", err
+	}
+	ingest, err := r.cfg.Store.TransitionIngest(ctx, ingest.ID, ingest.Version, registry.IngestRolledBack, reason)
+	if err != nil {
+		return job, "rollback_state", err
+	}
+	return r.finishRollback(ctx, job, ingest, reason, tailErr)
+}
+
+func (r *Runner) finishRollback(ctx context.Context, job registry.DownloadJob, ingest registry.LibraryIngest, reason string, tailErr error) (registry.DownloadJob, string, error) {
+	if err := r.cleanupStaging(ingest); err != nil {
+		tailErr = joinErrors(tailErr, fmt.Errorf("staging cleanup: %w", err))
+	}
+	current, err := r.cfg.Store.GetJob(ctx, job.ID)
+	if err != nil {
+		return job, "job", joinErrors(err, tailErr)
+	}
+	if !current.State.ClosesCoordinate() {
+		out, err := r.fail(ctx, current, "ingest_rollback", reason)
+		return out, "rolled_back", joinErrors(err, tailErr)
+	}
+	return current, "rolled_back", tailErr
+}

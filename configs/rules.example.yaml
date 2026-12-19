@@ -1,0 +1,78 @@
+match:
+  auto_accept_score: 0.85      # 高于此分自动采纳，低于进待决策队列
+  weights:
+    name_exact: 1.0
+    year_exact: 0.9
+    origin_exact: 0.8
+    keyword_hit: 0.7
+
+# 从上到下只用第一条命中的规则。示例保留地区和标签优先，避免改变原有 CMS 和网盘路由。
+# 希望收藏优先时，把下方 favorited 规则整体移到第一位。只走 BT 的示例见 docs/bt.md。
+# 收藏只参与路由。用 rk library save enable 授权持续保存，或用 episode fetch 授权一次 BT 下载。
+routing:
+  - when: { origin: KR }
+    prefer: [cms, bt]
+    min_quality: 1080p
+  - when: { tags: [4K] }
+    prefer: [bt]
+    min_quality: 2160p
+  - when: { favorited: true }
+    action: download
+    prefer: [bt, pan]
+    target_quality: 2160p
+
+# 手动下载只需放行 BT 和匹配路由。持续保存还要开 auto 和下载执行器，参见 docs/bt.md。
+download:
+  auto: false                   # true 允许自动执行有效的保存计划
+  kinds: []                     # 留空关闭下载。仅启用 BT 时写 [bt]
+  poll_interval: 60s
+  stall_after: 6h
+  max_attempts: 3
+  max_tasks_per_round: 1        # 最大 2
+  external_torrent_reuse: false # 首版 true 会被明确 blocked
+  strm_policy: keep             # archive/delete 为后续验收门，首版 blocked
+  rollback_retention_days: 30   # 此值不会自动删除升级前的正片备份
+  allow_pack: false             # manual 仅手动选集，auto 也允许持续计划选集。旧值 true 仍会阻止执行
+  quality_upgrade: manual       # manual 只接受显式单集升级，auto 允许有效计划升到目标画质
+  verify:
+    probe: ffprobe
+    decode: first-frame
+    hash: sha256
+    enforce_quality_floor: true
+    min_width: 1280
+    min_height: 720
+    resolution_tolerance: 0     # 上限 25%；硬下限不因容差放宽
+    min_duration: 10m
+    tmdb_duration_tolerance: 20%
+  repair: {auto_redownload: true, grace_period: 24h}
+  limits: {max_episode_size_gb: 20, max_pack_size_gb: 100}
+  capacity: {multiplier: 1.2, headroom_gb: 20, minimum_reserve_gb: 50}
+
+lifecycle:
+  prune:
+    enabled: false               # ★ 默认关闭 = 永不自动淘汰任何内容
+    disk_guard: 0.90             # 可选：磁盘用量超此比例才考虑淘汰（enabled=true 时生效）
+    # 开启后按顺序匹配，第一个命中的规则决定处置。可自由增删改。
+    rules:
+      - name: 收藏永不删
+        when: { favorited: true }
+        action: keep
+      - name: 有观看进度保留
+        when: { watched_episodes_gte: 1 }
+        action: keep
+      - name: 从未点开 · 满 90 天
+        when: { watched_episodes: 0, older_than_days: 90 }
+        action: prune
+      - name: 弃剧 · 满 60 天
+        when: { state: Dropped, older_than_days: 60 }
+        action: prune
+    # 只对落盘产物生效；strm（CMS）与网盘挂载文件不参与
+    applies_to: [artifact_mp4]
+
+limits:
+  max_episodes_per_title: 60
+
+verify:
+  before_write: true
+  concurrency: 4
+  ttl_days: 7

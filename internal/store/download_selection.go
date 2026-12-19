@@ -1,0 +1,196 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/zhinengfan/reelkeeper/internal/registry"
+)
+
+type RejectedDownload struct {
+	Episode            int
+	JobID              int64
+	Hash, Name, Reason string
+}
+
+// Only confirmed invalid media is excluded across jobs. Policy may change.
+func (s *Store) RejectedDownloads(ctx context.Context, tmdb int64, season int) ([]RejectedDownload, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT e.episode, j.id, a.external_id, COALESCE(e.source_rel_path,''), COALESCE(e.error_class,'verification')
+FROM download_job j JOIN download_attempt a ON a.job_id=j.id
+JOIN download_attempt_episode e ON e.attempt_id=a.id
+WHERE j.tmdb_id=? AND e.season=? AND e.state='rejected' AND a.external_id IS NOT NULL`, tmdb, season)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []RejectedDownload
+	for rows.Next() {
+		var v RejectedDownload
+		if err := rows.Scan(&v.Episode, &v.JobID, &v.Hash, &v.Name, &v.Reason); err != nil {
+			return nil, err
+		}
+		out = append(out, v)
+	}
+	return out, rows.Err()
+}
+
+// Keep the original submission tag even when the submitting episode has
+// finished or been canceled. A sibling must never claim a user's torrent.
+type TorrentBinding struct {
+	JobID, AttemptID, TMDBID  int64
+	Season, Episode           int
+	JobState                  registry.JobState
+	LedgerState               string
+	Current, Submitted        bool
+	Tag, Name                 string
+	Bytes                     int64
+	Index                     *int
+	PayloadRef, PayloadSHA256 string
+}
+
+func (s *Store) TorrentBindings(ctx context.Context, t registry.DownloadTorrent) ([]TorrentBinding, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT j.id,a.id,j.tmdb_id,e.season,e.episode,j.state,e.state,
+ a.generation=j.attempt_no,a.submitted_at IS NOT NULL,COALESCE(a.tags,''),COALESCE(e.source_rel_path,''),COALESCE(e.bytes,0),e.source_file_index,
+ COALESCE(a.payload_ref,''),COALESCE(a.payload_sha256,'')
+ FROM download_attempt a
+ JOIN download_job j ON j.id=a.job_id
+ JOIN download_attempt_episode e ON e.attempt_id=a.id AND e.season=j.season AND e.episode=j.episode
+ WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND a.external_id=?
+ ORDER BY a.id`, t.DownloaderKind, t.DownloaderInstanceID, t.Infohash)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var out []TorrentBinding
+	for rows.Next() {
+		var b TorrentBinding
+		if err := rows.Scan(&b.JobID, &b.AttemptID, &b.TMDBID, &b.Season, &b.Episode, &b.JobState, &b.LedgerState, &b.Current, &b.Submitted, &b.Tag, &b.Name, &b.Bytes, &b.Index, &b.PayloadRef, &b.PayloadSHA256); err != nil {
+			return nil, err
+		}
+		out = append(out, b)
+	}
+	return out, rows.Err()
+}
+
+// SetTorrentSelection records the intended effect before the network call.
+// Recovery requires an exact readback before it can advance the next phase.
+func (s *Store) SetTorrentSelection(ctx context.Context, t registry.DownloadTorrent, phase, fingerprint string) error {
+	switch phase {
+	case "staged", "starting", "running", "stopping", "adjusting", "stopped":
+	default:
+		return fmt.Errorf("unknown selection phase %q", phase)
+	}
+	if t.SelectionState == "" || len(fingerprint) != 64 {
+		return errors.New("torrent selection requires a file fingerprint and a selective transfer")
+	}
+	res, err := s.db.ExecContext(ctx, `UPDATE download_torrent SET selection_state=?,selection_hash=?
+ WHERE id=? AND ownership!='external' AND selection_state=? AND selection_hash=?`, phase, fingerprint, t.ID, t.SelectionState, t.SelectionHash)
+	if err != nil {
+		return err
+	}
+	n, err := res.RowsAffected()
+	if err != nil {
+		return err
+	}
+	if n != 1 {
+		return ErrVersionConflict
+	}
+	return nil
+}
+
+func markSelectionPending(ctx context.Context, tx *sql.Tx, job registry.DownloadJob) error {
+	_, err := tx.ExecContext(ctx, `UPDATE download_attempt AS a SET failure_class='selection_pending'
+ WHERE a.job_id=? AND a.generation=? AND EXISTS (
+ SELECT 1 FROM download_torrent t WHERE t.downloader_kind=a.downloader_kind AND t.downloader_instance_id=a.downloader_instance_id
+ AND t.infohash=a.external_id AND t.selection_state!='')`, job.ID, job.AttemptNo)
+	return err
+}
+
+func (s *Store) PendingSelections(ctx context.Context, kind, instance string) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT external_id FROM download_attempt
+ WHERE downloader_kind=? AND downloader_instance_id=? AND failure_class='selection_pending' AND external_id IS NOT NULL
+ ORDER BY external_id`, kind, instance)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var hashes []string
+	for rows.Next() {
+		var hash string
+		if err := rows.Scan(&hash); err != nil {
+			return nil, err
+		}
+		hashes = append(hashes, hash)
+	}
+	return hashes, rows.Err()
+}
+
+func (s *Store) FinishSelection(ctx context.Context, t registry.DownloadTorrent) error {
+	_, err := s.db.ExecContext(ctx, `UPDATE download_attempt SET failure_class=NULL
+ WHERE downloader_kind=? AND downloader_instance_id=? AND external_id=? AND failure_class='selection_pending'`, t.DownloaderKind, t.DownloaderInstanceID, t.Infohash)
+	return err
+}
+
+func requireFreeBinding(ctx context.Context, tx *sql.Tx, job registry.DownloadJob, a registry.DownloadAttempt, e registry.DownloadAttemptEpisode) error {
+	var conflict int
+	err := tx.QueryRowContext(ctx, `SELECT j.id FROM download_attempt a JOIN download_job j ON j.id=a.job_id
+ JOIN download_attempt_episode e ON e.attempt_id=a.id
+ WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND a.external_id=?
+ AND (j.tmdb_id!=? OR e.season!=? OR (e.source_rel_path=? AND
+ (e.episode!=? OR (j.state NOT IN ('canceled','failed','completed') AND j.attempt_no=a.generation AND e.state!='rejected'
+ AND NOT EXISTS (SELECT 1 FROM library_ingest i WHERE j.id=? AND e.state IN ('verified','published')
+ AND i.attempt_id=a.id AND i.tmdb_id=j.tmdb_id AND i.season=e.season AND i.episode=e.episode AND i.state='rolled_back'))))) LIMIT 1`,
+		a.DownloaderKind, a.DownloaderInstanceID, a.ExternalID, job.TMDBID, e.Season, e.SourceRelPath, e.Episode, job.ID).Scan(&conflict)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("file already bound by job %d: %w", conflict, ErrExists)
+}
+
+// Reject the current binding and release it in the same transaction as the
+// transition back to search. A restart must never resume the rejected file.
+func rejectDownloadFile(ctx context.Context, tx *sql.Tx, job registry.DownloadJob, next registry.JobState, opts registry.JobTransition) error {
+	if (job.State != registry.JobVerifying && job.State != registry.JobQueued) ||
+		(next != registry.JobFailed && (next != registry.JobWaiting || opts.ResumeState != registry.JobSearching)) ||
+		opts.ErrorClass == "" || opts.AttemptNo != nil {
+		return fmt.Errorf("invalid rejection for job %d: %w", job.ID, ErrInvalidTransition)
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE download_attempt_episode SET state='rejected',error_class=?,measured_quality=?,updated_at=unixepoch()
+ WHERE attempt_id=? AND season=? AND episode=? AND state='planned' AND EXISTS (
+ SELECT 1 FROM download_attempt WHERE id=? AND generation=? AND job_id=?)`,
+		opts.ErrorClass, opts.MeasuredQuality, opts.RejectedAttempt, job.Season, job.Episode, opts.RejectedAttempt, job.AttemptNo, job.ID)
+	if err != nil {
+		return err
+	}
+	if count, err := res.RowsAffected(); err != nil {
+		return err
+	} else if count != 1 {
+		return ErrInvalidTransition
+	}
+	return nil
+}
+
+// DownloadReservations counts preallocation once per torrent and one private
+// copy per unverified episode. Pending unrelated jobs do not reserve space
+// until their transfer has been submitted.
+func (s *Store) DownloadReservations(ctx context.Context, kind, instance, hash string) (download, staging int64, err error) {
+	err = s.db.QueryRowContext(ctx, `WITH active AS (
+ SELECT a.external_id AS hash, CAST(json_extract(a.candidate_snapshot, '$.size') AS INTEGER) AS total,
+        e.bytes, a.last_downloaded, j.state, a.submitted_at IS NOT NULL OR a.submission_state='confirmed' AS started
+ FROM download_attempt a JOIN download_job j ON j.id=a.job_id AND j.attempt_no=a.generation
+ JOIN download_attempt_episode e ON e.attempt_id=a.id
+ WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND e.state='planned'
+ AND j.state NOT IN ('completed','failed','canceled')
+), reservations AS (
+ SELECT CASE WHEN max(state!='verifying') THEN max(0,max(total)-sum(min(COALESCE(bytes,total),last_downloaded))) ELSE 0 END AS remaining,
+        sum(COALESCE(bytes,total)) AS copies
+ FROM active GROUP BY hash HAVING hash=? OR max(started)
+)
+SELECT COALESCE(sum(remaining),0),COALESCE(sum(copies),0) FROM reservations`, kind, instance, hash).Scan(&download, &staging)
+	return
+}

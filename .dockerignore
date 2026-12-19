@@ -1,0 +1,8 @@
+# The build needs only the Go module and production sources.
+**
+!go.mod
+!go.sum
+!cmd/rk/**/*.go
+!internal/**/*.go
+**/*_test.go
+**/testdata/**

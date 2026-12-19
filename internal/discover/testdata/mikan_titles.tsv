@@ -1,0 +1,34 @@
+# Classic RSS title parsing samples
+# Columns are TAB-separated:
+#   raw episode title <TAB> expected work title <TAB> expected episode <TAB> expected year <TAB> expected origin
+# Episode/year 0 means "not present in this title".
+[沸班亚马制作组] 示例长片 第三季 - 03 [CR WebRip 1080p H265 Veryslow AAC][简繁内封字幕]	示例长片 第三季	3	0	JP
+[黒ネズミたち] 冰剑的魔术师将要统一世界 2 / Hyouken no Majutsushi ga Sekai wo Suberu II - 03 (Baha 1920x1080 AVC AAC MP4)	冰剑的魔术师将要统一世界 2	3	0	JP
+[ANi] FX Senshi KURUMICHAN /  FX 战士久留美 - 04 [1080P][Baha][WEB-DL][AAC AVC][CHT][MP4]	FX 战士久留美	4	0	JP
+[桜都字幕组] FX战士久留美 / FX Senshi Kurumi-chan [03][1080P][简繁内封]	FX战士久留美	3	0	JP
+[绿茶字幕组] 青之箱 第二季 / Ao no Hako S2 [03][WebRip][1080p][简日内嵌]	青之箱 第二季	3	0	JP
+[猎户压制部] 青之芦苇 第二季 / Ashi S2 [03] [1080p] [繁日内嵌] [2026年10月番]	青之芦苇 第二季	3	2026	JP
+[ANi]  黑化吧！圣女大人 第二季 - 04 [1080P][Baha][WEB-DL][AAC AVC][CHT][MP4]	黑化吧！圣女大人 第二季	4	0	JP
+【悠哈璃羽字幕社】[死神 千年血战篇 祸进谭]/ [Bleach Thousand Year Blood War][49][x264 1080p][CHT][繁体内嵌]	死神 千年血战篇 祸进谭	49	0	JP
+[沸班亚马制作组] 死神 千年血战篇-祸进谭- - 49 [CR WebRip 1080p H265 Veryslow AAC][简繁内封字幕]	死神 千年血战篇-祸进谭	49	0	JP
+[TV版] 与暗黑召唤师秘密恋爱中 - 03 [简／繁] (1080p H.264 AAC SRTx2) {ダークサモナーとデキている | I'm Dating a Dark Summoner | 黑暗召唤师在地下恋爱中}	与暗黑召唤师秘密恋爱中	3	0	JP
+[7³ACG] 黑执事 寄宿学校篇/Kuroshitsuji S04 | 01-11 [简繁字幕] BDrip 1080p x265 OPUS 2.0	黑执事 寄宿学校篇 第四季	11	0	JP
+[7³ACG] 黑执事：绿之魔女篇/Kuroshitsuji S05 | 01-13 [简繁字幕] BDrip 1080p x265 OPUS 2.0	黑执事：绿之魔女篇 第五季	13	0	JP
+[NEST] 侦探已经死了。 第二季 / 探侦はもう、死んでいる。 Season 2 / The Detective Is Already Dead Season 2 - 03v2 [CR WEB-DL 1080p AVC AAC][简日内封]	侦探已经死了。 第二季	3	0	JP
+[LoliHouse] 归还者的魔法要特别 / 重生者的魔法一定要特别 / Kikansha no Mahou wa Tokubetsu desu - 15 [WebRip 1080p HEVC-10bit AAC][简繁内封字幕](检索：第二季)	归还者的魔法要特别 第二季	15	0	JP
+[黒ネズミたち] 百妖谱·京师篇（日配版） / Fairies Album Season 3 (Japanese Dub) - 03 (ABEMA 1920x1080 AVC AAC MKV)	百妖谱·京师篇 第三季	3	0	CN
+[黒ネズミたち] 无脑魔女（日配版） / Brainless Witch (Japanese Dub) - 01 (ABEMA 1920x1080 AVC AAC MKV)	无脑魔女	1	0	CN
+[SFSub] 关于我在无意间被隔壁的天使变成废柴这件事2 / 关于邻家的天使大人不知不觉把我惯成了废人这档子事2 / Otonari no Tenshi-sama ni Itsunomanika Dame Ningen ni Sareteita Ken 2 Vol.2~3 [BDRip 1080p x264 10bit FLAC ASSx2 MKV][CHS&CHT&JPN]	关于我在无意间被隔壁的天使变成废柴这件事2	3	0	JP
+冰之城墙「氷の城壁」The Ramparts of Ice S02E04 1080p 日英双语-多国字幕	冰之城墙「氷の城壁」The Ramparts of Ice 第二季	4	0	JP
+三国志动画电影1-2.Sangokushi 1-2.1985-1986.双日语.简体+繁体+日文+英文字幕.NFLX.WEBrip.1080P.H264.2×Audio.7×Sub-ZF(附第一部V2修正字幕版)	三国志动画电影	0	1985	JP
+[DPG][假面骑士Gotchard VS 假面骑士Legend][BDrip][1080P][×265_FLAC][MKV]	假面骑士Gotchard VS 假面骑士Legend	0	0	JP
+[Skymoon-Raws] 遭到流放的转生重骑士凭借游戏知识大开无双 / Tsuihou sareta Tensei Juukishi wa Game Chishiki de Musou suru - 17 [ViuTV][WEB-DL][CHT][1080p][AVC AAC]	遭到流放的转生重骑士凭借游戏知识大开无双	17	0	JP
+[Nix-Raws] 被追放的转生重骑士用游戏知识开无双 / Tsuihou Sareta Tensei Juukishi wa Game Chishiki de Musou S01E17 [CR WEB-DL 1080p AVC AAC][简繁内封]	被追放的转生重骑士用游戏知识开无双	17	0	JP
+[绿茶字幕组] 药屋少女的呢喃 第三季 / Kusuriya no Hitorigoto [51][WebRip][1080p][繁日内嵌]	药屋少女的呢喃 第三季	51	0	JP
+[jibaketa合成&压制][TVB粤语]歌姬奏章：皇家少女乐团 / Princession Orchestra - 42 [粤语+无字幕][BD 1920x1080 x264 AAC YUE]	歌姬奏章：皇家少女乐团	42	0	JP
+[桜都字幕组] 不擅交际的未亡人雪女与诅咒戒指 / Hitozukiai ga Nigate na Miboujin no Yukionna-san to Noroi no Yubiwa [03][1080P][简繁内封]	不擅交际的未亡人雪女与诅咒戒指	3	0	JP
+[ANi]  铁旅！meet with 铁道少女 - 03 [1080P][Baha][WEB-DL][AAC AVC][CHT][MP4]	铁旅！meet with 铁道少女	3	0	JP
+[黒ネズミたち] 黑色五叶草 Season 2 / Black Clover 2nd Season - 173 (ABEMA 1920x1080 AVC AAC MKV)	黑色五叶草 Season 2	173	0	JP
+[北宇治字幕组] 学生会也有洞！ / 脑洞学生会 / 学生会也有洞！ / Seitokai ni mo Ana wa Aru! [02][无修版][WebRip][HEVC_AAC][简繁内封]	学生会也有洞！	2	0	JP
+[Nix-Raws] 新网球王子 U-17 世界杯 决赛成员选拔赛 / The Prince of Tennis II S03E04 [CR WEB-DL 1080p AVC AAC][简繁内封]	新网球王子 U-17 世界杯 决赛成员选拔赛 第三季	4	0	JP
+[Skymoon-Raws] 佐佐木与文鸟小哔 Season 2 / Sasaki and Peeps Season 2 - 03 [ViuTV][WEB-DL][CHT][1080p][AVC AAC]	佐佐木与文鸟小哔 Season 2	3	0	JP

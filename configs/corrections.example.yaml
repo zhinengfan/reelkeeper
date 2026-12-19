@@ -1,0 +1,18 @@
+corrections:
+  - pattern: "^信号$"
+    year: 2016
+    tmdb_id: 65432
+    media_type: tv
+    note: "韩剧 tvN，不是日剧/国产剧"
+    added_by: human
+    added_at: "2026-10-23"
+  - pattern: "爱的迫降|Crash Landing"
+    tmdb_id: 85552
+    note: "两种写法指向同一部"
+    added_by: human
+    added_at: "2026-10-23"
+  - pattern: "^顶楼\\s*第([一二三])季$"
+    tmdb_id: 98765
+    note: "多季拆独立条目，季号从标题提取"
+    added_by: ai
+    added_at: "2026-10-23"

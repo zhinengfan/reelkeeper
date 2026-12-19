@@ -1,0 +1,120 @@
+#   tmdb    region：出品国过滤（KR / CN / JP / US …），空 = 全球 trending
+#   douban  tag：热门 / 最新 / 美剧 / 韩剧 / 日剧 / 国产剧 / 综艺 / 纪录片
+#   bangumi tag：rank | calendar，空 = rank
+#   mikan   只认 limit（单一 Classic 番组订阅源）
+#   cms     site：下面 cms[].key（必填）；class：分类 ID 或名称（必填）
+# ★ limit：该条最多拉多少条，留空 / 0 = 20。
+discover:
+  - source: tmdb
+    region: KR
+    limit: 20
+  - source: douban
+    tag: 韩剧
+    limit: 20
+  - source: cms
+    site: demoalpha
+    class: 韩剧
+    limit: 20
+  - source: bangumi
+    tag: rank
+    limit: 20
+  # 设置 MIKAN_BASE 后才启用 Classic RSS。
+  # - source: mikan
+  #   limit: 20
+
+# .example 地址只展示格式。换成获准使用的地址后再启用对应站点。
+cms:
+  - key: demoalpha
+    name: 示例甲
+    api: https://alpha.example/api.php/provide/vod/
+    referer: https://www.alpha.example/
+    alive: false
+    # 需要按站限流时取消下面三行的注释。镜像共用该额度。
+    # api_policy:
+    #   playback: {burst: 2, refill_interval: 1s, max_in_flight: 1}
+    #   background: {burst: 1, refill_interval: 1s, max_in_flight: 1}
+  - key: demobeta
+    name: 示例乙
+    api: https://beta.example/api.php/provide/vod/at/json
+    referer: https://beta.example/
+    alive: false
+    # 仅在确认镜像与主站共享视频 ID 后启用 shared_id。
+    # endpoints:
+    #   - api: https://mirror.example/api.php/provide/vod/
+    #     referer: https://mirror.example/
+    #     shared_id: true
+
+# 搜索需填写自己的 PanSou 地址。复制还需提供可读的 rclone 绝对挂载路径。
+# 转存后云端副本会保留。不使用时保持注释。
+# pan:
+#   - key: quark
+#     provider: quark
+#     base: https://search.example
+#     mount_root: /mnt/example-drive
+
+bt:
+  - key: prowlarr
+    url: http://<prowlarr-host>:9696
+    apikey_env: PROWLARR_API_KEY        # 只写变量名，key 本身绝不落盘；在 rk 进程环境里设置
+    downloader:
+      kind: qbittorrent
+      url: http://<qbittorrent-host>:8086
+      username_env: QB_USERNAME         # RK 需要实际的账号和密码，即使 qB 允许匿名访问
+      password_env: QB_PASSWORD         # 同上：只写变量名，密码绝不落盘
+      # save_path 和 category 都要填写。让 RK 与 qB 在相同绝对路径看到同一目录。
+      # 选集前还会核对实例、哈希、分类和专属标签。容器挂载见 docs/bt.md。
+      save_path: /data/download
+      category: reelkeeper              # qB category/label；建议专用，不要复用别的分类
+# ★ save_root 是云盘侧目录，mount_subdir 是它在 rclone 挂载里的对应目录。这个映射 rk 无法
+#   自动发现，只能由你声明；每次转存后 rk 会真的读挂载，读不到就报 transfer_pending 而不是
+#   假定成功。容器部署时挂载点必须 bind 进容器，否则宿主机有挂载、rk 也读不到。
+# transfer:
+#   qas:
+#     base: http://<qas-host>:5005     # QAS 管理地址（官方默认端口 5005）
+#     token_env: QAS_TOKEN             # 只写变量名，token 本身绝不落盘（官方环境变量名）
+#     save_root: /rk                   # 云盘侧保存目录（绝对路径）
+#     mount_subdir: rk                 # 与 save_root 对应的挂载内目录；留空 = 挂载根就是网盘根
+#     task_prefix: rk                  # 本适配器内联转存任务的命名前缀
+
+# 飞牛影视（前端，唯一入口）
+fntv:
+  base: http://<fntv-host>:8005
+  tv_library_guid: ""          # 仅保留配置字段。指定扫描范围用 rk scan trigger --library
+  media_root: /path/to/your/media
+  # 仅授权完全匹配的媒体根。允许内核确认可进入的 0000 子目录，不改目录权限。
+  # Linux 新建 0000 文件仅在 umask 允许时修正为 0644。见 docs/strm-write.md
+  # strm_zero_mode_root: /path/to/your/media
+  sync_user_state: true
+
+playback:
+  # 推荐在此持久填写播放器可达地址，如 http://nas.example:7570。
+  # --serve-url > RK_SERVE_URL > playback.serve_url。其他 CLI 不继承 serve 的参数。
+  # episode fetch 默认写入，预览加 --dry-run。episode backfill 默认预览，写入加 --apply。
+  serve_url: ""
+  budget: 8s                    # 一次播放请求的总预算；到点就用已完成的候选，不等慢站
+  search_timeout: 5s            # 单个站点搜索超时
+  request_timeout: 4s           # 单次 playlist / 分片探测超时
+  cms_concurrency: 4           # CMS 搜索并发上限
+  media_concurrency: 4         # 媒体清单/首片探测并发上限（与 CMS 独立）
+  max_candidates: 12            # 一次请求最多测速多少条线路（其余不测，会写进事件）
+  # 首片采样字节上限（256 KiB），探测流量硬上限。
+  # ★ 留空 = 默认 262144；显式值必须 ≥ 1024（更小的采样无法证明响应体是媒体分片，
+  #   会让所有线路变成「未测速」，等于关掉真实测速与 min_throughput_kbps 门槛）。
+  sample_bytes: 262144          # 首片采样上限。AES-128 首片解密前只计吞吐
+  min_throughput_kbps: 0        # 实测吞吐硬门槛；0 = 不限（未测速的线路不受它影响）
+  cache_ttl: 60s                # 选线结果复用时长。0 = 不缓存。命中重新校验清单，兄弟镜像还须确认首片容器
+  failure_ttl: 60s              # 真实失败/探测失败的记忆时长；0 = 不记
+  segment_attempts: 2           # 分片抓取的尝试次数（同一个 URL 有界重试，绝不换线路）
+  positional_fallback: true     # 位置映射只在「单条目 + 线路名只声明该集」（第05-05集/全1集）时成立：
+                                # 多条目即使条目数与声明区间相等，也不证明方向/连续性（3 条可能是 3/2/1）。
+                                # vod_remarks 计数、短列表、URL 命名都不是顺序证据；日期集名与读不出的集名
+                                # 永不按位置。两个入口（/hls?tmdb=、写前 L1）共用
+  target_throughput_kbps: 2000  # 达到该吞吐即得满分（归一化用）
+  target_ttfb: 500ms            # 首字节达到该耗时即得满分（归一化用）
+  weights:                      # 三个信号的相对权重；选中的线路会把这些数字写进日志
+    throughput: 1.0
+    ttfb: 1.0
+    health: 1.0                 # 近期真实失败/探测失败的扣分
+  prefer_sites: []              # 同分时的站点偏好，例：[demoalpha, demobeta]
+  quality_keywords: ["4k", "2160p", "1080p", "蓝光"]  # 线路名/集名里的质量标记（只加分，不是实测）
+  quality_weight: 0.15          # 每个质量标记的加分（最多算两个）

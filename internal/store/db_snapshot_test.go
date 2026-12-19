@@ -1,0 +1,327 @@
+//go:build linux || darwin
+
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"slices"
+	"strings"
+	"testing"
+	"time"
+
+	"golang.org/x/sys/unix"
+)
+
+func snapshotFixture(t *testing.T) string {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err = db.Exec("PRAGMA journal_mode=WAL; PRAGMA wal_autocheckpoint=0; CREATE TABLE legacy(value); INSERT INTO legacy VALUES(42); BEGIN; INSERT INTO legacy VALUES(99)"); err != nil {
+		t.Fatal(err)
+	}
+	return dir
+}
+
+func TestRegistrySnapshotsWAL(t *testing.T) {
+	ctx := context.Background()
+	dir := snapshotFixture(t)
+	empty, err := RegistrySnapshots(ctx, dir, true)
+	if err != nil || len(empty.Snapshots) != 0 {
+		t.Fatal(empty, err)
+	}
+	if _, err = os.Stat(empty.Directory); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	var total int64
+	for i := 1; i <= 3; i++ {
+		r, err := RegistrySnapshots(ctx, dir, false)
+		if err != nil || r.Created == nil || len(r.Snapshots) != i {
+			t.Fatal(r, err)
+		}
+		total += r.Created.Bytes
+		db, err := sql.Open("sqlite", readOnlySQLiteURI(r.Created.Path, false)+"&immutable=1")
+		if err != nil {
+			t.Fatal(err)
+		}
+		var sum int
+		if err = db.QueryRow("SELECT sum(value) FROM legacy").Scan(&sum); err != nil || sum != 42 {
+			t.Fatal(sum, err)
+		}
+		db.Close()
+	}
+	if r, err := RegistrySnapshots(ctx, dir, false); err == nil || r.Created != nil {
+		t.Fatal(r, err)
+	}
+	list, err := RegistrySnapshots(ctx, dir, true)
+	if err != nil || list.UsedBytes != total || len(list.Snapshots) != 3 || list.AvailableBytes <= 0 {
+		t.Fatal(list, err)
+	}
+	if err = os.WriteFile(list.Snapshots[0].Path, []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = RegistrySnapshots(ctx, dir, false); err == nil {
+		t.Fatal("accepted modified snapshot")
+	}
+}
+
+func TestSnapshotCrashAndLock(t *testing.T) {
+	ctx := context.Background()
+	if dir := os.Getenv("RK_TEST_SNAPSHOT_CHILD"); dir != "" {
+		r, err := RegistrySnapshots(ctx, dir, false)
+		if err == nil || r.Created != nil {
+			t.Fatal("lock bypassed")
+		}
+		return
+	}
+	dir := snapshotFixture(t)
+	first, err := RegistrySnapshots(ctx, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.Open(first.Directory)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	tmp, err := os.CreateTemp(first.Directory, ".pending-")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = markSnapshot(tmp); err != nil {
+		t.Fatal(err)
+	}
+	tmp.Close()
+	child := exec.Command(os.Args[0], "-test.run=^TestSnapshotCrashAndLock$")
+	child.Env = append(os.Environ(), "RK_TEST_SNAPSHOT_CHILD="+dir)
+	if out, err := child.CombinedOutput(); err != nil {
+		t.Fatal(err, string(out))
+	}
+	if _, err = os.Stat(tmp.Name()); err != nil {
+		t.Fatal(err)
+	}
+	lock.Close()
+	if _, err = RegistrySnapshots(ctx, dir, false); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = os.Stat(tmp.Name()); !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	if err = os.WriteFile(tmp.Name(), []byte("mine"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = RegistrySnapshots(ctx, dir, false); err == nil {
+		t.Fatal("accepted unmarked file")
+	}
+	if data, err := os.ReadFile(tmp.Name()); err != nil || string(data) != "mine" {
+		t.Fatal(err)
+	}
+}
+
+func TestSnapshotBudget(t *testing.T) {
+	now := time.Now()
+	r := SnapshotReport{BudgetBytes: 100, AvailableBytes: 100, UsedBytes: 60}
+	for i := 0; i < 3; i++ {
+		r.Snapshots = append(r.Snapshots, Snapshot{Path: fmt.Sprint(i), Bytes: 20, CreatedAt: now.Add(-2 * time.Hour)})
+	}
+	_, over := r.planRotation(41, now)
+	_, protected := r.planRotation(40, now.Add(-time.Nanosecond))
+	if over == nil || protected == nil {
+		t.Fatal("budget or protection bypassed")
+	}
+	if oldest, err := r.planRotation(40, now); err != nil || oldest == nil || *oldest != r.Snapshots[0] || len(r.Snapshots) != 3 || r.UsedBytes != 60 {
+		t.Fatal(r, err)
+	}
+}
+
+func fullSnapshotDir(t *testing.T) (string, []Snapshot) {
+	t.Helper()
+	dir := t.TempDir()
+	db, err := sql.Open("sqlite", filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = db.Exec("CREATE TABLE broken(value); INSERT INTO broken VALUES(42)"); err != nil {
+		t.Fatal(err)
+	}
+	if err = db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	for i := 0; i < 3; i++ {
+		r, err := RegistrySnapshots(ctx, dir, false)
+		if err != nil {
+			t.Fatal(err)
+		}
+		path := r.Created.Path
+		info, err := os.Stat(path)
+		if err != nil {
+			t.Fatal(err)
+		}
+		id, tail, _ := strings.Cut(info.Name(), "-")
+		_, sum, _ := strings.Cut(tail, "-")
+		suffix := fmt.Sprintf("%d-%s", time.Now().Add(time.Duration(i-6)*time.Hour).UnixNano(), sum)
+		if err = unix.Setxattr(path, ownerKey, []byte(identity(info, id)+"-"+suffix), unix.XATTR_REPLACE); err != nil {
+			t.Fatal(err)
+		}
+		if err = os.Rename(path, filepath.Join(r.Directory, id+"-"+suffix)); err != nil {
+			t.Fatal(err)
+		}
+	}
+	r, err := RegistrySnapshots(ctx, dir, true)
+	if err != nil || len(r.Snapshots) != 3 {
+		t.Fatal(r, err)
+	}
+	return dir, r.Snapshots
+}
+
+func TestSnapshotCorruptSourcePreservesAllCopies(t *testing.T) {
+	dir, old := fullSnapshotDir(t)
+	bad := filepath.Join(dir, "registry.db")
+	file, err := os.OpenFile(bad, os.O_WRONLY, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = file.WriteAt([]byte{0}, 4096); err != nil {
+		t.Fatal(err)
+	}
+	file.Close()
+	if _, err = RegistrySnapshots(context.Background(), dir, false); err == nil {
+		t.Fatal("corrupt source accepted")
+	}
+	list, err := RegistrySnapshots(context.Background(), dir, true)
+	if err != nil || !slices.Equal(list.Snapshots, old) {
+		t.Fatal("lost a previous snapshot", list, err)
+	}
+}
+
+func TestSnapshotSealedInterruption(t *testing.T) {
+	for _, stage := range []string{"before link", "after link", "damaged", "different inode"} {
+		t.Run(stage, func(t *testing.T) {
+			dir := snapshotFixture(t)
+			run := func(list bool) (SnapshotReport, error) { return RegistrySnapshots(context.Background(), dir, list) }
+			first, err := run(false)
+			if err != nil {
+				t.Fatal(err)
+			}
+			final := first.Created.Path
+			id, _, _ := strings.Cut(filepath.Base(final), "-")
+			pending := filepath.Join(first.Directory, ".pending-"+id)
+			if stage == "after link" {
+				err = os.Link(final, pending)
+			} else {
+				err = os.Rename(final, pending)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			switch stage {
+			case "damaged", "different inode":
+				target := pending
+				if stage == "different inode" {
+					target = final
+				}
+				if err = os.WriteFile(target, []byte("mine"), 0600); err != nil {
+					t.Fatal(err)
+				}
+				for _, list := range []bool{true, false} {
+					if _, err = run(list); err == nil {
+						t.Fatal("accepted invalid pending snapshot")
+					}
+					if data, err := os.ReadFile(target); err != nil || string(data) != "mine" {
+						t.Fatal(err)
+					}
+					if _, err = os.Stat(pending); err != nil {
+						t.Fatal(err)
+					}
+				}
+				return
+			}
+			published := 0
+			if stage == "after link" {
+				published = 1
+			}
+			listed, err := run(true)
+			if err != nil || len(listed.Snapshots) != published || listed.UsedBytes != first.Created.Bytes {
+				t.Fatal(listed, err)
+			}
+			if _, err = os.Stat(pending); err != nil {
+				t.Fatal(err)
+			}
+			retry, err := run(false)
+			if err != nil || retry.Created == nil || retry.Created.Path == final || len(retry.Snapshots) != published+1 || retry.UsedBytes != int64(published)*first.Created.Bytes+retry.Created.Bytes {
+				t.Fatal(retry, err)
+			}
+			if _, err = os.Stat(pending); !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if published == 1 && retry.Snapshots[0] != *first.Created {
+				t.Fatal("published snapshot changed")
+			}
+		})
+	}
+}
+
+func TestSnapshotRotationInterruption(t *testing.T) {
+	for _, published := range []bool{false, true} {
+		t.Run(fmt.Sprintf("published=%t", published), func(t *testing.T) {
+			dir, old := fullSnapshotDir(t)
+			run := func(list bool) (SnapshotReport, error) { return RegistrySnapshots(context.Background(), dir, list) }
+			staged := filepath.Join(filepath.Dir(old[0].Path), ".rotating-"+filepath.Base(old[0].Path)+".tmp")
+			wantBytes := 3 * old[0].Bytes
+			if published {
+				wantBytes += old[0].Bytes
+				if err := os.Link(old[0].Path, filepath.Join(dir, "saved")); err != nil {
+					t.Fatal(err)
+				}
+				r, err := run(false)
+				if err != nil || len(r.Snapshots) != 3 || !slices.Equal(r.Snapshots[:2], old[1:]) {
+					t.Fatal(r, err)
+				}
+				if err = os.Rename(filepath.Join(dir, "saved"), staged); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Rename(old[0].Path, staged); err != nil {
+				t.Fatal(err)
+			}
+			r, err := run(true)
+			if err != nil || len(r.Snapshots) != 3 || r.UsedBytes != wantBytes {
+				t.Fatal(r, err)
+			}
+			if _, err = os.Stat(staged); err != nil {
+				t.Fatal(err)
+			}
+			if !published {
+				if err = os.WriteFile(filepath.Join(dir, "registry.db"), make([]byte, 4096), 0600); err != nil {
+					t.Fatal(err)
+				}
+				if _, err = run(false); err == nil {
+					t.Fatal("corrupt source accepted")
+				}
+				r, err = run(true)
+				if err != nil || !slices.Equal(r.Snapshots, old) {
+					t.Fatal(r, err)
+				}
+			} else {
+				r, err = run(false)
+				if err != nil || len(r.Snapshots) != 3 || r.Created == nil {
+					t.Fatal(r, err)
+				}
+			}
+			if _, err = os.Stat(staged); !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+		})
+	}
+}

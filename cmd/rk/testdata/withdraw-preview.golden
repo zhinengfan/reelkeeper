@@ -1,0 +1,6 @@
+library withdraw mode=preview
+Preview only. Apply deletes approved .strm files and removes stale records. MP4 files, favorites and progress are protected.
+tmdb=72896 title="我家的熊孩子" scope=title planned Would add withdrawal marker
+  1.1 delete-file planned artifact=1 S01E01 <config>/media/tv/我家的熊孩子/我家的熊孩子 S01E01.strm (57 B) Trusted .strm matches its record
+  1.d1 remove-directory planned <config>/media/tv/我家的熊孩子 Remove directory only if these deletions leave it empty
+summary: status=preview requested=1 planned=1 unchanged=0 failed=0 not_run=0 planned_items=1 planned_bytes=57 protected=0

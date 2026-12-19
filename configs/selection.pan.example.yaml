@@ -1,0 +1,32 @@
+filters:
+  year_tolerance: 0
+  area_whitelist: []
+  type_blacklist: []
+  require_title: true
+  season_strict: false
+  attrs:
+    - field: title
+      not_match: 短剧|竖屏|小程序剧|抖音合集|快手短剧
+      reason: short-form or vertical video title
+
+scoring:
+  title_exact: 100
+  title_prefix: 50
+  title_contains: 20
+  type_match: 0
+  area_match: 0
+  has_actor: 0
+  remarks_complete: 0
+  site_bonus: {}
+  attrs:
+    - { field: "attrs.resolution", match: "^2160p$", score: 60, note: "2160p/4K" }
+    - { field: "attrs.resolution", match: "^1080p$", score: 40, note: "1080p" }
+    - { field: "attrs.resolution", match: "^720p$",  score: 20, note: "720p" }
+    - { field: "attrs.source", match: "^plugin:", score: 20, note: "PanSou plugin" }
+    - { field: "attrs.source", match: "^tg:",     score: 5,  note: "Telegram channel" }
+    - { field: "attrs.password", match: ".", score: 5, note: "extraction code provided" }
+
+type_whitelist: []
+
+min_score: 20
+require_unique: false

@@ -1,0 +1,42 @@
+Preview files, sizes and protections for --title or --tmdb-ids. Use a numeric TMDB ID for ambiguous names.
+The default media root is fntv.media_root in sources.yaml. Omit --stored-root when paths already match.
+
+Save a private plan with --plan-out and inspect it with --plan. Plans can contain signed URLs.
+--apply executes immediately using the saved targets, notes and roots when a plan is supplied.
+The marker blocks future additions. Each approved .strm is checked again before deletion.
+MP4 files, favorites and watch progress stay intact. Use rk library restore to lift a marker.
+
+Invalid input rejects the batch (exit 2). Local failures allow other safe targets to proceed.
+Root changes or registry failures stop the batch. Failures exit 1 without rollback.
+
+Usage:
+  rk library withdraw [flags]
+
+Examples:
+  rk library withdraw --tmdb-ids 72896,12345
+  rk library withdraw --tmdb-ids 72896,12345 --apply
+  rk library withdraw --title 72896 --season 1 --episode 3
+  rk library withdraw --title 72896 --plan-out withdraw.json
+  rk library withdraw --plan withdraw.json
+  rk library withdraw --plan withdraw.json --apply
+  rk library withdraw --list
+
+Flags:
+      --apply                Apply immediately (default preview)
+      --episode string       Positive decimal episode number (requires --season)
+  -h, --help                 help for withdraw
+      --list                 List active markers, optionally by --title. For history use rk library show --title <title> --history
+      --media-root string    Local media root (defaults to fntv.media_root in sources.yaml)
+      --media-type string    Registered type for --title (tv or movie)
+      --note string          Withdrawal note
+      --plan string          Inspect a saved plan or execute it with --apply
+      --plan-out string      Save a new preview plan (0600, no overwrite)
+      --season string        Positive decimal season number (requires --episode)
+      --stored-root string   Replace this registry path prefix with the local media root
+      --title string         TMDB ID or exact, unique Chinese or English title
+      --tmdb-ids string      Comma-separated positive decimal IDs, processed once each in input order
+
+Global Flags:
+      --config string      Config file or directory (default RK_CONFIG, then /var/lib/reelkeeper)
+      --json               Print JSON for scripts
+      --log-level string   Log level: debug, info, warn, or error (default "info")

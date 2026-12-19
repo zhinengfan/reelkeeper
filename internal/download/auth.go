@@ -1,0 +1,265 @@
+package download
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"strings"
+	"time"
+
+	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
+	"github.com/zhinengfan/reelkeeper/internal/store"
+)
+
+type AuthGrant struct {
+	Kind                     registry.JobAuthorization
+	IntentID, IntentRevision int64
+	ExplicitUpgrade          string
+}
+
+type jobAuthorization struct {
+	grant        AuthGrant
+	title        *registry.Title
+	config       rules.DownloadRules
+	decision     rules.RouteDecision
+	localQuality string
+}
+
+func (r *Runner) route(ctx context.Context, policy rules.DownloadPolicy, title *registry.Title, grant AuthGrant) (jobAuthorization, error) {
+	mode := rules.RouteAuto
+	if grant.Kind == registry.JobAuthorizationManual {
+		mode = rules.RouteManual
+	}
+	favorite, err := r.cfg.Store.IsFavorited(ctx, title.TMDBID)
+	if err != nil {
+		return jobAuthorization{}, err
+	}
+	return jobAuthorization{grant: grant, title: title, config: policy.DownloadConfig().Effective(), decision: policy.RouteFor(title, favorite, mode)}, nil
+}
+
+type gateInput struct {
+	coord           coordinate
+	target          string
+	expectedUpgrade *int64
+	now             time.Time
+	episode         *registry.Episode
+	intent          *registry.LocalSaveIntent
+	active          bool
+}
+
+type gateDecision struct {
+	quality, localQuality, skip, detail  string
+	blocked, upgradeAllowed, unsupported bool
+	upgrade                              *int64
+	missing                              *registry.Artifact
+}
+
+func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gateInput) (gateDecision, error) {
+	grant, cfg, route := auth.grant, auth.config, auth.decision
+	manual := grant.Kind == registry.JobAuthorizationManual
+	planning := !in.now.IsZero()
+	q := strings.TrimSpace(in.target)
+	if planning && manual {
+		q = grant.ExplicitUpgrade
+	}
+	if planning && q == "" {
+		q = strings.TrimSpace(route.TargetQuality)
+	}
+	if planning && q == "" {
+		q = strings.TrimSpace(route.MinQuality)
+	}
+	result := gateDecision{quality: q, blocked: true}
+	deny := func(reason string) (gateDecision, error) { result.skip = reason; return result, nil }
+
+	if reason := unsupportedPolicyReason(cfg); reason != "" {
+		result.detail = route.Denial
+		result.unsupported = true
+		return deny(reason)
+	}
+	if !manual && !cfg.Auto || !strings.EqualFold(route.Action, rules.ActionDownload) || !route.Download || !route.Allows(rules.SourceKindBT) {
+		result.detail = route.Denial
+		return deny("route_permission")
+	}
+	if q == "" {
+		return deny("quality_unspecified")
+	}
+	if ok, _ := rules.MeetsQualityFloor(q, route.MinQuality); !ok {
+		return deny("below_min_quality")
+	}
+	result.blocked = false
+	if !manual {
+		i := in.intent
+		if i == nil || i.ID != grant.IntentID || i.Revision != grant.IntentRevision {
+			return deny("intent_stale")
+		}
+		if !registry.SaveIntentProtecting(i) {
+			result.detail = i.State + "/" + i.Mode
+			return deny("intent_not_active_on")
+		}
+	}
+	result.upgradeAllowed = manual && grant.ExplicitUpgrade != "" || !manual && cfg.QualityUpgrade == rules.UpgradeAuto
+	coord := in.coord
+	if reason, err := r.blockedByRegistry(ctx, auth.title, coord); err != nil || reason != "" {
+		result.skip = reason
+		return result, err
+	}
+	if planning {
+		if in.episode == nil {
+			row, err := r.cfg.Store.GetEpisode(ctx, auth.title.TMDBID, coord.season, coord.episode)
+			if errors.Is(err, store.ErrNotFound) {
+				return deny("episode_unregistered")
+			}
+			if err != nil {
+				return result, err
+			}
+			in.episode = &row
+		}
+		if !episodeAired(*in.episode, in.now) {
+			return deny("episode_unaired_or_unknown")
+		}
+	}
+	if in.active {
+		return deny("active_job")
+	}
+	local, missing, err := r.localArtifactState(ctx, auth.title, coord)
+	if err != nil {
+		return result, err
+	}
+	upgrade := in.expectedUpgrade != nil
+	if planning {
+		upgrade = result.upgradeAllowed && (manual || local)
+	}
+	if upgrade {
+		if !local {
+			return deny("local_missing")
+		}
+		if !manual && cfg.QualityUpgrade != rules.UpgradeAuto {
+			return deny("upgrade_disabled")
+		}
+		result.upgrade, result.localQuality, result.skip, err = r.upgradeSource(ctx, auth.title, coord, q)
+		if err == nil && result.skip == "" && (result.upgrade == nil || !planning && *result.upgrade != *in.expectedUpgrade) {
+			return deny("upgrade_source_changed")
+		}
+		return result, err
+	}
+	if local {
+		return deny("local_present")
+	}
+	if !manual && missing != nil {
+		result.missing = missing
+		if !cfg.Repair.AutoRedownload {
+			return deny("repair_disabled")
+		}
+		if planning && (missing.WrittenAt == nil || *missing.WrittenAt == 0 || in.now.Unix()-*missing.WrittenAt < int64(cfg.Repair.GracePeriod/time.Second)) {
+			return deny("repair_grace")
+		}
+	}
+	return result, nil
+}
+
+func (r *Runner) authorize(ctx context.Context, expected registry.DownloadJob) (jobAuthorization, error) {
+	var denied jobAuthorization
+	job, err := r.cfg.Store.GetJob(ctx, expected.ID)
+	if err != nil {
+		return denied, err
+	}
+	if job.Version != expected.Version || job.State != expected.State {
+		return denied, store.ErrVersionConflict
+	}
+	if job.State.ClosesCoordinate() || !job.ValidGrant() {
+		return denied, fmt.Errorf("%w: inactive job or invalid grant", ErrAuthorization)
+	}
+	if job.Season == nil || job.Episode == nil {
+		return denied, ErrUnsupported
+	}
+	in := gateInput{coord: coordinate{*job.Season, *job.Episode}, target: job.TargetQuality, expectedUpgrade: job.UpgradeFrom}
+	grant := AuthGrant{Kind: job.Authorization}
+	if job.Authorization == registry.JobAuthorizationIntent {
+		grant.IntentID, grant.IntentRevision = *job.IntentID, *job.IntentRevision
+		intents, err := r.cfg.Store.ListSaveIntents(ctx, job.TMDBID, true)
+		if err != nil {
+			return denied, err
+		}
+		intent, ok := registry.ResolveSaveIntent(intents, job.MediaType, job.TMDBID, *job.Season, *job.Episode)
+		if ok {
+			in.intent = &intent
+		}
+	}
+	title, err := r.cfg.Store.GetTitle(ctx, job.TMDBID)
+	if errors.Is(err, store.ErrNotFound) {
+		return denied, fmt.Errorf("%w: title missing", ErrAuthorization)
+	}
+	if err != nil {
+		return denied, err
+	}
+	policy, err := r.cfg.Policy.CurrentPolicy()
+	if err != nil {
+		return denied, err
+	}
+	auth, err := r.route(ctx, policy, title, grant)
+	if err != nil {
+		return denied, err
+	}
+	gate, err := r.evaluateGate(ctx, auth, in)
+	if err != nil {
+		return denied, err
+	}
+	if gate.skip != "" {
+		cause := ErrAuthorization
+		if gate.unsupported {
+			cause = ErrUnsupported
+		}
+		return denied, fmt.Errorf("%w: %s", cause, gate.skip)
+	}
+	auth.localQuality = gate.localQuality
+	caps := r.cfg.Adapter.Capabilities()
+	if !caps.Search || !caps.Hydrate || !caps.Submit || !caps.Inspect || !caps.ListFiles {
+		return denied, fmt.Errorf("%w: adapter lacks required capabilities", ErrUnsupported)
+	}
+	return auth, nil
+}
+
+func deniedGrant(err error) bool {
+	return errors.Is(err, ErrAuthorization) || errors.Is(err, ErrUnsupported)
+}
+
+func (r *Runner) authorizationFailure(ctx context.Context, job registry.DownloadJob, err error) (registry.DownloadJob, string, error) {
+	if !deniedGrant(err) {
+		return job, "authorization", err
+	}
+	return r.failStep(ctx, job, "authorization", err.Error())
+}
+
+func (r *Runner) checkCapacity(ctx context.Context, cfg rules.DownloadRules, estimated int64) (CapacityResult, error) {
+	return r.cfg.Capacity.Check(ctx, r.cfg.MediaRoot, CapacityPolicy{RequiredFreeBytes: cfg.RequiredFreeBytes(estimated)})
+}
+
+func (r *Runner) latestAttempt(ctx context.Context, jobID int64) (registry.DownloadAttempt, error) {
+	attempts, err := r.cfg.Store.ListAttempts(ctx, jobID)
+	if err != nil {
+		return registry.DownloadAttempt{}, err
+	}
+	if len(attempts) == 0 {
+		return registry.DownloadAttempt{}, fmt.Errorf("download: job %d has no attempt", jobID)
+	}
+	return attempts[0], nil
+}
+
+func attemptCandidate(attempt registry.DownloadAttempt) (Candidate, error) {
+	if attempt.CandidateSnapshot == nil {
+		return Candidate{}, errors.New("download: attempt has no candidate snapshot")
+	}
+	var candidate Candidate
+	if err := json.Unmarshal([]byte(*attempt.CandidateSnapshot), &candidate); err != nil {
+		return Candidate{}, err
+	}
+	return candidate, nil
+}
+
+func exactExternalState(state ExternalState, handle ExternalHandle, savePath, category string) bool {
+	return state.Handle.InstanceID == handle.InstanceID && strings.EqualFold(state.Handle.ID, handle.ID) &&
+		filepath.Clean(state.SavePath) == filepath.Clean(savePath) && state.Category == category
+}

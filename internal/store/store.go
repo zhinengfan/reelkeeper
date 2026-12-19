@@ -1,0 +1,316 @@
+// Package store is the SQLite persistence layer for the ReelKeeper registry.
+//
+// The tables are defined in schema.go and rows are read and
+// written through the structs of internal/registry, so that the contract layer
+// stays the single definition of the data model. correction_stat records how
+// often each corrections.yaml pattern actually hit (the rules stay in YAML).
+// The store enforces technical invariants only: uniqueness, required columns
+// and the transitions accepted by registry.ValidTransition. It never decides
+// whether a transition *should* happen — that is the rules engine's job.
+package store
+
+import (
+	"context"
+	"database/sql"
+	"fmt"
+	"net/url"
+	"path/filepath"
+	"strings"
+	"time"
+
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
+
+	_ "modernc.org/sqlite" // Registers the pure-Go "sqlite" driver with database/sql.
+)
+
+// Store is a handle on one registry database.
+type Store struct {
+	db   *sql.DB
+	path string
+}
+
+// pragmas are applied to the connection Open uses, one statement at a time.
+// The same settings are also passed through the DSN so that every connection
+// the pool opens later inherits them: PRAGMAs other than journal_mode are
+// per-connection, not stored in the database file.
+var pragmas = []string{
+	"PRAGMA journal_mode=WAL",   // Concurrent readers with one writer.
+	"PRAGMA busy_timeout=5000",  // Wait instead of failing with "database is locked".
+	"PRAGMA foreign_keys=ON",    // Enforce REFERENCES once they are added.
+	"PRAGMA synchronous=NORMAL", // WAL-safe durability without an fsync per commit.
+}
+
+// Open opens (and creates if missing) the registry database at path, applies
+// the PRAGMAs and initializes the schema of a new database.
+func Open(path string) (*Store, error) {
+	db, err := sql.Open("sqlite", dataSourceName(path))
+	if err != nil {
+		return nil, fmt.Errorf("open store %q: %w", path, err)
+	}
+	if isMemoryPath(path) {
+		// Every pooled connection to :memory: would be a separate database.
+		db.SetMaxOpenConns(1)
+	}
+
+	s := &Store{db: db, path: path}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	defer cancel()
+	for _, stmt := range pragmas {
+		if _, err := db.ExecContext(ctx, stmt); err != nil {
+			db.Close()
+			return nil, fmt.Errorf("open store %q: apply %s: %w", path, stmt, err)
+		}
+	}
+	if err := s.openSchema(ctx); err != nil {
+		db.Close()
+		return nil, fmt.Errorf("open store %q: %w", path, err)
+	}
+	return s, nil
+}
+
+// OpenExisting opens a compatible registry for writes without creating or
+// migrating it if the data directory changed during a read-only preflight.
+func OpenExisting(ctx context.Context, path string) (*Store, error) {
+	absolute, err := filepath.Abs(path)
+	if err != nil {
+		return nil, err
+	}
+	db, err := sql.Open("sqlite", dataSourceName(absolute)+"&mode=rw")
+	if err != nil {
+		return nil, err
+	}
+	if err := CheckSchema(ctx, db); err != nil {
+		_ = db.Close()
+		return nil, fmt.Errorf("open existing registry %q: %w", path, err)
+	}
+	return &Store{db: db, path: path}, nil
+}
+
+// Close closes the underlying database handle.
+func (s *Store) Close() error {
+	if s == nil || s.db == nil {
+		return nil
+	}
+	if err := s.db.Close(); err != nil {
+		return fmt.Errorf("close store %q: %w", s.path, err)
+	}
+	return nil
+}
+
+const registrySchemaVersion = 3
+
+const downloadV3 = `CREATE TRIGGER download_job_grant BEFORE INSERT ON download_job
+WHEN NOT ((NEW.authorization='manual' AND NEW.intent_id IS NULL AND NEW.intent_revision IS NULL)
+       OR (NEW.authorization='intent' AND NEW.intent_id IS NOT NULL AND NEW.intent_revision IS NOT NULL))
+BEGIN SELECT RAISE(ABORT, 'invalid download authorization'); END;
+CREATE TRIGGER download_job_grant_immutable BEFORE UPDATE ON download_job
+WHEN OLD.authorization IS NOT NEW.authorization OR OLD.intent_id IS NOT NEW.intent_id
+  OR OLD.intent_revision IS NOT NEW.intent_revision OR OLD.upgrade_from IS NOT NEW.upgrade_from
+BEGIN SELECT RAISE(ABORT, 'immutable download authorization'); END;`
+
+const addUpgradeFrom = `ALTER TABLE download_job ADD COLUMN upgrade_from INTEGER`
+
+var downloadV2 = []string{
+	addUpgradeFrom,
+	`ALTER TABLE download_attempt_episode ADD COLUMN measured_quality TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE download_torrent ADD COLUMN selection_state TEXT NOT NULL DEFAULT ''`,
+	`ALTER TABLE download_torrent ADD COLUMN selection_hash TEXT NOT NULL DEFAULT ''`,
+	`CREATE TABLE download_search_detail (event_id INTEGER PRIMARY KEY REFERENCES event(id), payload TEXT NOT NULL)`,
+	`CREATE INDEX ix_download_decision ON event (topic, id) WHERE topic GLOB 'download.decision.*'`,
+}
+
+// CheckSchema verifies the registry format on callers' auxiliary connections.
+func CheckSchema(ctx context.Context, db *sql.DB) error {
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version != 2 && version != registrySchemaVersion {
+		return ErrSchemaIncompatible
+	}
+	return nil
+}
+
+func (s *Store) openSchema(ctx context.Context) error {
+	var version int
+	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return err
+	}
+	if version == registrySchemaVersion {
+		return nil
+	}
+	if err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+			return err
+		}
+		if version == registrySchemaVersion {
+			return nil
+		}
+		switch version {
+		case 0:
+			var objects int
+			if err := tx.QueryRowContext(ctx, "SELECT count(*) FROM sqlite_schema").Scan(&objects); err != nil {
+				return err
+			}
+			if objects != 0 {
+				return ErrSchemaIncompatible
+			}
+			for _, schema := range schemaStatements {
+				if _, err := tx.ExecContext(ctx, schema.statement); err != nil {
+					return fmt.Errorf("initialize registry %s: %w", schema.table, err)
+				}
+			}
+		case 1:
+			if _, err := tx.ExecContext(ctx, `SELECT j.authorization, a.submission_state, t.infohash,
+				e.source_file_index, i.staged_sha256 FROM download_job j, download_attempt a,
+				download_torrent t, download_attempt_episode e, library_ingest i LIMIT 0`); err != nil {
+				return fmt.Errorf("unrecognized v1 download tables: %w", ErrSchemaIncompatible)
+			}
+		case 2:
+		default:
+			return ErrSchemaIncompatible
+		}
+		if version < 2 {
+			for _, stmt := range downloadV2 {
+				if _, err := tx.ExecContext(ctx, stmt); err != nil {
+					return fmt.Errorf("upgrade download records: %w", err)
+				}
+			}
+		}
+		if version != 0 {
+			if err := rebuildDownloadJobs(ctx, tx); err != nil {
+				return fmt.Errorf("upgrade download jobs: %w", err)
+			}
+		}
+		if _, err := tx.ExecContext(ctx, downloadV3); err != nil {
+			return err
+		}
+		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", registrySchemaVersion))
+		return err
+	}); err != nil {
+		return err
+	}
+	// Minimal observability: schema initialization is the one-time fact
+	// every registry rests on, so one structured line records that it happened,
+	// where, and at which version. An already-current database stays silent —
+	// reopening is not an event.
+	rklog.Default().Info("store.schema_initialized", map[string]any{
+		"path":    s.path,
+		"version": registrySchemaVersion,
+		"objects": len(schemaStatements),
+	})
+	return nil
+}
+
+func rebuildDownloadJobs(ctx context.Context, tx *sql.Tx) error {
+	if _, err := tx.ExecContext(ctx, `ALTER TABLE download_job RENAME TO download_job_v2`); err != nil {
+		return err
+	}
+	if _, err := tx.ExecContext(ctx, createDownloadJob+";"+addUpgradeFrom); err != nil {
+		return err
+	}
+	// SQLite rewrites references on rename. Reject dependencies and unknown
+	// columns before copying by position or dropping the old table.
+	var incompatible bool
+	if err := tx.QueryRowContext(ctx, `
+SELECT EXISTS (
+  SELECT cid, name, type, "notnull", pk, hidden FROM pragma_table_xinfo('download_job_v2')
+  EXCEPT
+  SELECT cid, name, type, "notnull", pk, hidden FROM pragma_table_xinfo('download_job')
+) OR EXISTS (
+  SELECT 1 FROM pragma_foreign_key_list('download_job_v2')
+) OR EXISTS (
+  SELECT 1 FROM sqlite_schema WHERE name != 'download_job_v2'
+    AND (tbl_name = 'download_job_v2' OR instr(lower(sql), 'download_job_v2') > 0)
+    AND NOT (type='index' AND name IN ('ux_download_job_active','ix_download_job_state_next','ix_download_job_tmdb'))
+)`).Scan(&incompatible); err != nil {
+		return err
+	}
+	if incompatible {
+		return ErrSchemaIncompatible
+	}
+	if _, err := tx.ExecContext(ctx, `
+INSERT INTO sqlite_sequence(name, seq) SELECT 'download_job', seq FROM sqlite_sequence WHERE name='download_job_v2';
+INSERT INTO download_job SELECT * FROM download_job_v2;
+DROP TABLE download_job_v2;`); err != nil {
+		return err
+	}
+	for _, schema := range schemaStatements {
+		switch schema.table {
+		case "ux_download_job_active", "ix_download_job_state_next", "ix_download_job_tmdb":
+			if _, err := tx.ExecContext(ctx, schema.statement); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
+}
+
+type queryer interface {
+	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
+	QueryRowContext(ctx context.Context, query string, args ...any) *sql.Row
+	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+}
+
+// withTx runs fn inside a transaction and commits it when fn returns nil. The
+// connection is opened with _txlock=immediate, so BEGIN already holds the
+// write lock: a read-modify-write inside fn cannot lose a race with another
+// writer (under WAL that would otherwise surface as SQLITE_BUSY_SNAPSHOT).
+func (s *Store) withTx(ctx context.Context, fn func(context.Context, *sql.Tx) error) error {
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return fmt.Errorf("begin transaction: %w", err)
+	}
+	defer tx.Rollback() // No-op after a successful Commit.
+
+	if err := fn(ctx, tx); err != nil {
+		return err
+	}
+	if err := tx.Commit(); err != nil {
+		return fmt.Errorf("commit transaction: %w", err)
+	}
+	return nil
+}
+
+// dataSourceName turns a filesystem path into the DSN understood by
+// modernc.org/sqlite. The _pragma entries are applied on every new connection
+// and _txlock=immediate makes BEGIN take the write lock up front.
+func dataSourceName(path string) string {
+	name, _, _ := strings.Cut(path, "?")
+	if name != ":memory:" && !strings.HasPrefix(path, "file:") {
+		filename := url.URL{Path: filepath.ToSlash(path)}
+		path = "file:" + filename.EscapedPath()
+	}
+	separator := "?"
+	if strings.Contains(path, "?") {
+		separator = "&"
+	}
+	return path + separator +
+		"_txlock=immediate" +
+		"&_pragma=journal_mode(WAL)" +
+		"&_pragma=busy_timeout(5000)" +
+		"&_pragma=foreign_keys(1)" +
+		"&_pragma=synchronous(NORMAL)"
+}
+
+// isMemoryPath reports whether path names an in-memory database.
+func isMemoryPath(path string) bool {
+	name, query, _ := strings.Cut(path, "?")
+	if name == ":memory:" {
+		return true
+	}
+	if !strings.HasPrefix(name, "file:") {
+		return false
+	}
+	parameters, _ := url.ParseQuery(query)
+	return name == "file::memory:" || parameters.Get("mode") == "memory"
+}
+
+// normalizeLimit maps the "no limit" convention of this package (limit <= 0)
+// onto SQLite's LIMIT -1, which means unlimited.
+func normalizeLimit(limit int) int {
+	if limit <= 0 {
+		return -1
+	}
+	return limit
+}

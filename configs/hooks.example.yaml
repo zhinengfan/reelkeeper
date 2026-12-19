@@ -1,0 +1,14 @@
+# 仅在确认接收地址后启用。省略 events 会订阅所有事件。
+hooks: {}
+# 打开方式（把 url 换成你自己的接收端）：
+#
+# hooks:
+#   on_available:
+#     - url: http://<your-agent-host>:<port>/hook
+#       events: [title.available, episode.materialized]
+#   on_watching:
+#     - url: http://<your-agent-host>:<port>/hook
+#       events: [user.watching]
+#   on_any:
+#     - url: http://<your-agent-host>:<port>/hook
+#       events: ["*"]

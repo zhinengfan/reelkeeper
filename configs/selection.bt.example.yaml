@@ -1,0 +1,47 @@
+filters:
+  year_tolerance: 1
+  area_whitelist: []
+  type_blacklist: []
+  require_title: false
+  require_alias: true
+  season_strict: false
+  attrs:
+    - field: attrs.size_bytes
+      gte: 1
+      max: 32212254720
+      reason: unknown size or exceeds 30GB
+    - field: attrs.gb_per_episode
+      gte: 0.3
+      reason: under 0.3GB per episode (possibly truncated or fake)
+
+scoring:
+  title_exact: 100
+  title_prefix: 50
+  title_contains: 20
+  type_match: 0
+  area_match: 0
+  has_actor: 0
+  remarks_complete: 0
+  site_bonus: {}
+  attrs:
+    - { field: "attrs.resolution", match: "^2160p$", score: 100, note: "2160p/4K" }
+    - { field: "attrs.resolution", match: "^1080p$", score: 60,  note: "1080p" }
+    - { field: "attrs.resolution", match: "^720p$",  score: 20,  note: "720p" }
+    - { field: "attrs.source", match: "^(REMUX|BluRay)$", score: 50, note: "Blu-ray/REMUX" }
+    - { field: "attrs.source", match: "^WEB-DL$",          score: 40, note: "WEB-DL" }
+    - { field: "attrs.source", match: "^WEBRip$",          score: 25, note: "WEBRip" }
+    - { field: "attrs.source", match: "^HDTV$",            score: 10, note: "HDTV" }
+    - { field: "attrs.codec", match: "^x265$", score: 15, note: "x265/HEVC (smaller files)" }
+    - { field: "attrs.codec", match: "^x264$", score: 10, note: "x264" }
+    - { field: "title", match: "中字|中英|简繁|chs|cht", score: 20, note: "Chinese subtitles" }
+    - { field: "attrs.group", match: "^(NTb|CMCT|FRDS|WiKi|QHstudIo)$", score: 30, note: "preferred release group" }
+    - { field: "attrs.gb_per_episode", max: 8, score: 10, note: "at most 8GB per episode" }
+    - { field: "attrs.seeders", gte: 1,   score: 4, note: "at least 1 seeder" }
+    - { field: "attrs.seeders", gte: 10,  score: 3, note: "at least 10 seeders" }
+    - { field: "attrs.seeders", gte: 100, score: 3, note: "at least 100 seeders" }
+    - { field: "attrs.episodes", gte: 2, score: 15, note: "multi-episode pack" }
+
+type_whitelist: []
+
+min_score: 60
+require_unique: false
