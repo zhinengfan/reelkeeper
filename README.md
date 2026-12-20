@@ -1,74 +1,87 @@
 # ReelKeeper · 影库管家
 
-ReelKeeper 是管理自建媒体库的命令行工具。你可以用 `rk` 匹配片名、查找缺集，把播放链接或视频文件放进媒体库。选集、播放和续播仍在你熟悉的媒体服务器里完成。
+**新集自动进片库，平时只存 `.strm` 链接，想留的剧再按需下载。**
 
-| 你想做什么 | 需要什么 |
-| --- | --- |
-| [把一集加入媒体库，播放时再选线路](docs/streaming.md) | 可用的 CMS 视频源、TMDB API 密钥和支持 `.strm` 的媒体服务器。播放时保持 `rk serve` 运行。 |
-| [把电视剧保存为本地视频](docs/bt.md) | Linux、Prowlarr 和 qBittorrent。你可以指定一集，也可以授权持续保存。收藏本身不会触发下载。 |
-| [查看已登记的作品和缺集](docs/library-inventory.md) | 一份已有的 ReelKeeper 登记库 `registry.db`。查询不需要连接媒体服务器。 |
+ReelKeeper 是 NAS 上的自动追剧服务，以 Docker 容器常驻后台。它定时从你配置的 CMS 片源查找更新，按剧名、季和集号整理成 `.strm` 文件，点播时由 NAS 上的本地代理选择播放线路。你照常在飞牛影视等客户端选剧、播放和续看，需要保存时再按集或按季授权 BT 下载。
 
-项目不提供资源站点。请自行配置有权使用的来源。已有部署升级前，先[检查来源地址和限流设置](docs/operations.md#升级前检查来源设置)。
+[快速开始](#快速开始) · [Docker 部署](docs/compose.md) · [配置参考](docs/configuration.md) · [本地保存](docs/bt.md)
+
+## 工作方式
+
+### 按剧或片单自动入库
+
+按剧名添加一次并开启自动追更，新集就会陆续加入片库。也可以接入豆瓣韩剧榜、Bangumi 放送日历等片单，自动发现新剧。
+
+### `.strm` 指向本地代理，换源不换入口
+
+每集的 `.strm` 文件只存一行指向 NAS 的播放地址。旧线路失效后，重新打开这一集，ReelKeeper 会重新检测已配置的片源，选择可用线路，无需逐集修改链接。
+
+### 先看后存，按需下载到本地
+
+平时追剧只存链接，不用为整季视频预留硬盘空间。想重看的几集可以单独下载。想保留整季，可以开启持续保存，让后续新集自动通过 BT 下载。
+
+## 功能参数与使用条件
+
+| 功能 | 默认参数与行为 | 使用条件与限制 |
+| --- | --- | --- |
+| **自动追更** | 每 15 分钟一轮，每轮最多检查 8 部已入库的剧 | 开启定时任务，配置可写的媒体目录。自动补集目前仅限第一季 |
+| **串流选线** | 检测播放清单和首个分片，在 8 秒内最多测试 12 条线路 | 片源在线，播放器能访问 `playback.serve_url`（默认端口 `7570`） |
+| **榜单发现** | 支持 TMDB、豆瓣、Bangumi 和 CMS 片单 | 在 `sources.yaml` 中配置 `discover` 并开启定时任务 |
+| **飞牛影视同步** | 同步收藏和观看进度，优先检查已登记的收藏作品 | 配置[飞牛连接和签名](docs/configuration.md#飞牛连接和签名)，开启定时任务和 `fntv.sync_user_state` |
+| **缺集盘点** | 按剧名、季和集号离线查询 | 仅读取本地 `registry.db` 记录，不扫描磁盘 |
+| **本地保存** | BT 下载默认关闭，点收藏不会触发下载 | 在 Linux 上接入 Prowlarr 和 qBittorrent，完成[挂载配置与下载授权](docs/bt.md) |
 
 ## 快速开始
 
-先在本机启动服务，检查它能否响应。下面的步骤不需要 API 密钥，也不会扫描你的媒体库。
+> **使用前提**
+>
+> 装有 Docker Compose 的 NAS、支持 `.strm` 的媒体服务器、TMDB API 密钥和有权使用的 CMS 视频源。ReelKeeper 不提供片源。
 
-### 1. 编译命令行工具
+### 1. 启动服务
 
-安装 Go 1.22 或更高版本。下载源码后，在仓库根目录用 Bash 运行以下命令。首次编译可能需要下载 Go 依赖。
+按 [Docker Compose 部署指南](docs/compose.md) 的前 3 步启动容器。首次部署使用空的本地媒体目录，暂时关闭定时任务。看到 `/health` 返回 `ok` 后，就可以添加第一部剧。
 
-```bash
-work=$(mktemp -d "$HOME/reelkeeper.XXXXXXXX") || exit 1
-export RK_CONFIG="$work/config"
-export PATH="$work:$PATH"
-printf '工作目录 %s\n' "$work"
-go build -o "$work/rk" ./cmd/rk && rk version
-```
+### 2. 匹配并登记第一部剧
 
-记下工作目录。看到 `rk` 的版本和目标平台后，继续使用当前终端。
-
-### 2. 检查示例配置
-
-把[配置模板](configs/)复制到新目录。已有部署请先看[备份与升级](docs/operations.md)。
+容器内已装好管理工具 `rk`。在部署目录执行以下命令，记得换成实际的剧名和首播年份。
 
 ```bash
-mkdir "$RK_CONFIG" || exit 1
-for file in configs/*.example.yaml; do
-	name=${file##*/}
-	cp "$file" "$RK_CONFIG/${name%.example.yaml}.yaml" || exit 1
-done
-rk rules validate
+docker compose exec reelkeeper rk \
+  match run --title '示例剧' \
+  --year 2024 --type tv
 ```
 
-看到 `rules validate: OK` 表示配置通过检查。示例没有填写 `playback.serve_url`，首次检查可能同时提示 `serve_url is empty`。写入播放链接之前再填入播放器能访问的地址。
+核对匹配结果，记下 `tmdb_id`。如果返回 `queued`，先[确认候选作品](docs/streaming.md#2-匹配作品)。
 
-### 3. 检查本机服务
+### 3. 写入首集并试播
 
-`rk serve` 默认每 15 分钟运行一次自动任务。试用时关闭定时任务，只监听本机。
+把 `123` 换成刚才的 `tmdb_id`。保留 `--episodes 1`，只写入第一集的链接。要先预览，可在命令末尾加 `--dry-run`。
 
 ```bash
-rk serve --addr 127.0.0.1:7570 --auto-interval 0 --download-interval 0
+docker compose exec reelkeeper rk \
+  episode fetch --tmdb-id 123 \
+  --episodes 1
 ```
 
-在同一台电脑上打开 [http://127.0.0.1:7570/health](http://127.0.0.1:7570/health)。看到 `ok` 表示服务已启动。此时还没有登记作品，也没有测试播放。
+看到 `written=1` 后，让媒体服务器扫描目录。等这部剧出现在片库后，用播放器打开第一集，确认画面和声音正常。若无法播放，先[检查服务地址和片源](docs/streaming.md#5-在播放器上验证)。
 
-按 `Ctrl+C` 停止试用。接下来可以[用一集检查串流播放](docs/streaming.md)，或[用 Docker Compose 部署](docs/compose.md)。
+### 4. 开启自动追更（可选）
 
-## 使用指南
+试播成功后，按[部署指南第 4 步](docs/compose.md#4-开启自动追剧)恢复定时任务，并让媒体服务器定期扫描。保留 `discover: []` 就只追自己添加的剧。
 
-| 任务 | 文档 |
-| --- | --- |
-| 配置来源、播放器地址或飞牛，读取命令结果 | [配置与命令行参考](docs/configuration.md) |
-| 找出缺集，区分缺少文件和缺少登记 | [作品与分集盘点](docs/library-inventory.md) · [补集与修复](docs/repair.md) |
-| 排查打不开的播放链接或 NAS 写入失败 | [检查播放清单和首个分片](docs/artifact-verify.md) · [检查写入权限](docs/strm-write.md) |
-| 阻止某部作品或某一集再次入库 | [撤下与恢复](docs/withdraw.md) · [参数、退出码与 JSON](docs/cli-contract.md) |
-| 修改配置或恢复数据 | [规则回滚](docs/rules-backups.md) · [备份、恢复与停用](docs/operations.md) |
+服务启动 15 分钟后开始首轮检查，分批查找已登记剧集第一季的缺集，有可用片源就补上链接。
 
-用 `rk --help` 查看命令。用 `rk episode fetch --help` 这类子命令帮助查看参数。
+<details>
+<summary>不想等第一轮，立即检查更新</summary>
 
-## 参与开发
+`rk auto` 会处理整个登记库，可能一次为多部剧写入多集播放链接。
 
-[贡献指南](CONTRIBUTING.md)说明如何运行测试、报告问题和提交改动。公开日志前，先删去密钥、私人地址和媒体路径。
+```bash
+docker compose exec reelkeeper rk auto
+```
 
-ReelKeeper 采用 [MIT 许可证](LICENSE)。[第三方依赖](THIRD_PARTY.md)各自保留原有许可。
+</details>
+
+---
+
+[缺集盘点](docs/library-inventory.md) · [补集与修复](docs/repair.md) · [备份与升级](docs/operations.md) · [参与开发](CONTRIBUTING.md) · [MIT 许可证](LICENSE)

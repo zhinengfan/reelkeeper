@@ -19,7 +19,7 @@ flowchart TD
 ## 准备运行环境
 
 1. 在 Linux 上运行 `rk`。确认 `ffprobe -version` 和 `ffmpeg -version` 能执行。[镜像](../Dockerfile)已安装这两个程序。非 Linux 环境无法通过下载执行器的磁盘空间检查。
-2. 新部署先[复制配置模板](../README.md#2-检查示例配置)。已有部署保留原配置，升级前先[备份](operations.md#下载登记库升级)。
+2. 新部署先[复制配置模板](compose.md#1-分开存放源码与配置)，再按下文调整挂载。已有部署保留原配置，升级前先[备份](operations.md#下载登记库升级)。
 3. 在 [sources.yaml](../configs/sources.example.yaml) 的 `bt` 段填写 Prowlarr 和 qBittorrent 地址。给 qBittorrent 设置专用分类。配置相同的分类和保存路径。
 4. 在运行 `rk` 的环境设置 `PROWLARR_API_KEY`、`QB_USERNAME`、`QB_PASSWORD`。即使 qBittorrent 允许匿名访问，也需要设置账号和密码。
 5. 准备足够的空间，计入下载预分配、在途任务、暂存副本和规则要求的剩余空间。检查同一个包时下载预留只计算一次。相邻文件可能因共用分块而占用少量空间。

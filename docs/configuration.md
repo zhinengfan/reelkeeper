@@ -4,13 +4,10 @@
 
 `rk` 按顺序选择 `--config`、环境变量 `RK_CONFIG`、默认目录 `/var/lib/reelkeeper`。Docker 镜像将 `RK_CONFIG` 设为 `/config`。命令行参数只在当前进程生效。
 
-[本机试用](../README.md#快速开始)中的设置只在当前终端有效。新终端需要使用上次输出的实际工作目录。下面的目录名仅作示例。
+使用 [Compose 串流部署](compose.md)时，在 NAS 的部署目录编辑 `config/` 下的文件。它们会挂载到容器的 `/config`。其他指南中的 `rk` 命令可以在部署目录加上 `docker compose exec reelkeeper` 前缀。例如，检查当前配置可以运行下面的命令。
 
 ```bash
-work="$HOME/reelkeeper.ABC12345"
-export RK_CONFIG="$work/config"
-export PATH="$work:$PATH"
-rk rules validate
+docker compose exec reelkeeper rk rules validate
 ```
 
 `--config` 也接受 YAML 文件路径。读取来源的命令使用该文件，其他配置和登记库仍取自同一目录。支持 `--sources` 的命令优先使用它指定的来源文件。

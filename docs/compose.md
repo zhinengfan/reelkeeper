@@ -1,10 +1,12 @@
 # 用 Docker Compose 部署串流服务
 
-在运行媒体服务器的主机上准备 Docker Compose、源码和一个空的本地媒体目录。以下步骤在仓库根目录开始。已有数据请先[备份](operations.md)。BT 下载需要[不同的挂载方式](bt.md#准备运行环境)。
+在 NAS 上用 Docker Compose 启动 ReelKeeper。第一次先用一个空目录试播，确认电视能播放后再让它定时追剧。已有部署请先看[备份与升级](operations.md)。若要直接保存本地视频，先看 [BT 挂载要求](bt.md#配置挂载)。
+
+准备一个支持 `.strm` 的媒体服务器、TMDB API 密钥和一个有权使用的 CMS 视频源。把项目源码下载到 NAS 并解压。Compose 会用仓库里的 [Dockerfile](../Dockerfile) 构建镜像，首次需要联网。宿主机无需安装 Go。
 
 ## 1. 分开存放源码与配置
 
-在 Bash 中运行以下命令。记下输出的部署目录。后续只在部署目录中保存配置、密钥和登记库。
+在包含 [docker-compose.example.yaml](../docker-compose.example.yaml) 的源码目录中打开 Bash，运行以下命令。记下输出的**部署目录**。配置、密钥和登记库都保存在这里，以后重新打开终端也要先进入这里运行 `docker compose`。
 
 ```bash
 src="$PWD"
@@ -35,9 +37,15 @@ id -g
 command: ["serve", "--addr", "0.0.0.0:7570", "--auto-interval", "0", "--download-interval", "0"]
 ```
 
-按[串流配置](streaming.md#1-选定来源和目录)修改 `config/sources.yaml`。设置 `fntv.media_root: /data/media`。把 `playback.serve_url` 指向播放器能访问的宿主机地址。模板会发布端口 `7570`，只允许可信网络访问。
+在部署目录新建 `.env`，输入 `TMDB_API_KEY=`，在等号后填入自己的密钥。不要把这个文件放进源码仓库。端口 `7570` 只向可信网络开放。
 
-需要匹配作品时，在部署目录的 `.env` 中设置 `TMDB_API_KEY`。不要把 `.env` 放进源码仓库。修改环境变量后，重新运行 `docker compose up -d` 让容器使用新配置。
+首次只追自己选的剧，在**刚复制的模板**中做以下调整。
+
+| 文件 | 怎么改 |
+| --- | --- |
+| `config/sources.yaml` | 按[串流配置](streaming.md#1-选定来源和目录)填写视频源、容器内路径和电视能访问的地址。把整个 `discover` 列表替换为 `discover: []`，避免开启定时任务后跟着示例榜单添加其他作品。 |
+| `config/rules.yaml` | 把整个 `routing` 列表替换为 `routing: []`，先用默认串流方式。保留下载和清理的关闭设置。 |
+| `config/corrections.yaml` | 把示例内容替换为 `corrections: []`，避免示例片名覆盖实际匹配结果。 |
 
 ## 3. 检查并启动
 
@@ -53,10 +61,19 @@ docker compose exec reelkeeper rk version
 curl -fsS http://127.0.0.1:7570/health
 ```
 
-看到 `ok` 后，按[匹配作品](streaming.md#2-匹配作品)继续。跳过在宿主机输入密钥和启动 `rk serve` 的步骤。容器已运行服务。把后续 `rk` 命令改为 `docker compose exec reelkeeper rk`，例如以下命令。
+看到 `ok` 表示服务已启动。接下来可以[匹配并登记第一部剧](../README.md#2-匹配并登记第一部剧)或[只试播第一集](streaming.md#2-匹配作品)。容器已在后台运行，关掉终端也能播放。
+
+## 4. 开启自动追剧
+
+试播成功后，确认 `discover: []` 仍然保留。从 `compose.yaml` 删除第 2 步添加的整行 `command`，在部署目录执行以下命令。
 
 ```bash
-docker compose exec reelkeeper rk match run --title '示例剧' --year 2024 --type tv
+docker compose up -d reelkeeper
+docker compose logs --tail 50 reelkeeper
 ```
 
-停用时在部署目录运行 `docker compose stop reelkeeper`。停用期间，指向该服务的 `.strm` 无法播放。
+日志出现 `auto timer on` 和 `discover=false`，说明服务会定时处理登记库中的作品。默认启动 15 分钟后跑第一轮，之后每 15 分钟一轮，分批检查已登记电视剧的第一季。找到符合规则的新集时，服务会新增播放链接。让媒体服务器监控这个目录或定期扫描，电视上才能看到新集。
+
+想按榜单添加新作品，可以在 `discover` 中只保留需要的条目，见[来源模板](../configs/sources.example.yaml)。修改挂载的配置文件后运行 `docker compose restart reelkeeper` 重新加载。修改 `.env` 或 `compose.yaml` 后运行 `docker compose up -d reelkeeper`。
+
+只想暂停自动更新，可以恢复第 2 步的 `command` 后重新运行 `docker compose up -d reelkeeper`。执行 `docker compose stop reelkeeper` 会停掉整个服务，指向它的 `.strm` 也会暂停播放。
