@@ -1,6 +1,6 @@
 //go:build linux || darwin
 
-package pan
+package drive
 
 import (
 	"context"

@@ -1,6 +1,6 @@
 //go:build !linux && !darwin && !dragonfly && !freebsd && !netbsd && !openbsd && !illumos
 
-package pan
+package drive
 
 import (
 	"os"
