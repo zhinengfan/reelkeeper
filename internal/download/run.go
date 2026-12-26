@@ -44,9 +44,9 @@ func (r *Runner) RunDue(ctx context.Context, limit int) (RunReport, error) {
 		return report, fmt.Errorf("download: list due jobs: %w", err)
 	}
 	type dueJob struct {
-		id, version int64
-		at          time.Time
-		queued      bool
+		job    registry.DownloadJob
+		at     time.Time
+		queued bool
 	}
 	var due []dueJob
 	for _, job := range jobs {
@@ -74,7 +74,7 @@ func (r *Runner) RunDue(ctx context.Context, limit int) (RunReport, error) {
 			}
 		}
 		if !at.After(now) {
-			due = append(due, dueJob{id: job.ID, version: job.Version, at: at, queued: job.State == registry.JobQueued})
+			due = append(due, dueJob{job: job, at: at, queued: job.State == registry.JobQueued})
 		}
 	}
 	sort.SliceStable(due, func(i, j int) bool {
@@ -90,15 +90,21 @@ func (r *Runner) RunDue(ctx context.Context, limit int) (RunReport, error) {
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
-		job, err := r.cfg.Store.GetJob(ctx, candidate.id)
-		if err != nil {
-			report.Errors = append(report.Errors, err.Error())
-			continue
-		}
-		if job.Version != candidate.version {
-			continue
-		}
+		job := candidate.job
 		_, step, err := r.stepJob(ctx, job, nil)
+		if errors.Is(err, store.ErrVersionConflict) && job.State == registry.JobRequested {
+			current, readErr := r.cfg.Store.GetJob(ctx, job.ID)
+			if readErr != nil {
+				report.Errors = append(report.Errors, readErr.Error())
+				continue
+			}
+			if current.Version == job.Version+1 && current.State == registry.JobSearching && current.AttemptNo == job.AttemptNo {
+				_, step, err = r.stepJob(ctx, current, nil)
+			}
+		}
+		if errors.Is(err, store.ErrVersionConflict) && step.Reason == "job_busy" {
+			continue
+		}
 		report.Advanced++
 		if err != nil {
 			report.Errors = append(report.Errors, fmt.Sprintf("job %d: %v", job.ID, err))
