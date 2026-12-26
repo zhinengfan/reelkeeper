@@ -697,39 +697,24 @@ func candidateMark(selected, added, filtered bool) string {
 	}
 }
 
-// --- pan source: PanSou search → record share links (transfer not implemented) ---
+const panTransferWarning = "Search saved private share references only. Choose a season and episodes for delivery."
 
-// panTransferWarning is the machine-readable sentence repeated in every pan
-// result. Pan fetching only records links; transferred must stay 0 so a caller
-// cannot mistake link recording for a completed transfer.
-const panTransferWarning = "manual pan fetch records links only; automated landing transfers via transfer.qas"
-
-// panFetchLink is one deduplicated PanSou result and its engine verdict.
-// Score / ScoreReasons / Filtered / FilterReason are the internal/select
-// verdict, identical in shape to the CMS and BT candidates;
-// Priority stays the quality-derived source.priority written to the store.
-// A filtered link is listed (filtered=true + filter_reason) but not recorded.
 type panFetchLink struct {
-	URL      string `json:"url"`
-	Password string `json:"password,omitempty"`
-	Note     string `json:"note,omitempty"`
-	Source   string `json:"source,omitempty"`
-	DateTime string `json:"datetime,omitempty"`
+	URL      string `json:"-"`
+	Source   string `json:"-"`
+	Provider string `json:"provider,omitempty"`
 	Quality  string `json:"quality,omitempty"`
 	Priority int    `json:"priority"`
 	scoredCandidate
 	SourceID int64 `json:"source_id,omitempty"`
 }
 
-// panFetchResult is the --json document of "rk episode fetch --source pan".
-// The three fields the contract requires (recorded / transferred / warning) are
-// always present, even when every other field is empty.
 type panFetchResult struct {
 	Source      string         `json:"source"`
 	Site        string         `json:"site"`
 	Title       string         `json:"title"`
 	Query       string         `json:"query"`
-	Base        string         `json:"base"`
+	Search      searchSummary  `json:"search"`
 	CloudTypes  []string       `json:"cloud_types,omitempty"`
 	Total       int            `json:"total"` // search hits before URL de-duplication
 	Recorded    int            `json:"recorded"`
@@ -737,13 +722,9 @@ type panFetchResult struct {
 	Warning     string         `json:"warning"`
 	DryRun      bool           `json:"dry_run"`
 	Links       []panFetchLink `json:"links"`
-	Mounts      []pan.Mount    `json:"mounts,omitempty"`
 	Warnings    []string       `json:"warnings,omitempty"`
 }
 
-// rejectPanFlags stops the pan path from silently ignoring flags that only
-// make sense for CMS (--out) or BT (--wait, qB tuning). --episodes is rejected
-// because PanSou returns whole-show share links, not episode files.
 func rejectPanFlags(cmd *cobra.Command, opts *episodeFetchOptions) error {
 	if opts.wait || strings.TrimSpace(opts.query) != "" {
 		return invalidArgument("episode fetch: --wait / --query are only valid with --source bt")
@@ -771,9 +752,6 @@ func rejectPanFlags(cmd *cobra.Command, opts *episodeFetchOptions) error {
 	return nil
 }
 
-// fetchPanLinks runs the pan pipeline without printing: PanSou search →
-// de-duplicate by URL → write source rows (kind=pan). It never transfers and
-// never writes files.
 func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetchOptions) (*panFetchResult, error) {
 	title := strings.TrimSpace(opts.title)
 	if title == "" {
@@ -787,32 +765,21 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 	}
 
 	sourcesPath := resolveSourcesPath(global, opts.sources)
-	sites, err := pan.LoadSites(sourcesPath)
-	if err != nil {
-		return nil, fmt.Errorf("episode fetch: %w", err)
-	}
-	site, err := findPanSite(sites, opts.site)
+	site, client, err := panSearchClient(sourcesPath, opts.site)
 	if err != nil {
 		return nil, err
 	}
-
-	client := pan.New(pan.Config{Base: site.Base, Types: site.CloudTypes()})
 	result := &panFetchResult{
 		Source:     "pan",
 		Site:       site.Key,
 		Title:      title,
 		Query:      title,
-		Base:       client.Base(),
 		CloudTypes: client.Types(),
 		Warning:    panTransferWarning,
 		DryRun:     opts.dryRun,
 		Links:      make([]panFetchLink, 0, 16),
 	}
 
-	// a pan fetch only records links (no file is written here), so a
-	// marker is a warning, not a refusal — the automatic landing decision is what
-	// actually writes, and it is blocked by the same marker. Saying so keeps the
-	// operator from expecting a later auto round to use the link.
 	panGuard := loadFetchWithdrawalGuard(ctx, global, opts)
 	result.Warnings = append(result.Warnings, panGuard.warnings...)
 	if panGuard.known && (panGuard.titleMarked || panGuard.blocked(opts.season, 0) || panGuard.anyEpisodeMarked()) {
@@ -820,30 +787,12 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 			"withdrawn, saving links only, auto will skip publication. "+fetchWithdrawRestoreHint)
 	}
 
-	mounts, mountErr := pan.DetectMounts()
-	switch {
-	case errors.Is(mountErr, pan.ErrMountsUnsupported):
-		result.Warnings = append(result.Warnings,
-			"cannot check rclone mounts outside Linux")
-	case mountErr != nil:
-		result.Warnings = append(result.Warnings, fmt.Sprintf("mount check failed: %v", mountErr))
-	default:
-		result.Mounts = mounts
-		switch {
-		case len(mounts) == 0:
-			result.Warnings = append(result.Warnings,
-				"no fuse.rclone mount, saving links only")
-		case site.MountRoot != "" && !mountCovers(mounts, site.MountRoot):
-			result.Warnings = append(result.Warnings, fmt.Sprintf(
-				"pan[%s].mount=%q is not mounted, check mount | grep fuse.rclone",
-				site.Key, site.MountRoot))
-		}
-	}
-
-	found, err := client.Search(ctx, title, 0)
+	report, err := client.SearchWithStatus(ctx, title, 0)
+	result.Search = summarizeSearch(report, err)
 	if err != nil {
-		return result, fmt.Errorf("episode fetch: pan %s search %q: %w", site.Key, title, err)
+		return result, fmt.Errorf("episode fetch: pan %s: %w", site.Key, err)
 	}
+	found := report.Results
 	result.Total = len(found)
 
 	// the links go through the same scoring engine and the same
@@ -871,8 +820,6 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 	if len(deduped) > 0 {
 		table, accepted, err = panScoredRows(pan.Candidates(site.Key, deduped), selector.Query{Title: title}, rules)
 		if err != nil {
-			// *selector.Error lists every link, its score and why it was dropped,
-			// and its hint names selection.pan.yaml.
 			return result, fmt.Errorf("episode fetch: %w", err)
 		}
 		if skipped := len(deduped) - len(accepted); skipped > 0 {
@@ -900,10 +847,8 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 		quality := pan.QualityForNote(link.Note)
 		result.Links = append(result.Links, panFetchLink{
 			URL:      link.URL,
-			Password: link.Password,
-			Note:     link.Note,
+			Provider: link.Type,
 			Source:   link.Source,
-			DateTime: link.DateTime,
 			Quality:  quality,
 			Priority: pan.PriorityForQuality(quality),
 			scoredCandidate: scoredCandidate{
@@ -925,13 +870,18 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 	}
 	defer st.Close()
 
+	private, err := download.NewFilePayloadStore(filepath.Join(filepath.Dir(dbPath), "downloads", "private"))
+	if err != nil {
+		return result, err
+	}
 	for _, row := range accepted {
 		link := &result.Links[positions[row.Index]]
-		// Until Transfer is implemented, locator is the share URL rather than a
-		// path inside the rclone mount. Keeping the URL is what makes the link re-checkable and
-		// transferable later.
 		kind := "pan"
-		locator := link.URL
+		hit := deduped[row.Index]
+		locator, err := download.KeepShare(ctx, private, download.Share{Provider: hit.Type, URL: hit.URL, Password: hit.Password})
+		if err != nil {
+			return result, err
+		}
 		priority := link.Priority
 		source := &registry.Source{Kind: &kind, Locator: &locator, Priority: &priority}
 		if opts.tmdbID > 0 {
@@ -942,17 +892,10 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 			season := opts.season
 			source.Season = &season
 		}
-		// Deliberately leave source.Quality NULL for pan rows. The store's
-		// unique identity includes quality, so writing the note's quality label
-		// would create a second row whenever PanSou's free-text note changes
-		// category between runs (same URL: "…4K…" today, no keyword tomorrow).
-		// The quality signal is carried by priority, which UpsertSource
-		// refreshes on every hit, and by the JSON/text output. Guaranteeing one
-		// row per URL is the point; quality is a derived hint, not an
-		// identity column.
+		// A note's advertised quality is a hint, not part of a source identity.
 		id, err := st.UpsertSource(ctx, source)
 		if err != nil {
-			return result, fmt.Errorf("episode fetch: record pan link %q: %w", link.URL, err)
+			return result, fmt.Errorf("episode fetch: record private share: %w", err)
 		}
 		link.SourceID = id
 		result.Recorded++
@@ -972,9 +915,27 @@ func panScoredRows(candidates []selector.Candidate, query selector.Query, rules 
 	inspect := *rules
 	inspect.RequireUnique = false
 	decision, err := selector.Pick(candidates, query, &inspect)
+	redact := func(rows []selector.Row) {
+		for i := range rows {
+			row := &rows[i]
+			if row.Filtered {
+				if strings.Contains(row.FilterReason, "short-form") {
+					row.FilterReason = "short-form"
+				} else {
+					row.FilterReason = "rejected by selection.pan.yaml"
+				}
+			}
+			row.Candidate = selector.Candidate{Site: "pan"}
+			row.Reasons = []string{fmt.Sprintf("score=%d", row.Score)}
+		}
+	}
+	if decision != nil {
+		redact(decision.Rows)
+	}
 	if err != nil {
 		var selectionErr *selector.Error
 		if errors.As(err, &selectionErr) {
+			redact(selectionErr.Rows)
 			return selectionErr.Rows, nil, err
 		}
 		return nil, nil, err
@@ -1063,16 +1024,7 @@ func printPanFetchResult(result *panFetchResult, asJSON bool) error {
 		return nil
 	}
 
-	fmt.Printf("site=%s  title=%s  query=%s  base=%s  cloud_types=%s\n",
-		result.Site, result.Title, result.Query, result.Base, strings.Join(result.CloudTypes, "/"))
-	if len(result.Mounts) == 0 {
-		fmt.Printf("mounts: no fuse.rclone mount\n")
-	} else {
-		for _, mount := range result.Mounts {
-			fmt.Printf("mount: %s  %s\n", mount.Path, mount.Device)
-		}
-	}
-
+	fmt.Printf("site=%s  title=%s  types=%s  partial=%t  remaining=%d\n", result.Site, result.Title, strings.Join(result.CloudTypes, "/"), result.Search.Partial, result.Search.Remaining)
 	const textLimit = 20
 	if len(result.Links) > 0 {
 		fmt.Printf("candidates by score (x rejected):\n")
@@ -1087,17 +1039,8 @@ func printPanFetchResult(result *panFetchResult, asJSON bool) error {
 		if quality == "" {
 			quality = "?"
 		}
-		fmt.Printf("  %s%s  [p=%-3d %-5s] %s  %s\n",
-			candidateMark(false, false, link.Filtered),
-			scoredScore(link.Score),
-			link.Priority, quality, link.URL, scoredReasons(link.ScoreReasons))
-		if note := shortenPanNote(link.Note, 100); note != "" {
-			fmt.Printf("            %s", note)
-			if link.Source != "" {
-				fmt.Printf("  (%s)", link.Source)
-			}
-			fmt.Println()
-		}
+		fmt.Printf("  %s%s  [p=%-3d %-5s] source_id=%d  %s\n",
+			candidateMark(false, false, link.Filtered), scoredScore(link.Score), link.Priority, quality, link.SourceID, scoredReasons(link.ScoreReasons))
 		if link.Filtered && link.FilterReason != "" {
 			fmt.Printf("            rejected: %s\n", link.FilterReason)
 		}
@@ -1111,22 +1054,8 @@ func printPanFetchResult(result *panFetchResult, asJSON bool) error {
 			result.Total, len(result.Links))
 		return nil
 	}
-	fmt.Printf("registered=%d transferred=%d  Manual fetch saves links only. Automatic transfers require transfer.qas and a mount.\n", result.Recorded, result.Transferred)
+	fmt.Printf("registered=%d transferred=%d  %s\n", result.Recorded, result.Transferred, panTransferWarning)
 	return nil
-}
-
-// shortenPanNote keeps the terminal list readable; notes are free text from
-// Telegram channels and can be arbitrarily long.
-func shortenPanNote(note string, limit int) string {
-	note = strings.TrimSpace(note)
-	if limit <= 0 {
-		return note
-	}
-	runes := []rune(note)
-	if len(runes) <= limit {
-		return note
-	}
-	return string(runes[:limit]) + "…"
 }
 
 func parseEpisodeBound(text string, fallback int) (int, error) {

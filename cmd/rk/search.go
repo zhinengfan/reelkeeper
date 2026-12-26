@@ -112,3 +112,25 @@ func newSourceSearchCmd() *cobra.Command {
 	cmd.Flags().StringVar(&query, "query", "", "Title to send to approved search sources")
 	return cmd
 }
+
+func panSearchClient(path, key string) (pan.Site, *pan.Client, error) {
+	doc, err := config.LoadSources(path)
+	if err != nil {
+		return pan.Site{}, nil, errors.New("episode fetch: invalid search configuration")
+	}
+	if doc.BuiltinSearch && (key == "" || key == pan.BuiltinBase) {
+		return pan.Site{Key: pan.BuiltinBase}, builtinSearch(doc, 20*time.Second), nil
+	}
+	sites, err := pan.LoadSites(path)
+	if err != nil {
+		return pan.Site{}, nil, errors.New("episode fetch: invalid search services")
+	}
+	site, err := findPanSite(sites, key)
+	if err != nil {
+		return pan.Site{}, nil, err
+	}
+	if site.Base == pan.BuiltinBase || site.Key == pan.BuiltinBase {
+		return pan.Site{}, nil, pan.ErrBuiltinApproval
+	}
+	return site, pan.New(pan.Config{Base: site.Base, Types: site.CloudTypes()}), nil
+}
