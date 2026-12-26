@@ -78,3 +78,48 @@ func TestServiceCatalogIsExplicitAndHasIndependentRoles(t *testing.T) {
 		}
 	}
 }
+
+func TestOfficialDrivesHaveScopedPrivateProfiles(t *testing.T) {
+	vault := Credentials{DataDir: t.TempDir()}
+	if _, err := vault.DriveHome("baidu", "north", false); err == nil {
+		t.Fatal("probe created credentials")
+	}
+	first, err := vault.DriveHome("baidu", "north", true)
+	if err != nil {
+		t.Fatal(err)
+	}
+	second, err := vault.DriveHome("quark", "north", true)
+	if err != nil || first == second {
+		t.Fatal("profiles overlap")
+	}
+	if _, err := vault.DriveHome("quark", "../other", true); err == nil {
+		t.Fatal("invalid profile")
+	}
+	if err := os.Chmod(first, 0755); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := vault.DriveHome("baidu", "north", true); err == nil {
+		t.Fatal("adopted shared profile")
+	}
+	s := Services{Drives: []Drive{{ID: "one", Official: true, Provider: "baidu", Account: strings.Repeat("a", 64)}, {ID: "two", Official: true, Provider: "quark", Account: strings.Repeat("b", 64), Destination: "0"}}}
+	if err := s.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if s.Drives[0].RemoteFolder() != "/apps/bdpan" {
+		t.Fatal("Baidu app directory")
+	}
+	bound := s.Drives[1].Identity()
+	s.Drives[1].Destination = "child"
+	if bound == s.Drives[1].Identity() {
+		t.Fatal("unbound destination")
+	}
+	s.Drives[1].Destination = ""
+	if s.Validate() == nil {
+		t.Fatal("assumed Quark root")
+	}
+	s.Drives[1].Destination = "0"
+	s.Drives[0].Destination = "/apps/bdpan/../elsewhere"
+	if s.Validate() == nil {
+		t.Fatal("invalid app destination")
+	}
+}

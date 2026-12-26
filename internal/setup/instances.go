@@ -69,12 +69,18 @@ func (p *Plan) instances(s *document, old *config.Sources, d Draft) error {
 	}
 	clear(seen)
 	for _, drive := range d.Drives {
-		if seen[drive.ID] || !safeText(drive.Name, drive.Provider, drive.Account) || !validRoot(drive.Root) {
+		if seen[drive.ID] || !safeText(drive.Name, drive.Provider, drive.Account, drive.Destination) || (!drive.Official || drive.Root != "") && !validRoot(drive.Root) {
 			return ErrInvalid
 		}
 		seen[drive.ID] = true
+		next := config.Drive{Provider: drive.Provider, Official: true, Destination: drive.Destination}
 		for _, prev := range old.Drives {
-			if prev.ID == drive.ID && (prev.Provider != drive.Provider || prev.Account != drive.Account || prev.Root != drive.Root) {
+			if prev.ID != drive.ID {
+				continue
+			}
+			changedAccount := prev.Account != "" && prev.Account != drive.Account
+			changedDestination := prev.Official && drive.Official && prev.RemoteFolder() != next.RemoteFolder()
+			if prev.Provider != drive.Provider || prev.Root != drive.Root || changedAccount || changedDestination {
 				return ErrIdentity
 			}
 		}
@@ -84,6 +90,7 @@ func (p *Plan) instances(s *document, old *config.Sources, d Draft) error {
 		s.set(row, "root", drive.Root)
 		s.set(row, "official", drive.Official)
 		s.set(row, "account", drive.Account)
+		s.set(row, "destination", drive.Destination)
 		s.set(row, "disabled", drive.Disabled)
 	}
 	return nil

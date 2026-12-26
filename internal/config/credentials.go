@@ -207,3 +207,29 @@ func (s Credentials) Forget(scope, ref string) error {
 	}
 	return os.Remove(filepath.Join(s.DataDir, "credentials", ref))
 }
+
+// DriveHome isolates CLI-managed sessions by provider and immutable instance ID.
+// Only an explicit administrator action may initialize an empty profile.
+func (s Credentials) DriveHome(provider, id string, create bool) (string, error) {
+	if (provider != "baidu" && provider != "quark") || !ValidServiceID(id) {
+		return "", errors.New("invalid drive identity")
+	}
+	base, err := s.directory(create)
+	if err != nil {
+		return "", err
+	}
+	path, err := filepath.Abs(filepath.Join(base, "drive-"+provider+"-"+id))
+	if err != nil {
+		return "", err
+	}
+	if create {
+		if err = os.Mkdir(path, 0700); err != nil && !os.IsExist(err) {
+			return "", err
+		}
+	}
+	info, err := os.Lstat(path)
+	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+		return "", errors.New("drive account requires a private profile")
+	}
+	return path, nil
+}

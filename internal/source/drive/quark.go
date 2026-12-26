@@ -31,7 +31,13 @@ func quarkResult(out officialOutput, action string, dest any) error {
 			Type, Action, Msg string
 			Data              json.RawMessage
 		}
-		if dec.Decode(&msg) != nil || msg.Action != action {
+		if dec.Decode(&msg) != nil {
+			return officialToolError(out)
+		}
+		if msg.Action == "not_authenticated" && msg.Code != nil && *msg.Code < 0 {
+			return ErrOfficialAuth
+		}
+		if msg.Action != action {
 			return officialToolError(out)
 		}
 		if msg.Type == "result" && len(msg.Data) != 0 && json.Unmarshal(msg.Data, dest) != nil {
@@ -63,8 +69,29 @@ func quarkResult(out officialOutput, action string, dest any) error {
 	}
 }
 
-func (d *Official) quarkAuthorize(ctx context.Context) error {
-	return quarkResult(d.command(ctx, "", "login"), "login", &struct{}{})
+func (d *Official) quarkAuthorize(ctx context.Context, code string) (OfficialAuth, error) {
+	args := []string{"login"}
+	if code != "" {
+		if !d.supports(ctx, "login", "--token") {
+			return OfficialAuth{}, ErrOfficialUnsupported
+		}
+		args = append(args, "--token", code)
+	}
+	out := d.command(ctx, "", args...)
+	var data struct {
+		AuthURL string `json:"auth_url"`
+		URL     string `json:"url"`
+	}
+	err := quarkResult(out, "login", &data)
+	if err != nil && code == "" {
+		if data.AuthURL == "" {
+			data.AuthURL = data.URL
+		}
+		if strings.HasPrefix(data.AuthURL, "https://") {
+			return OfficialAuth{Status: "authorization_required", authURL: data.AuthURL}, ErrOfficialAuth
+		}
+	}
+	return OfficialAuth{}, err
 }
 
 func (d *Official) quarkAccount(ctx context.Context) (string, error) {

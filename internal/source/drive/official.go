@@ -317,11 +317,14 @@ func (d *Official) Transfer(ctx context.Context, share OfficialShare, selected [
 	return d.quarkTransfer(ctx, r, link, ids)
 }
 
-func (d *Official) validDestination() bool {
-	if d.cfg.Provider == "baidu" {
-		return baiduDirectory(d.cfg.Destination)
+func ValidDestination(provider, folder string) bool {
+	if provider == "baidu" {
+		return baiduDirectory(folder)
 	}
-	return officialID.MatchString(d.cfg.Destination)
+	return provider == "quark" && officialID.MatchString(folder)
+}
+func (d *Official) validDestination() bool {
+	return ValidDestination(d.cfg.Provider, d.cfg.Destination)
 }
 
 func (d *Official) destinationFiles(ctx context.Context) (map[string]OfficialFile, error) {

@@ -299,6 +299,21 @@ func (d *Official) canAuthorize(ctx context.Context) bool {
 // Authorize runs only on administrator request. A Baidu confirmation is
 // single-use and valid only on the driver that received the challenge.
 func (d *Official) Authorize(ctx context.Context, confirmed bool) (OfficialAuth, error) {
+	return d.authorize(ctx, confirmed, "")
+}
+
+// AuthorizeCode is a separate, explicit action for headless Quark logins.
+func (d *Official) AuthorizeCode(ctx context.Context, code string) (OfficialAuth, error) {
+	if d.cfg.Provider != "quark" || len(code) == 0 || len(code) > 2048 || strings.HasPrefix(code, "-") || strings.ContainsAny(code, " \r\n\t\x00") {
+		return OfficialAuth{}, ErrOfficialConsent
+	}
+	if !d.cfg.PrivateArgs {
+		return OfficialAuth{}, ErrOfficialPrivateArgs
+	}
+	return d.authorize(ctx, false, code)
+}
+
+func (d *Official) authorize(ctx context.Context, confirmed bool, code string) (OfficialAuth, error) {
 	unlock, err := d.acquire(ctx)
 	if err != nil {
 		return OfficialAuth{}, err
@@ -325,8 +340,8 @@ func (d *Official) Authorize(ctx context.Context, confirmed bool) (OfficialAuth,
 		if err != nil {
 			return auth, err
 		}
-	} else if err := d.quarkAuthorize(ctx); err != nil {
-		return OfficialAuth{}, err
+	} else if auth, err := d.quarkAuthorize(ctx, code); err != nil {
+		return auth, err
 	}
 	id, err := d.account(ctx)
 	if err != nil {

@@ -103,7 +103,7 @@ func (r *Runner) advanceTransfer(ctx context.Context, j registry.DownloadJob, a 
 		}
 		receipt, callErr := r.delivery.Client.Transfer(ctx, s.Share.input(), s.selected(), s.Selection)
 		if receipt.State == drive.NotSent {
-			return r.remotePending(ctx, j, step, driveReason(callErr, "transfer_not_sent"), true)
+			return r.remotePending(ctx, j, step, DriveReason(callErr, "transfer_not_sent"), true)
 		}
 		if receipt.Selection != s.Selection {
 			return r.remotePending(ctx, j, step, "transfer_unknown", false)
@@ -123,7 +123,7 @@ func (r *Runner) advanceTransfer(ctx context.Context, j registry.DownloadJob, a 
 			if errors.Is(err, errDeliveryRecord) {
 				return r.waitDelivery(ctx, j, "delivery_record", 1)
 			}
-			return r.remotePending(ctx, j, step, driveReason(err, "transfer_unknown"), false)
+			return r.remotePending(ctx, j, step, DriveReason(err, "transfer_unknown"), false)
 		}
 		if err = r.hook(ctx, "transfer_confirmed", map[string]any{"attempt_id": a.ID}); err != nil {
 			return j, "transfer_confirmed", err

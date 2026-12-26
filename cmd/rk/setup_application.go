@@ -21,24 +21,26 @@ import (
 )
 
 type setupApplication struct {
-	write   sync.Mutex
-	saves   *saveController
-	dir     string
-	startup *rules.Snapshot
+	write    sync.Mutex
+	bindings driveBindings
+	saves    *saveController
+	dir      string
+	startup  *rules.Snapshot
 }
 
 type setupReport struct {
-	Revision        string       `json:"revision"`
-	RunningRevision string       `json:"running_revision"`
-	RestartRequired bool         `json:"restart_required"`
-	Reason          string       `json:"reason,omitempty"`
-	Applied         bool         `json:"applied,omitempty"`
-	Changes         []string     `json:"changes,omitempty"`
-	ChangedRules    []int        `json:"changed_rules,omitempty"`
-	ProtectedRules  []int        `json:"protected_rules,omitempty"`
-	Checks          []setupCheck `json:"checks,omitempty"`
-	Stages          saveStatus   `json:"stages"`
-	Favorites       *followView  `json:"favorites,omitempty"`
+	DriveAuth       *driveAuthView `json:"drive_auth,omitempty"`
+	Revision        string         `json:"revision"`
+	RunningRevision string         `json:"running_revision"`
+	RestartRequired bool           `json:"restart_required"`
+	Reason          string         `json:"reason,omitempty"`
+	Applied         bool           `json:"applied,omitempty"`
+	Changes         []string       `json:"changes,omitempty"`
+	ChangedRules    []int          `json:"changed_rules,omitempty"`
+	ProtectedRules  []int          `json:"protected_rules,omitempty"`
+	Checks          []setupCheck   `json:"checks,omitempty"`
+	Stages          saveStatus     `json:"stages"`
+	Favorites       *followView    `json:"favorites,omitempty"`
 }
 
 type setupStatus struct {
@@ -205,6 +207,12 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 		return report, nil
 	}
 	d := *c.Draft
+	if d.DriveAuth != nil {
+		if !reflect.DeepEqual(d, setup.Draft{DriveAuth: d.DriveAuth}) {
+			return nil, panel.ErrInvalid
+		}
+		return a.driveAuth(ctx, base, report, *d.DriveAuth, op, rec)
+	}
 	if d.Takeover != "" {
 		if !reflect.DeepEqual(d, setup.Draft{Takeover: d.Takeover}) {
 			return nil, panel.ErrInvalid
@@ -245,6 +253,11 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 	if err = a.bindFollow(ctx, p, base, d); err != nil {
 		report.Reason = setupIssue(err)
 		return report, nil
+	}
+	for _, dev := range p.Sources.Drives {
+		if dev.Official && !dev.Disabled && slices.ContainsFunc(d.Drives, func(item setup.Drive) bool { return item.ID == dev.ID }) {
+			report.Checks = append(report.Checks, checkDrive(ctx, dev, p.Vault))
+		}
 	}
 	var verified []config.Downloader
 	for _, dev := range p.Sources.Downloaders {

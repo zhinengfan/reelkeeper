@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zhinengfan/reelkeeper/internal/source/drive"
 	"github.com/zhinengfan/reelkeeper/internal/source/pan/panwire"
 )
 
@@ -83,13 +84,14 @@ type Downloader struct {
 }
 
 type Drive struct {
-	ID       string `yaml:"id" json:"id"`
-	Name     string `yaml:"name,omitempty" json:"name,omitempty"`
-	Provider string `yaml:"provider" json:"provider"`
-	Root     string `yaml:"root" json:"root"`
-	Account  string `yaml:"account,omitempty" json:"account,omitempty"`
-	Official bool   `yaml:"official,omitempty" json:"official,omitempty"`
-	Disabled bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`
+	ID          string `yaml:"id" json:"id"`
+	Name        string `yaml:"name,omitempty" json:"name,omitempty"`
+	Provider    string `yaml:"provider" json:"provider"`
+	Root        string `yaml:"root" json:"root"`
+	Account     string `yaml:"account,omitempty" json:"account,omitempty"`
+	Destination string `yaml:"destination,omitempty" json:"destination,omitempty"`
+	Official    bool   `yaml:"official,omitempty" json:"official,omitempty"`
+	Disabled    bool   `yaml:"disabled,omitempty" json:"disabled,omitempty"`
 }
 
 var serviceID = regexp.MustCompile(`^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$`)
@@ -106,8 +108,23 @@ func Endpoint(address string) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
+func (d Drive) RemoteFolder() string {
+	if d.Provider == "baidu" && d.Official && d.Destination == "" {
+		return "/apps/bdpan"
+	}
+	return d.Destination
+}
+
+func (d Drive) ValidFolder() bool { return drive.ValidDestination(d.Provider, d.RemoteFolder()) }
+
+var driveAccount = regexp.MustCompile(`^[0-9a-f]{64}$`)
+
 func (d Drive) Identity() string {
-	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%t", d.Provider, d.Account, d.Root, d.Official))))
+	binding := fmt.Sprintf("%s\x00%s\x00%s\x00%t", d.Provider, d.Account, d.Root, d.Official)
+	if d.Official {
+		binding += "\x00" + d.RemoteFolder()
+	}
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(binding)))
 }
 
 func (d Downloader) Identity() string {
@@ -228,8 +245,11 @@ func (s Services) Validate() error {
 		if d.Provider != "quark" && d.Provider != "baidu" && d.Provider != "aliyun" {
 			return fmt.Errorf("drive %s: unsupported provider", d.ID)
 		}
-		if d.Official && (d.Provider == "aliyun" || !ValidServiceID(d.Account)) {
+		if d.Official && (!d.ValidFolder() || !driveAccount.MatchString(d.Account)) {
 			return fmt.Errorf("drive %s: official transfer requires a supported provider and account", d.ID)
+		}
+		if d.Official && d.Root == "" {
+			continue
 		}
 		if !validRoot(d.Root) {
 			return fmt.Errorf("drive %s: an absolute delivery directory is required", d.ID)

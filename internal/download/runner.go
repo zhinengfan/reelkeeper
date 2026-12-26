@@ -127,7 +127,7 @@ func (r *Runner) adapterHandle(id string) ExternalHandle {
 func (r *Runner) matchesAttemptTarget(attempt registry.DownloadAttempt) bool {
 	if attempt.IsDelivery() {
 		d := r.delivery
-		return d != nil && attempt.DownloaderInstanceID == d.ID && attempt.Category != nil && *attempt.Category == d.Identity && attempt.SavePath != nil && *attempt.SavePath == d.Root
+		return d != nil && attempt.DownloaderInstanceID == d.ID && attempt.Category != nil && *attempt.Category == d.Identity && attempt.SavePath != nil && *attempt.SavePath == r.deliveryRoot(*d)
 	}
 	return r.cfg.Adapter != nil && attempt.DownloaderKind == r.cfg.AdapterKind && attempt.DownloaderInstanceID == r.cfg.AdapterInstanceID &&
 		attempt.SavePath != nil && filepath.Clean(*attempt.SavePath) == filepath.Clean(r.cfg.SavePath) &&

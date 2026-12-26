@@ -197,7 +197,7 @@ func (r *Runner) planHandoff(ctx context.Context, now time.Time, req ManualReque
 		}
 	} else {
 		for _, drive := range r.cfg.Drives {
-			if req.DriveID == drive.ID {
+			if req.DriveID == drive.ID && drive.Root != "" {
 				d = drive
 				break
 			}

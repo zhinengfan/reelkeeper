@@ -89,7 +89,7 @@ func ReadView(base *rules.Snapshot) (View, error) {
 		}
 	}
 	for _, drive := range doc.Drives {
-		d.Drives = append(d.Drives, Drive{ID: drive.ID, Name: drive.Name, Provider: drive.Provider, Root: drive.Root, Account: drive.Account, Official: drive.Official, Disabled: drive.Disabled})
+		d.Drives = append(d.Drives, Drive{ID: drive.ID, Name: drive.Name, Provider: drive.Provider, Root: drive.Root, Destination: drive.Destination, Account: drive.Account, Official: drive.Official, Disabled: drive.Disabled})
 	}
 	v.Draft = d
 	return v, nil

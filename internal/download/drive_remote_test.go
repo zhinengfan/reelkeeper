@@ -97,6 +97,7 @@ func remoteFixture(t *testing.T, provider string) (*fixture, *testDriveClient, S
 		c.files = append(c.files, drive.OfficialFile{ID: id, Name: name, Size: int64(len(remoteBytes)), Version: "v1", Ref: fmt.Sprintf("%x", sha256.Sum256([]byte(id)))})
 	}
 	f.cfg.Drives[1].Official = true
+	f.cfg.Drives[1].Root = ""
 	f.cfg.Drives[1].Client = c
 	share := Share{Provider: provider, URL: "https://share.invalid/s/private-id", Password: "demo-pass"}
 	f.cfg.SearchShares = func(_ context.Context, title string) ([]Share, bool, error) {

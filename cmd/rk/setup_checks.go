@@ -102,7 +102,7 @@ func storageChecks(ctx context.Context, dir, media string, doc *config.Sources, 
 		checkPath("incoming", d.ID, d.SavePath)
 	}
 	for _, d := range doc.Drives {
-		if !d.Disabled {
+		if !d.Disabled && d.Root != "" {
 			checkPath("delivery", d.ID, d.Root)
 		}
 	}
@@ -170,6 +170,11 @@ func connectionChecks(ctx context.Context, p *setup.Plan, draft setup.Draft) []s
 	for _, d := range p.Sources.Downloaders {
 		rows, _ := probeDevice(ctx, d, p.Vault)
 		checks = append(checks, rows...)
+	}
+	for _, d := range p.Sources.Drives {
+		if !d.Disabled && d.Official {
+			checks = append(checks, checkDrive(ctx, d, p.Vault))
+		}
 	}
 	for _, site := range p.Sources.CMS {
 		if !site.Alive {

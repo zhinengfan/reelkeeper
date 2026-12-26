@@ -2,7 +2,19 @@ package setup
 
 import "github.com/zhinengfan/reelkeeper/internal/config"
 
+type DriveAuthorization struct {
+	ID          string `json:"id"`
+	Provider    string `json:"provider"`
+	Destination string `json:"destination,omitempty"`
+	Operation   string `json:"operation"`
+	Code        string `json:"code,omitempty"`
+}
+
+func (DriveAuthorization) String() string   { return "[private authorization]" }
+func (DriveAuthorization) GoString() string { return "[private authorization]" }
+
 type Draft struct {
+	DriveAuth           *DriveAuthorization       `json:"drive_auth,omitempty"`
 	SearchPermissions   *config.SearchPermissions `json:"search_permissions,omitempty"`
 	MediaRoot           string                    `json:"media_root,omitempty"`
 	ServeURL            string                    `json:"serve_url,omitempty"`
@@ -67,13 +79,14 @@ type Downloader struct {
 }
 
 type Drive struct {
-	ID       string `json:"id"`
-	Name     string `json:"name"`
-	Provider string `json:"provider"`
-	Root     string `json:"root"`
-	Official bool   `json:"official,omitempty"`
-	Account  string `json:"account,omitempty"`
-	Disabled bool   `json:"disabled,omitempty"`
+	ID          string `json:"id"`
+	Name        string `json:"name"`
+	Provider    string `json:"provider"`
+	Root        string `json:"root"`
+	Official    bool   `json:"official,omitempty"`
+	Account     string `json:"account,omitempty"`
+	Destination string `json:"destination,omitempty"`
+	Disabled    bool   `json:"disabled,omitempty"`
 }
 
 type Schedule struct {

@@ -66,7 +66,7 @@ func (r *Runner) planShare(ctx context.Context, now time.Time, req ManualRequest
 	return local.planManual(ctx, now, req)
 }
 
-func driveReason(err error, fallback string) string {
+func DriveReason(err error, fallback string) string {
 	switch {
 	case errors.Is(err, drive.ErrOfficialAuth), errors.Is(err, drive.ErrOfficialAccount):
 		return "drive_authorization"
@@ -139,7 +139,7 @@ func (r *Runner) findRemote(ctx context.Context, j registry.DownloadJob, auth jo
 			}
 			files, err := d.Client.Manifest(ctx, s.input())
 			if err != nil {
-				reason = driveReason(err, "drive_manifest")
+				reason = DriveReason(err, "drive_manifest")
 				continue
 			}
 			spec, found := selectRemote(d, s, files, titles, j, auth)

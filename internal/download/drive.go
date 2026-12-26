@@ -32,9 +32,16 @@ func validateDrives(cfg *Config) error {
 		roots = append(roots, inst.SavePath)
 	}
 	for _, d := range cfg.Drives {
-		if d.Official && d.Provider == "aliyun" || d.ID == "" || used[d.ID] || d.Identity == "" || !filepath.IsAbs(d.Root) || filepath.Clean(d.Root) != d.Root ||
-			d.Provider != "baidu" && d.Provider != "quark" && d.Provider != "aliyun" {
+		supported := d.Provider == "baidu" || d.Provider == "quark" || d.Provider == "aliyun" && !d.Official
+		if !supported || d.ID == "" || used[d.ID] || d.Identity == "" {
 			return errors.New("download: invalid drive instance")
+		}
+		used[d.ID] = true
+		if d.Root == "" && d.Official {
+			continue
+		}
+		if !filepath.IsAbs(d.Root) || filepath.Clean(d.Root) != d.Root {
+			return errors.New("download: invalid drive directory")
 		}
 		if info, err := os.Lstat(d.Root); err == nil && !info.IsDir() {
 			return errors.New("download: a drive must use a real directory")
@@ -45,8 +52,14 @@ func validateDrives(cfg *Config) error {
 				return errors.New("download: drive directories must be separate from each other, downloads, library and private data")
 			}
 		}
-		used[d.ID] = true
 		roots = append(roots, d.Root)
 	}
 	return nil
+}
+
+func (r *Runner) deliveryRoot(d Drive) string {
+	if d.Root == "" && d.Official {
+		return r.cfg.StagingDir
+	}
+	return d.Root
 }

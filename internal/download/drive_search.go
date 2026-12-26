@@ -59,6 +59,9 @@ func (r *Runner) findDelivery(ctx context.Context, j registry.DownloadJob, auth 
 		drives = []Drive{*r.delivery}
 	}
 	for _, d := range drives {
+		if d.Root == "" {
+			continue
+		}
 		var spec deliverySpec
 		var err error
 		if r.handoff != nil {
@@ -138,10 +141,11 @@ func (r *Runner) searchDelivery(ctx context.Context, j registry.DownloadJob, aut
 		return j, "snapshot", err
 	}
 	name := deliveryName(spec)
+	path := r.deliveryRoot(d)
 	sub := store.DownloadSubmission{
 		JobVersion: j.Version, Delivery: &store.DeliveryBinding{Transfer: spec.Remote != nil},
 		Attempt: registry.DownloadAttempt{JobID: j.ID, DownloaderKind: kind, DownloaderInstanceID: d.ID,
-			SavePath: &d.Root, Category: &d.Identity, ExternalID: &stored.SHA256, PayloadRef: &stored.Ref, PayloadSHA256: &stored.SHA256, CandidateSnapshot: &snapshot},
+			SavePath: &path, Category: &d.Identity, ExternalID: &stored.SHA256, PayloadRef: &stored.Ref, PayloadSHA256: &stored.SHA256, CandidateSnapshot: &snapshot},
 		Episode: registry.DownloadAttemptEpisode{Season: spec.Season, Episode: spec.Episode, Bytes: &spec.Bytes, SourceRelPath: &name},
 	}
 	pairs, err := r.cfg.Store.CreateDownloadSubmissions(ctx, []store.DownloadSubmission{sub})

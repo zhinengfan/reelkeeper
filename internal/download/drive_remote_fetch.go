@@ -38,7 +38,7 @@ func (r *Runner) advanceCloudFetch(ctx context.Context, j registry.DownloadJob, 
 		}
 		fetched, err = r.delivery.Client.Fetch(ctx, target, dir)
 		if fetched.State == drive.NotSent {
-			return r.remotePending(ctx, j, step, driveReason(err, "fetch_not_sent"), true)
+			return r.remotePending(ctx, j, step, DriveReason(err, "fetch_not_sent"), true)
 		}
 		if hookErr := r.hook(ctx, "fetch_returned", map[string]any{"attempt_id": a.ID}); hookErr != nil {
 			return j, "fetch_returned", hookErr
@@ -47,7 +47,7 @@ func (r *Runner) advanceCloudFetch(ctx context.Context, j registry.DownloadJob, 
 		fetched, err = r.delivery.Client.InspectFetch(ctx, target, dir)
 	}
 	if err != nil || fetched.State != drive.Confirmed {
-		return r.remotePending(ctx, j, step, driveReason(err, "fetch_unknown"), false)
+		return r.remotePending(ctx, j, step, DriveReason(err, "fetch_unknown"), false)
 	}
 	step, err = r.recordFetchedFile(ctx, j, step, dir, target, fetched)
 	if err != nil {

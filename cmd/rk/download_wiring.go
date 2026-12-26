@@ -100,14 +100,8 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 	if err := catalog.Validate(); err != nil {
 		return nil, result, err
 	}
-	var drives []download.Drive
-	for _, d := range catalog.Drives {
-		if !d.Disabled {
-			drives = append(drives, download.Drive{ID: d.ID, Provider: d.Provider, Root: d.Root, Identity: d.Identity()})
-		}
-	}
+	drives, warnings := configuredDrives(catalog, vault)
 	var indexes download.Indexers
-	var warnings []string
 	for _, i := range catalog.Indexers {
 		if i.Disabled {
 			continue
@@ -154,6 +148,12 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 		MediaRoot: mediaRoot, PrivateDir: privateDir, StagingDir: stagingDir, LockDir: lockDir,
 		SavePath: target.SavePath, Category: target.Category, Instances: instances,
 		LegacyDefault: legacy && len(catalog.Downloaders) == 1, FFprobePath: "ffprobe", FFMpegPath: "ffmpeg", Logger: rklog.Default(),
+	}
+	for _, d := range drives {
+		if d.Official && d.Client != nil {
+			cfg.SearchShares = driveSearch(dataDir, sourcesPath, sources, timeout)
+			break
+		}
 	}
 	if len(indexes) > 0 {
 		cfg.Indexer = indexes
