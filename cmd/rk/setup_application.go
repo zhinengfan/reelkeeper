@@ -176,7 +176,7 @@ func lookupSetup[T any](dir, role, id string, body any) (*setup.Receipt, *T, err
 }
 
 func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft], op string) (any, error) {
-	if c.Draft == nil || c.RequestID == "" || c.BaseRevision == "" {
+	if !c.Valid() {
 		return nil, panel.ErrInvalid
 	}
 	var rec *setup.Receipt

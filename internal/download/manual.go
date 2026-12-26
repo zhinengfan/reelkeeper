@@ -28,6 +28,7 @@ type ManualEpisode struct {
 }
 
 type ManualRequest struct {
+	LocalPreview         bool
 	Torrent              []byte `json:"-"`
 	AcceptUnknownSeeders bool
 	TMDBID               int64
@@ -189,7 +190,7 @@ func (r *Runner) planManual(ctx context.Context, now time.Time, req ManualReques
 			return batch, fmt.Errorf("%w: %s", ErrAuthorization, reason)
 		}
 	}
-	if len(needs) > 0 {
+	if len(needs) > 0 && !req.LocalPreview {
 		plan, err := r.findSources(ctx, needs, titles)
 		batch.Partial = plan.round.Partial || err != nil
 		for _, q := range plan.round.Queries {

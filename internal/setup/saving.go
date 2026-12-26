@@ -167,3 +167,32 @@ func ReadSaving(raw []byte) (Saving, error) {
 	}
 	return s, nil
 }
+
+// SetPreference changes only the preference of enabled, wizard-managed grants.
+func (p *Plan) SetPreference(base *rules.Snapshot, preferred string) error {
+	doc, err := parse(base.Files[rules.RulesFile])
+	if err != nil {
+		return err
+	}
+	list := field(doc.root, "routing")
+	if list == nil {
+		return ErrInvalid
+	}
+	found := false
+	for _, row := range list.Content {
+		if value(row, "managed_by") != "setup" || value(row, "purpose") != "save" || value(row, "action") != rules.ActionDownload {
+			continue
+		}
+		minimum := value(row, "min_quality")
+		if ok, known := rules.MeetsQualityFloor(preferred, minimum); !known || !ok || minimum == "" || value(row, "preferred_quality") == "" {
+			return ErrInvalid
+		}
+		doc.set(row, "preferred_quality", preferred)
+		found = true
+	}
+	if !found {
+		return ErrInvalid
+	}
+	p.Updates[rules.RulesFile], err = doc.bytes()
+	return err
+}

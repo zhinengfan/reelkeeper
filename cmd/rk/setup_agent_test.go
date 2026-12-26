@@ -1,0 +1,185 @@
+package main
+
+import (
+	"context"
+	"crypto/sha256"
+	"errors"
+	"fmt"
+	"os"
+	"path/filepath"
+	"reflect"
+	"testing"
+	"time"
+
+	"github.com/zhinengfan/reelkeeper/internal/config"
+	"github.com/zhinengfan/reelkeeper/internal/panel"
+	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
+	"github.com/zhinengfan/reelkeeper/internal/setup"
+	"github.com/zhinengfan/reelkeeper/internal/store"
+)
+
+func agentFixture(t *testing.T) (*setupApplication, *store.Store, *wiringEnv) {
+	t.Helper()
+	a := fixtureSetup(t)
+	e := newWiringEnv(t)
+	data := setup.Draft{
+		MediaRoot: e.mediaRoot, DefaultDownloaderID: "library",
+		Downloaders: []setup.Downloader{{ID: "library", Driver: "qbittorrent", Name: "Home", URL: e.qb.URL, SavePath: e.savePath, Category: "rk", Username: wiringQBUser, Password: wiringQBPass}},
+		Indexers:    []setup.Indexer{{ID: "catalog", URL: e.prowlarr.URL, Driver: "prowlarr", Key: setup.Key{APIKey: wiringProwlarrKey}}},
+		Saving:      &setup.Saving{Manual: true, Intent: true, Kinds: []string{"bt"}, Preferred: "2160p", Minimum: "1080p"},
+		Schedule:    &setup.Schedule{Enabled: true, TimeZone: "UTC"},
+	}
+	applySetup(t, a, changeSetup(t, a, "init", data))
+	st, err := store.Open(filepath.Join(a.dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	name, day := "Example", "20200101"
+	ctx := context.Background()
+	for _, id := range []int64{51, 52} {
+		if err = st.CreateTitle(ctx, &registry.Title{TMDBID: id, NameEN: &name, MediaType: "tv", State: registry.StateWatching}); err != nil {
+			t.Fatal(err)
+		}
+		for _, n := range []int{1, 2, 3} {
+			if err = st.UpsertEpisode(ctx, &registry.Episode{TMDBID: id, Season: 2, Episode: n, AirDate: &day, State: episodeRowStatePtr(store.EpisodeStateDiscovered)}); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	if _, err = st.CreateSaveIntent(ctx, registry.LocalSaveIntent{TMDBID: 51, MediaType: "tv", Scope: registry.SaveScopeSeason, Season: intPtrCLI(2), Mode: registry.SaveModeOn, TargetQuality: "1080p"}); err != nil {
+		t.Fatal(err)
+	}
+	return a, st, e
+}
+
+func agentChange(t *testing.T, a *setupApplication, id string, d panel.AgentDraft) panel.Change[panel.AgentDraft] {
+	t.Helper()
+	s, err := a.AgentStatus(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return panel.Change[panel.AgentDraft]{RequestID: id, BaseRevision: s.Revision, Draft: &d}
+}
+
+func TestRestrictedAgentQueuePreviewApplyPause(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 8*time.Second)
+	defer cancel()
+	a, st, e := agentFixture(t)
+	pc, qc := e.counts()
+	for _, id := range []int64{51, 52} {
+		d := panel.AgentDraft{Action: panel.ActionSubmit, TMDBID: id, Season: 2, Episode: 2}
+		c := agentChange(t, a, fmt.Sprintf("episode-%d", id), d)
+		v, err := a.AgentPreview(ctx, c)
+		if err != nil || v.Count != 1 {
+			t.Fatalf("preview=%+v %v", v, err)
+		}
+		if jobs, err := st.ListJobs(ctx, store.JobFilter{TMDBID: id}); err != nil || len(jobs) != 0 {
+			t.Fatalf("preview wrote jobs %+v", jobs)
+		}
+		r, err := a.AgentApply(ctx, c)
+		if err != nil || r.Count != 1 || r.JobID <= 0 || r.Version <= 0 {
+			t.Fatalf("apply=%+v %v", r, err)
+		}
+		if repeated, err := a.AgentApply(ctx, c); err != nil || !reflect.DeepEqual(repeated, r) {
+			t.Fatalf("replay=%+v %v", repeated, err)
+		}
+		jobs, err := st.ListJobs(ctx, store.JobFilter{TMDBID: id})
+		if err != nil || len(jobs) != 1 || *jobs[0].Episode != 2 || (id == 51) != (jobs[0].Authorization == registry.JobAuthorizationIntent) {
+			t.Fatalf("wrong scope %+v", jobs)
+		}
+		pause := panel.AgentDraft{Action: panel.ActionPause, JobID: r.JobID, IfVersion: r.Version}
+		waiting, err := a.AgentApply(ctx, agentChange(t, a, fmt.Sprintf("pause-%d", id), pause))
+		if err != nil || waiting.State != "waiting" {
+			t.Fatalf("pause=%+v %v", waiting, err)
+		}
+		if _, err = a.AgentApply(ctx, agentChange(t, a, fmt.Sprintf("stale-%d", id), pause)); !errors.Is(err, panel.ErrConflict) {
+			t.Fatalf("stale version %v", err)
+		}
+		d.Action = panel.ActionWhy
+		why, err := a.AgentPreview(ctx, panel.Change[panel.AgentDraft]{Draft: &d})
+		if err != nil || why.Reason != registry.PausedByAgent || why.Version != waiting.Version {
+			t.Fatalf("why=%+v %v", why, err)
+		}
+		retry := panel.AgentDraft{Action: panel.ActionRetry, JobID: r.JobID, IfVersion: why.Version}
+		got, err := a.AgentApply(ctx, agentChange(t, a, fmt.Sprintf("retry-%d", id), retry))
+		if err != nil || got.State != "requested" {
+			t.Fatalf("retry=%+v %v", got, err)
+		}
+	}
+	if p, q := e.counts(); p != pc || !reflect.DeepEqual(q, qc) {
+		t.Fatal("local queue operations reached a service")
+	}
+}
+
+func TestRestrictedAgentPreferenceAndVerifiedTargetsOnly(t *testing.T) {
+	a, _, _ := agentFixture(t)
+	ctx := context.Background()
+	for _, d := range []panel.AgentDraft{
+		{DefaultDownloaderID: "missing"},
+		{Action: panel.ActionPreference, Preferred: "720p"},
+		{Action: panel.ActionSubmit, TMDBID: 52, Season: 2, Episode: 1, InboxID: "../file"},
+		{Action: panel.ActionSubmit, TMDBID: 52, Season: 2, Episode: 1, AcceptUnknownSeeders: true},
+	} {
+		if _, err := a.AgentApply(ctx, agentChange(t, a, "denied", d)); err == nil {
+			t.Fatalf("allowed %+v", d)
+		}
+	}
+	v, err := a.AgentApply(ctx, agentChange(t, a, "preference", panel.AgentDraft{Action: panel.ActionPreference, Preferred: "1080p"}))
+	if err != nil || v.Revision == "" {
+		t.Fatal(err)
+	}
+	view := adminStatus(t, a)
+	if view.Draft.Saving.Preferred != "1080p" || view.Draft.Saving.Minimum != "1080p" || view.Draft.Saving.Follow {
+		t.Fatal("changed more than preferred quality")
+	}
+	doc, err := config.LoadSources(filepath.Join(a.dir, rules.SourcesFile))
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := doc.Downloaders[0]
+	if err := setup.MarkVerified(d, config.Credentials{DataDir: a.dir}); err != nil {
+		t.Fatal(err)
+	}
+	ok, err := a.AgentApply(ctx, agentChange(t, a, "same", panel.AgentDraft{DefaultDownloaderID: d.ID}))
+	if err != nil || ok.DefaultDownloaderID != d.ID {
+		t.Fatalf("verified change %+v %v", ok, err)
+	}
+}
+
+func TestInboxIDBindsRegularFileContent(t *testing.T) {
+	dir := t.TempDir()
+	root := filepath.Join(dir, "inbox")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	content := []byte("example")
+	id := fmt.Sprintf("%x", sha256.Sum256(content))
+	path := filepath.Join(root, id+".torrent")
+	if err := os.WriteFile(path, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inboxTorrent(dir, id); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(path, []byte("replacement"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := inboxTorrent(dir, id); err == nil {
+		t.Fatal("accepted changed file")
+	}
+	outside := filepath.Join(dir, "another")
+	if err := os.WriteFile(outside, content, 0600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(path); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(outside, path); err != nil {
+		t.Skip(err)
+	}
+	if _, err := inboxTorrent(dir, id); err == nil {
+		t.Fatal("accepted symlink")
+	}
+}

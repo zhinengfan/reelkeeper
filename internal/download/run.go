@@ -56,7 +56,7 @@ func (r *Runner) RunDue(ctx context.Context, limit int) (RunReport, error) {
 		}
 		switch job.State {
 		case registry.JobWaiting:
-			if job.NextAttemptAt == nil {
+			if job.Paused() || job.NextAttemptAt == nil {
 				continue
 			}
 			at = time.Unix(*job.NextAttemptAt, 0)
@@ -154,7 +154,7 @@ func (r *Runner) advanceOne(ctx context.Context, job registry.DownloadJob, scope
 	if job.State.ClosesCoordinate() {
 		return job, "terminal", nil
 	}
-	if job.State == registry.JobWaiting && job.NextAttemptAt != nil && time.Unix(*job.NextAttemptAt, 0).After(r.now()) {
+	if job.Paused() || job.State == registry.JobWaiting && job.NextAttemptAt != nil && time.Unix(*job.NextAttemptAt, 0).After(r.now()) {
 		return job, "waiting", nil
 	}
 	bound, err := r.forJob(ctx, job)

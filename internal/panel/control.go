@@ -61,7 +61,7 @@ func (c AgentClient) Status(ctx context.Context) (AgentReport, error) {
 
 func (c AgentClient) Preview(ctx context.Context, change Change[AgentDraft]) (AgentReport, error) {
 	var report AgentReport
-	if !validAgentChange(change, false) {
+	if !ValidAgentChange(change, false) {
 		return report, ErrInvalid
 	}
 	err := localRequest(ctx, c.DataDir, agentDir, "/agent/preview", change, &report)
@@ -70,7 +70,7 @@ func (c AgentClient) Preview(ctx context.Context, change Change[AgentDraft]) (Ag
 
 func (c AgentClient) Apply(ctx context.Context, change Change[AgentDraft]) (AgentReport, error) {
 	var report AgentReport
-	if !validAgentChange(change, true) {
+	if !ValidAgentChange(change, true) {
 		return report, ErrInvalid
 	}
 	err := localRequest(ctx, c.DataDir, agentDir, "/agent/apply", change, &report)

@@ -72,7 +72,7 @@ func adminAPI[D any](app Admin[D]) http.HandlerFunc {
 		if !readJSON(w, r, 128<<10, &change) {
 			return
 		}
-		if !change.valid() {
+		if !change.Valid() {
 			reject(w, http.StatusBadRequest)
 			return
 		}
@@ -81,7 +81,7 @@ func adminAPI[D any](app Admin[D]) http.HandlerFunc {
 	}
 }
 
-func (change Change[D]) valid() bool {
+func (change Change[D]) Valid() bool {
 	return change.Draft != nil && revisionID.MatchString(change.RequestID) && revisionID.MatchString(change.BaseRevision)
 }
 

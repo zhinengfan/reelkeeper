@@ -147,8 +147,9 @@ func newAgentChangeCmd(global *globalOptions, name, short string) *cobra.Command
 	flags.Int64Var(&draft.JobID, "job-id", 0, "Job ID for pause or retry")
 	flags.Int64Var(&draft.IfVersion, "if-version", 0, "Expected version for pause or retry")
 	flags.StringVar(&draft.Preferred, "preferred", "", "Preferred resolution, for example 1080p")
+	flags.BoolVar(&draft.AcceptUnknownSeeders, "accept-unknown-seeders", false, "Accept unknown seeder count only for this inbox item")
 	flags.StringVar(&draft.InboxID, "inbox-id", "", "Optional inbox item ID for a submission")
-	for _, flag := range []string{"downloader", "action", "tmdb", "season", "episode", "job-id", "if-version", "preferred", "inbox-id"} {
+	for _, flag := range []string{"downloader", "action", "tmdb", "season", "episode", "job-id", "if-version", "preferred", "inbox-id", "accept-unknown-seeders"} {
 		cmd.MarkFlagsMutuallyExclusive("stdin", flag)
 	}
 	return cmd

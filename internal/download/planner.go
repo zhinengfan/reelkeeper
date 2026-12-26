@@ -23,21 +23,39 @@ type coordinate struct{ season, episode int }
 // Plan only reads policy/metadata/filesystem facts and writes Registry rows. It
 // never calls the downloader, payload store, publisher, verifier or scan hook.
 func (r *Runner) Plan(ctx context.Context, now time.Time) (PlanReport, error) {
-	return r.plan(ctx, now, 0)
+	return r.plan(ctx, now, planScope{})
 }
 
 func (r *Runner) PlanTitle(ctx context.Context, now time.Time, tmdbID int64) (PlanReport, error) {
 	if tmdbID <= 0 {
 		return PlanReport{Now: now.Unix()}, fmt.Errorf("download: PlanTitle requires a positive tmdb_id, got %d", tmdbID)
 	}
-	return r.plan(ctx, now, tmdbID)
+	return r.plan(ctx, now, planScope{tmdb: tmdbID})
+}
+
+type planScope struct {
+	tmdb            int64
+	season, episode int
+	preview         bool
+}
+
+// PlanSelection narrows an existing grant to one registered episode or season.
+// A preview never refreshes metadata, creates jobs or records telemetry.
+func (r *Runner) PlanSelection(ctx context.Context, now time.Time, key registry.EpisodeKey, preview bool) (PlanReport, error) {
+	if key.MediaType != "tv" || key.TMDBID <= 0 || key.Season <= 0 || key.Episode < 0 {
+		return PlanReport{}, ErrUnsupported
+	}
+	local := *r
+	local.cfg.RefreshDates = nil
+	return local.plan(ctx, now, planScope{tmdb: key.TMDBID, season: key.Season, episode: key.Episode, preview: preview})
 }
 
 // plan is the single planner implementation. onlyTMDBID == 0 means the full
 // round; a positive value narrows the intent set (and therefore every job write)
 // to that one title. Everything else — permission, save-mode, withdrawal,
 // exclusion, aired/quality checks and active-job de-duplication — is shared.
-func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (PlanReport, error) {
+func (r *Runner) plan(ctx context.Context, now time.Time, scope planScope) (PlanReport, error) {
+	onlyTMDBID := scope.tmdb
 	report := PlanReport{Now: now.Unix()}
 	if now.IsZero() {
 		now = r.now()
@@ -124,6 +142,9 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 			report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Season: key.Season, Episode: key.Episode, Scope: intent.Scope, Reason: reason, Detail: detail})
 		}
 		for _, episode := range episodes {
+			if scope.season != 0 && scope.season != episode.Season || scope.episode != 0 && scope.episode != episode.Episode {
+				continue
+			}
 			report.Considered++
 			coord := coordinate{season: episode.Season, episode: episode.Episode}
 			selected, ok := registry.ResolveSaveIntent(intents, title.MediaType, title.TMDBID, coord.season, coord.episode)
@@ -197,6 +218,10 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 			effective := auth.decision
 			effective.DownloadKinds = gate.allowedKinds
 			candidate.Route = r.snapshot(effective)
+			if scope.preview {
+				report.Created = append(report.Created, candidate)
+				continue
+			}
 			job, err := r.cfg.Store.CreateJob(ctx, candidate)
 			if errors.Is(err, store.ErrExists) {
 				skip("active_job", "")
@@ -230,6 +255,9 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 			}
 			report.Created = append(report.Created, job)
 		}
+	}
+	if scope.preview {
+		return report, nil
 	}
 	for key, eps := range plans {
 		if err := r.recordSkipped(ctx, key.tmdb, key.season, eps); err != nil {

@@ -130,6 +130,12 @@ const (
 	JobAuthorizationManual JobAuthorization = "manual"
 )
 
+const PausedByAgent = "agent_paused"
+
+func (j DownloadJob) Paused() bool {
+	return j.State == JobWaiting && j.WaitReason != nil && *j.WaitReason == PausedByAgent && j.ResumeState != nil
+}
+
 func (j DownloadJob) ValidGrant() bool {
 	switch j.Authorization {
 	case JobAuthorizationManual:

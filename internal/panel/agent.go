@@ -21,15 +21,16 @@ const (
 )
 
 type AgentDraft struct {
-	Action              AgentAction `json:"action,omitempty"`
-	DefaultDownloaderID string      `json:"default_downloader_id,omitempty"`
-	TMDBID              int64       `json:"tmdb,omitempty"`
-	Season              int         `json:"season,omitempty"`
-	Episode             int         `json:"episode,omitempty"`
-	JobID               int64       `json:"job_id,omitempty"`
-	IfVersion           int64       `json:"if_version,omitempty"`
-	Preferred           string      `json:"preferred,omitempty"`
-	InboxID             string      `json:"inbox_id,omitempty"`
+	AcceptUnknownSeeders bool        `json:"accept_unknown_seeders,omitempty"`
+	Action               AgentAction `json:"action,omitempty"`
+	DefaultDownloaderID  string      `json:"default_downloader_id,omitempty"`
+	TMDBID               int64       `json:"tmdb,omitempty"`
+	Season               int         `json:"season,omitempty"`
+	Episode              int         `json:"episode,omitempty"`
+	JobID                int64       `json:"job_id,omitempty"`
+	IfVersion            int64       `json:"if_version,omitempty"`
+	Preferred            string      `json:"preferred,omitempty"`
+	InboxID              string      `json:"inbox_id,omitempty"`
 }
 
 // AgentReport carries identifiers and reason codes, never setup forms or raw diagnostics.
@@ -79,16 +80,16 @@ func ReadAgentDraft(r io.Reader) (*AgentDraft, error) {
 	return &draft, nil
 }
 
-func validAgentChange(change Change[AgentDraft], apply bool) bool {
+func ValidAgentChange(change Change[AgentDraft], apply bool) bool {
 	if change.Draft == nil {
 		return false
 	}
 	d := *change.Draft
 	if d.Action == ActionStatus || d.Action == ActionWhy {
-		if apply || (change.RequestID != "" || change.BaseRevision != "") && !change.valid() {
+		if apply || (change.RequestID != "" || change.BaseRevision != "") && !change.Valid() {
 			return false
 		}
-	} else if !change.valid() {
+	} else if !change.Valid() {
 		return false
 	}
 
@@ -108,6 +109,7 @@ func validAgentChange(change Change[AgentDraft], apply bool) bool {
 		want.TMDBID, want.Season, want.Episode = d.TMDBID, d.Season, d.Episode
 		if d.Action == ActionSubmit && config.ValidServiceID(d.InboxID) {
 			want.InboxID = d.InboxID
+			want.AcceptUnknownSeeders = d.AcceptUnknownSeeders
 		}
 	case ActionPause, ActionRetry:
 		if d.JobID <= 0 || d.IfVersion <= 0 {
@@ -142,7 +144,7 @@ func agentAPI(app Agent) http.HandlerFunc {
 				return
 			}
 			apply := r.URL.Path == "/agent/apply"
-			if !validAgentChange(change, apply) {
+			if !ValidAgentChange(change, apply) {
 				reject(w, http.StatusBadRequest)
 				return
 			}
