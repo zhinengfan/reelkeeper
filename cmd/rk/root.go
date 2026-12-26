@@ -88,6 +88,8 @@ func buildRootCmd(started *bool) *cobra.Command {
 			return printVersion(cmd.OutOrStdout(), opts.json)
 		}},
 		newServeCmd(opts),
+		newPanelCmd(opts),
+		newAgentCmd(opts),
 		newAutoCmd(opts),
 		newStatusCmd(),
 		newDiscoverCmd(),
