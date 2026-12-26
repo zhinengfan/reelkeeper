@@ -112,7 +112,7 @@ func newOfficialFixture(t *testing.T, provider string) *officialFixture {
 	t.Helper()
 	cfg := OfficialConfig{Provider: provider, InstanceID: "primary", PrivateArgs: true,
 		Home: t.TempDir(), SkillDir: t.TempDir(), Timeout: 5 * time.Second}
-	f := &officialFixture{t: t, cfg: cfg, stage: t.TempDir(), share: OfficialShare{URL: "https://share.example/s/story", Password: "demo"}}
+	f := &officialFixture{t: t, cfg: cfg, stage: t.TempDir(), share: OfficialShare{URL: "https://" + shareHost(provider) + "/s/story", Password: "demo"}}
 	for _, dir := range []string{f.cfg.Home, f.stage} {
 		if err := os.Chmod(dir, 0700); err != nil {
 			t.Fatal(err)
@@ -131,14 +131,14 @@ func newOfficialFixture(t *testing.T, provider string) *officialFixture {
 	if provider == "baidu" {
 		f.cfg.Executable = filepath.Join(cfg.SkillDir, "bdpan")
 		f.cfg.Destination = "/apps/bdpan/selected"
-		write("bdpan", mockOfficial+mockBaidu)
+		write("bdpan", mockOfficial+strings.ReplaceAll(mockBaidu, "share.example", shareHost(provider)))
 		write("VERSION", "v1.7.8\n")
 		write("scripts/login.sh", mockBaiduLogin)
 		f.baiduDefaults()
 	} else {
 		f.cfg.Executable = filepath.Join(cfg.SkillDir, "node")
 		f.cfg.Destination = "folder"
-		write("node", mockOfficial+mockQuark)
+		write("node", mockOfficial+strings.ReplaceAll(mockQuark, "share.example", shareHost(provider)))
 		write("scripts/quark-drive.cjs", "")
 		write("SKILL.md", "---\nversion: 1.0.26\n---\n")
 		f.quarkDefaults()
@@ -440,7 +440,7 @@ func TestOfficialProfileAndPrivateInputs(t *testing.T) {
 	if string(raw) != "{}" || strings.Contains(fmt.Sprintf("%+v %#v", f.share, f.share), "story") {
 		t.Fatal("exposed a share argument")
 	}
-	for _, link := range []string{"http://share.example/s/story", "https://share.example/s/story?sig=private-failure", "https://user@share.example/s/story", "https://share.example/s/story?pwd=other"} {
+	for _, link := range []string{"https://share.example/s/story", "https://" + shareHost("baidu") + "/s/story", "http://" + shareHost("quark") + "/s/story", f.share.URL + "?sig=private-failure", "https://user@" + shareHost("quark") + "/s/story", f.share.URL + "?pwd=other"} {
 		if _, err := f.drive().Manifest(ctx, OfficialShare{URL: link, Password: "demo"}); !errors.Is(err, ErrOfficialEvidence) {
 			t.Fatalf("unsafe or ambiguous share: %v", err)
 		}

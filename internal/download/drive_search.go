@@ -48,6 +48,9 @@ func (r *Runner) deliveryInput(ctx context.Context, j registry.DownloadJob, a re
 }
 
 func (r *Runner) findDelivery(ctx context.Context, j registry.DownloadJob, auth jobAuthorization) (Drive, deliverySpec, string) {
+	if r.shareRef != "" {
+		return r.findRemote(ctx, j, auth, "delivery_missing")
+	}
 	var best deliverySpec
 	var chosen Drive
 	reason := "delivery_missing"
@@ -85,6 +88,9 @@ func (r *Runner) findDelivery(ctx context.Context, j registry.DownloadJob, auth 
 	}
 	if chosen.ID != "" {
 		return chosen, best, ""
+	}
+	if r.handoff == nil {
+		return r.findRemote(ctx, j, auth, reason)
 	}
 	return chosen, best, reason
 }
@@ -133,7 +139,7 @@ func (r *Runner) searchDelivery(ctx context.Context, j registry.DownloadJob, aut
 	}
 	name := deliveryName(spec)
 	sub := store.DownloadSubmission{
-		JobVersion: j.Version, Delivery: &store.DeliveryBinding{},
+		JobVersion: j.Version, Delivery: &store.DeliveryBinding{Transfer: spec.Remote != nil},
 		Attempt: registry.DownloadAttempt{JobID: j.ID, DownloaderKind: kind, DownloaderInstanceID: d.ID,
 			SavePath: &d.Root, Category: &d.Identity, ExternalID: &stored.SHA256, PayloadRef: &stored.Ref, PayloadSHA256: &stored.SHA256, CandidateSnapshot: &snapshot},
 		Episode: registry.DownloadAttemptEpisode{Season: spec.Season, Episode: spec.Episode, Bytes: &spec.Bytes, SourceRelPath: &name},

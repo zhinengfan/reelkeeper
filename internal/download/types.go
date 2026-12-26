@@ -312,6 +312,7 @@ type Config struct {
 	Store         Store
 	Adapter       BTDownloader
 	Drives        []Drive
+	SearchShares  func(context.Context, string) ([]Share, bool, error)
 	Indexer       BTIndexer
 	Instances     map[string]Instance
 	Identity      string

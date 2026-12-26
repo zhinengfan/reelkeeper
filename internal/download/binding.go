@@ -25,6 +25,7 @@ type driveRef struct {
 }
 
 type jobRoute struct {
+	ShareRef string         `json:"share_ref,omitempty"`
 	Drives   []driveRef     `json:"drives,omitempty"`
 	Handoff  *StoredPayload `json:"handoff,omitempty"`
 	Torrent  *StoredPayload `json:"torrent,omitempty"`
@@ -36,7 +37,7 @@ type jobRoute struct {
 }
 
 func (r *Runner) snapshot(decision rules.RouteDecision) string {
-	route := jobRoute{Kinds: r.availableKinds(decision.DownloadKinds), Torrent: r.input, Handoff: r.handoff}
+	route := jobRoute{Kinds: r.availableKinds(decision.DownloadKinds), Torrent: r.input, Handoff: r.handoff, ShareRef: r.shareRef}
 	if slices.Contains(route.Kinds, rules.SourceKindPan) {
 		for _, d := range r.cfg.Drives {
 			route.Drives = append(route.Drives, driveRef{ID: d.ID, Identity: d.Identity, Root: d.Root})
@@ -115,6 +116,12 @@ func (r *Runner) forJob(ctx context.Context, job registry.DownloadJob) (*Runner,
 				}
 			}
 		}
+	}
+	if route.ShareRef != "" {
+		if job.Authorization != registry.JobAuthorizationManual || len(route.Kinds) != 1 || route.Kinds[0] != rules.SourceKindPan || route.Torrent != nil || route.Handoff != nil || len(route.ShareRef) != 64 {
+			return nil, errTarget
+		}
+		bound.shareRef = route.ShareRef
 	}
 	if route.Torrent != nil || route.Handoff != nil {
 		if job.Authorization != registry.JobAuthorizationManual || len(route.Kinds) != 1 || route.Torrent != nil && route.Handoff != nil {
@@ -255,9 +262,9 @@ func (r *Runner) reconcileClosed(ctx context.Context, report *RecoveryReport) {
 		}
 		budget--
 		if a.IsDelivery() {
-			if err := bound.reconcileDelivery(ctx, job, a); err != nil {
+			if complete, err := bound.reconcileDelivery(ctx, job, a); err != nil {
 				report.Errors = append(report.Errors, err.Error())
-			} else {
+			} else if complete {
 				report.Reconciled++
 			}
 			continue

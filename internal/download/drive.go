@@ -11,6 +11,8 @@ import (
 
 type Drive struct {
 	ID, Provider, Root, Identity string
+	Official                     bool
+	Client                       DriveClient
 }
 
 func validateDrives(cfg *Config) error {
@@ -30,7 +32,7 @@ func validateDrives(cfg *Config) error {
 		roots = append(roots, inst.SavePath)
 	}
 	for _, d := range cfg.Drives {
-		if d.ID == "" || used[d.ID] || d.Identity == "" || !filepath.IsAbs(d.Root) || filepath.Clean(d.Root) != d.Root ||
+		if d.Official && d.Provider == "aliyun" || d.ID == "" || used[d.ID] || d.Identity == "" || !filepath.IsAbs(d.Root) || filepath.Clean(d.Root) != d.Root ||
 			d.Provider != "baidu" && d.Provider != "quark" && d.Provider != "aliyun" {
 			return errors.New("download: invalid drive instance")
 		}

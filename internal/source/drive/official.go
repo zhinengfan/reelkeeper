@@ -175,9 +175,19 @@ func officialName(name string) bool {
 		!strings.ContainsAny(name, "/\\") && strings.IndexFunc(name, unicode.IsControl) < 0
 }
 
-func (s OfficialShare) link() (string, error) {
+func shareHost(provider string) string {
+	if provider == "baidu" {
+		return "pan.baidu.com"
+	}
+	if provider == "quark" {
+		return "pan.quark.cn"
+	}
+	return ""
+}
+
+func (s OfficialShare) link(provider string) (string, error) {
 	u, err := url.Parse(s.URL)
-	if err != nil || u.Scheme != "https" || u.Hostname() == "" || u.User != nil || u.Fragment != "" ||
+	if err != nil || u.Scheme != "https" || u.Host == "" || !strings.EqualFold(u.Host, shareHost(provider)) || u.RawPath != "" || u.User != nil || u.Fragment != "" ||
 		!strings.HasPrefix(u.Path, "/s/") || !officialID.MatchString(strings.TrimPrefix(u.Path, "/s/")) {
 		return "", ErrOfficialEvidence
 	}
@@ -198,7 +208,7 @@ func (s OfficialShare) link() (string, error) {
 // Manifest lists files only. A malformed or incomplete page invalidates the
 // entire result, including files from earlier pages.
 func (d *Official) Manifest(ctx context.Context, share OfficialShare) ([]OfficialFile, error) {
-	link, err := share.link()
+	link, err := share.link(d.cfg.Provider)
 	if err != nil {
 		return nil, err
 	}
@@ -274,7 +284,7 @@ func (d *Official) Transfer(ctx context.Context, share OfficialShare, selected [
 	if len(selected) == 0 || approvedRef != r.Selection {
 		return r, ErrOfficialConsent
 	}
-	link, err := share.link()
+	link, err := share.link(d.cfg.Provider)
 	if err != nil || !d.validDestination() {
 		return r, ErrOfficialEvidence
 	}

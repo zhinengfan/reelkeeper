@@ -106,6 +106,12 @@ func (r *Runner) advanceDelivery(ctx context.Context, j registry.DownloadJob) (r
 		return r.waitDelivery(ctx, j, "staging_filesystem", 1)
 	}
 	if j.State == registry.JobQueued {
+		if spec.Remote != nil {
+			if r.delivery.Client == nil {
+				return r.waitDelivery(ctx, j, "drive_unavailable", 1)
+			}
+			return r.advanceTransfer(ctx, j, a, spec, auth.config)
+		}
 		out, err := r.transition(ctx, j, registry.JobDownloading, registry.JobTransition{})
 		return out, "handoff", err
 	}
@@ -115,6 +121,12 @@ func (r *Runner) advanceDelivery(ctx context.Context, j registry.DownloadJob) (r
 	}
 	if step.State == registry.SubmissionConfirmed {
 		return r.acceptDelivery(ctx, j, a, spec, step)
+	}
+	if spec.Remote != nil {
+		if r.delivery.Client == nil {
+			return r.waitDelivery(ctx, j, "drive_unavailable", 1)
+		}
+		return r.advanceCloudFetch(ctx, j, a, spec, auth.config, step, dir)
 	}
 	if step.State == registry.SubmissionPending {
 		var out registry.DownloadJob
@@ -208,6 +220,9 @@ func (r *Runner) acceptDelivery(ctx context.Context, j registry.DownloadJob, a r
 	if err != nil || receipt.Size != spec.Bytes || spec.SHA256 != "" && spec.SHA256 != receipt.Digest {
 		return r.waitDelivery(ctx, j, "delivery_record", 1)
 	}
+	if spec.Remote != nil && r.promoteFetched(ctx, step, r.deliveryPath(j, a, spec)) != nil {
+		return r.waitDelivery(ctx, j, "staging_changed", 1)
+	}
 	ledger, err := r.ledgerFor(ctx, a.ID, j)
 	if err != nil {
 		return j, "ledger", err
@@ -220,20 +235,24 @@ func (r *Runner) acceptDelivery(ctx context.Context, j registry.DownloadJob, a r
 	return out, "delivery_fetched", err
 }
 
-func (r *Runner) reconcileDelivery(ctx context.Context, j registry.DownloadJob, a registry.DownloadAttempt) error {
-	if _, err := r.deliveryInput(ctx, j, a); err != nil {
-		return err
-	}
-	step, err := r.cfg.Store.DeliveryStep(ctx, a.ID, registry.DeliveryFetch)
-	if err != nil {
-		return err
-	}
-	// A local copy has no remote side effect. Wait for the task lock before retiring it.
+func (r *Runner) reconcileDelivery(ctx context.Context, j registry.DownloadJob, a registry.DownloadAttempt) (bool, error) {
 	unlock, err := r.lockJob(ctx, j)
 	if err != nil {
-		return err
+		return false, err
 	}
 	defer unlock()
+	spec, err := r.deliveryInput(ctx, j, a)
+	if err != nil {
+		return false, err
+	}
+	if spec.Remote != nil {
+		return r.reconcileRemote(ctx, j, a, spec)
+	}
+	// A local copy has no remote side effect.
+	step, err := r.cfg.Store.DeliveryStep(ctx, a.ID, registry.DeliveryFetch)
+	if err != nil {
+		return false, err
+	}
 	_, err = r.cfg.Store.AdvanceDelivery(ctx, step, j.Version, registry.SubmissionFailed, "", "")
-	return err
+	return err == nil, err
 }

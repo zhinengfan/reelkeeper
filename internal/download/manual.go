@@ -30,6 +30,7 @@ type ManualEpisode struct {
 type ManualRequest struct {
 	Source               string
 	DriveID              string
+	ShareRef             string `json:"-"`
 	File                 string `json:"-"`
 	LocalPreview         bool
 	Torrent              []byte `json:"-"`
@@ -73,6 +74,12 @@ func (r *Runner) PlanEpisodes(ctx context.Context, now time.Time, req ManualRequ
 		local := *r
 		local.kinds = []string{req.Source}
 		r = &local
+	}
+	if req.ShareRef != "" {
+		if req.Source != rules.SourceKindPan || req.File != "" || req.Torrent != nil || req.AcceptUnknownSeeders {
+			return ManualBatch{}, ErrUnsupported
+		}
+		return r.planShare(ctx, now, req)
 	}
 	if req.File != "" || req.DriveID != "" {
 		if req.Torrent != nil || req.AcceptUnknownSeeders {

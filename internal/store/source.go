@@ -144,3 +144,17 @@ WHERE id = ?`, time.Now().Unix(), id)
 	}
 	return nil
 }
+
+// ShareRef resolves only new private search results. A legacy plaintext locator
+// is never sent to a downloader or returned in a diagnostic.
+func (s *Store) ShareRef(ctx context.Context, id, tmdbID int64, season int) (string, error) {
+	var ref string
+	err := s.db.QueryRowContext(ctx, `SELECT substr(locator,7) FROM source
+WHERE id=? AND kind='pan' AND (alive IS NULL OR alive=1) AND episode IS NULL
+  AND (tmdb_id IS NULL OR tmdb_id=?) AND (season IS NULL OR season=?)
+  AND substr(locator,1,6)='share:'`, id, tmdbID, season).Scan(&ref)
+	if errors.Is(err, sql.ErrNoRows) || err == nil && !deliveryDigest(ref) {
+		return "", ErrNotFound
+	}
+	return ref, err
+}

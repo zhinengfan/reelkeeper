@@ -129,3 +129,36 @@ func TestDeliveryConfirmsEachStepOnce(t *testing.T) {
 		}
 	}
 }
+
+func TestShareRefRequiresPrivateLiveSelection(t *testing.T) {
+	s, ctx := newStore(t)
+	registerFavoriteTitle(t, s, 413)
+	digest := strings.Repeat("f", 64)
+	for _, tc := range []struct {
+		kind, locator string
+		live          bool
+		ok            bool
+	}{
+		{"pan", "share:" + digest, true, true},
+		{"bt", "share:" + digest, true, false},
+		{"pan", "https://files.invalid/s/old", true, false},
+		{"pan", "share:" + strings.Repeat("z", 64), true, false},
+		{"pan", "share:" + digest, false, false},
+	} {
+		row := &registry.Source{Kind: &tc.kind, Locator: &tc.locator, TMDBID: p(int64(413)), Season: p(3), Alive: &tc.live}
+		id, err := s.UpsertSource(ctx, row)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, err := s.ShareRef(ctx, id, 413, 2); !errors.Is(err, store.ErrNotFound) {
+			t.Fatal("wrong season")
+		}
+		if _, err := s.ShareRef(ctx, id, 42, 3); !errors.Is(err, store.ErrNotFound) {
+			t.Fatal("wrong title")
+		}
+		ref, err := s.ShareRef(ctx, id, 413, 3)
+		if tc.ok && (err != nil || ref != digest) || !tc.ok && (!errors.Is(err, store.ErrNotFound) || ref != "") {
+			t.Fatal(tc, err)
+		}
+	}
+}

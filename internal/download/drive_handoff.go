@@ -42,10 +42,11 @@ type deliverySpec struct {
 	Identity      string
 	Device, Inode uint64
 	Modified      int64
+	Remote        *remoteDelivery `json:",omitempty"`
 }
 
 func (s deliverySpec) matches(j registry.DownloadJob, d Drive) bool {
-	return s.DriveID == d.ID && s.Identity == d.Identity && s.TMDBID == j.TMDBID && s.Season == *j.Season && s.Episode == *j.Episode && s.Bytes > 0 && safeDeliveryName(s.File, s.Season, s.Episode)
+	return s.DriveID == d.ID && s.Identity == d.Identity && s.TMDBID == j.TMDBID && s.Season == *j.Season && s.Episode == *j.Episode && s.Bytes > 0 && safeDeliveryName(s.File, s.Season, s.Episode) && (s.Remote == nil || s.Remote.valid(s, d))
 }
 
 func safeDeliveryName(file string, season, episode int) bool {

@@ -45,6 +45,7 @@ type episodeFetchOptions struct {
 	source      string
 	handoffFile string
 	handoffID   string
+	shareID     int64
 	query       string
 	aliases     []string // BT-only: operator-asserted trusted names (--alias)
 	wait        bool
@@ -128,7 +129,8 @@ func newEpisodeFetchCmd(global *globalOptions) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Preview results and planned writes without saving")
 
 	cmd.Flags().StringVar(&opts.source, "source", "cms", "Source type: cms, bt or pan")
-	cmd.Flags().StringVar(&opts.handoffID, "instance", "", "Configured downloader (bt) or drive (pan) for --file")
+	cmd.Flags().StringVar(&opts.handoffID, "instance", "", "Downloader or drive for --file, or an authorized drive for --share-id")
+	cmd.Flags().Int64Var(&opts.shareID, "share-id", 0, "Use one saved pan search result for the specified episodes")
 	cmd.Flags().StringVar(&opts.handoffFile, "file", "", "Completed video relative to --instance, one episode only")
 	cmd.Flags().StringVar(&opts.torrentFile, "torrent", "", "Local .torrent file for this manual BT request, no indexer required")
 	cmd.Flags().BoolVar(&opts.acceptUnknownSeeders, "accept-unknown-seeders", false, "Accept unknown seeder count for this local torrent only")
@@ -153,7 +155,11 @@ func newEpisodeFetchCmd(global *globalOptions) *cobra.Command {
 // runEpisodeFetch executes the command and renders its result.
 func runEpisodeFetch(ctx context.Context, cmd *cobra.Command, global *globalOptions, opts *episodeFetchOptions) error {
 	opts.source = strings.ToLower(strings.TrimSpace(opts.source))
-	if opts.handoffFile != "" || opts.handoffID != "" {
+	if opts.shareID != 0 || cmd != nil && cmd.Flags().Changed("share-id") {
+		if opts.shareID < 1 || opts.source != "pan" || opts.episodes == "" || opts.handoffFile != "" {
+			return invalidArgument("use --share-id NUMBER with --source pan and --episodes, without --file")
+		}
+	} else if opts.handoffFile != "" || opts.handoffID != "" {
 		if opts.handoffFile == "" || opts.handoffID == "" || opts.torrentFile != "" || (opts.source != "pan" && opts.source != "bt") ||
 			opts.site != "" || opts.downloadSavePath != "" || opts.downloadCategory != "" {
 			return invalidArgument("use --file RELATIVE --instance ID with one episode and --source bt or pan")

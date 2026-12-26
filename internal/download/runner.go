@@ -17,6 +17,7 @@ import (
 type Runner struct {
 	input    *StoredPayload
 	handoff  *StoredPayload
+	shareRef string
 	kinds    []string
 	delivery *Drive
 	cfg      Config

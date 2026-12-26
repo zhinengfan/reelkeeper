@@ -213,6 +213,12 @@ func runManualBTFetch(ctx context.Context, rt *manualBTRuntime, opts *episodeFet
 		source = rules.SourceKindBT
 	}
 	req := download.ManualRequest{Source: source, File: opts.handoffFile, DriveID: opts.handoffID, TMDBID: tmdbID, Season: opts.season, All: strings.EqualFold(spec, "all"), Upgrade: opts.upgrade, DryRun: opts.dryRun}
+	if opts.shareID != 0 {
+		req.ShareRef, err = rt.st.ShareRef(ctx, opts.shareID, tmdbID, opts.season)
+		if err != nil {
+			return nil, errors.New("episode fetch: private share unavailable or registered for another title or season")
+		}
+	}
 	if opts.torrentFile != "" {
 		req.Torrent, err = readTorrentFile(opts.torrentFile)
 		if err != nil {
