@@ -195,6 +195,14 @@ func retryableTransportError(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "stream error: stream id")
 }
 
+var errMissingAPIKey = errors.New("TMDB_API_KEY is not set")
+
+// RequiresAuthorization identifies configuration failures that retrying
+// the same credentials cannot fix.
+func RequiresAuthorization(err error) bool {
+	return errors.Is(err, errMissingAPIKey) || errors.Is(err, httpStatusError(http.StatusUnauthorized)) || errors.Is(err, httpStatusError(http.StatusForbidden))
+}
+
 type httpStatusError int
 
 func (s httpStatusError) Error() string {
@@ -203,7 +211,7 @@ func (s httpStatusError) Error() string {
 
 func (c *Client) get(ctx context.Context, endpoint string, extra url.Values, out any) error {
 	if c.apiKey == "" {
-		return fmt.Errorf("tmdb %s: TMDB_API_KEY is not set", endpoint)
+		return fmt.Errorf("tmdb %s: %w", endpoint, errMissingAPIKey)
 	}
 	requestURL, err := c.endpointURL(endpoint, extra)
 	if err != nil {

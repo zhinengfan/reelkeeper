@@ -102,15 +102,19 @@ type MaintainFunc func(ctx context.Context) (*MaintainReport, error)
 // lifecycle counters: maintenance never writes title.state, it fills missing
 // episodes of titles that are already Available/Watching.
 type MaintainReport struct {
-	// Limit is the per-round budget the pass was given (0 = unlimited).
+	// Limit is the title budget. Metadata checks have a separate budget.
 	Limit int `json:"limit"`
-	// Season is the season the pass maintained.
+	// Season is omitted when rows cover more than one season.
 	Season int `json:"season,omitempty"`
 	// Favorites and Others are how many titles of each group this pass picked;
 	// Deferred is how many candidates the budget did not reach.
-	Favorites int `json:"favorites"`
-	Others    int `json:"others"`
-	Deferred  int `json:"deferred"`
+	Favorites       int              `json:"favorites"`
+	Others          int              `json:"others"`
+	Deferred        int              `json:"deferred"`
+	MetadataChecked int              `json:"metadata_checked,omitempty"`
+	Cooling         int              `json:"cooling,omitempty"`
+	Reasons         map[string]int   `json:"reasons,omitempty"`
+	Sources         []MaintainSource `json:"sources,omitempty"`
 	// Filled is the number of episodes written (streams, not downloads).
 	Filled int `json:"filled"`
 	// AlreadyComplete counts titles whose known episodes all have a file (no
@@ -144,20 +148,36 @@ func (r *MaintainReport) RecordFailure(text string, cause error) {
 	r.Failures = append(r.Failures, cause)
 }
 
-// MaintainRow is one title of the maintenance pass.
+// MaintainSource summarizes a source once per pass, including recovery.
+type MaintainSource struct {
+	Source      string     `json:"source"`
+	Reason      string     `json:"reason,omitempty"`
+	Failures    int        `json:"consecutive_failures"`
+	LastAttempt time.Time  `json:"last_attempt"`
+	RetryAt     *time.Time `json:"next_attempt_at,omitempty"`
+	RecoveredAt *time.Time `json:"recovered_at,omitempty"`
+}
+
+// MaintainRow is one season of a title in the maintenance pass.
 type MaintainRow struct {
-	TMDBID    int64  `json:"tmdb_id"`
-	Name      string `json:"name"`
-	State     string `json:"state,omitempty"`
-	Favorited bool   `json:"favorited,omitempty"`
+	Season    int        `json:"season,omitempty"`
+	Stage     string     `json:"stage,omitempty"`
+	Reason    string     `json:"reason,omitempty"`
+	RetryAt   *time.Time `json:"next_attempt_at,omitempty"`
+	Next      string     `json:"next_action,omitempty"`
+	TMDBID    int64      `json:"tmdb_id"`
+	Name      string     `json:"name"`
+	State     string     `json:"state,omitempty"`
+	Favorited bool       `json:"favorited,omitempty"`
 	// Action is one of: applied | dry-run | already-complete | no-source |
-	// needs-repair | download-required | blocked | skipped-not-tv | failed.
+	// needs-repair | download-required | blocked | failed.
 	Action          string `json:"action"`
 	Missing         int    `json:"missing,omitempty"`
 	Filled          int    `json:"filled"`
 	StillMissing    int    `json:"still_missing"`
 	MissingEpisodes []int  `json:"missing_episodes,omitempty"`
 	FilledEpisodes  []int  `json:"filled_episodes,omitempty"`
+	Unverified      []int  `json:"unverified,omitempty"`
 	RefusedEpisodes []int  `json:"refused_episodes,omitempty"`
 	FailedEpisode   int    `json:"failed_episode,omitempty"`
 	Unregistered    []int  `json:"published_unregistered,omitempty"`
@@ -426,6 +446,14 @@ func (r *Runner) logMaintain(ctx context.Context, maintained *MaintainReport, er
 		fields["already_complete"] = maintained.AlreadyComplete
 		fields["no_source"] = maintained.NoSource
 		fields["needs_repair"] = maintained.NeedsRepair
+		fields["metadata_checked"] = maintained.MetadataChecked
+		fields["cooling"] = maintained.Cooling
+		if len(maintained.Reasons) > 0 {
+			fields["reasons"] = maintained.Reasons
+		}
+		if len(maintained.Sources) > 0 {
+			fields["sources"] = maintained.Sources
+		}
 		fields["failed"] = maintained.Failed
 	}
 	if err != nil {

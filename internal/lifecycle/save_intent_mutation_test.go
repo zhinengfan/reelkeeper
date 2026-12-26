@@ -86,6 +86,10 @@ func TestPruneSerializesIntentWithStateTransition(t *testing.T) {
 
 type planOnlyBTAdapter struct{ download.BTDownloader }
 
+func (planOnlyBTAdapter) Capabilities() download.Capabilities {
+	return download.Capabilities{Submit: true, Inspect: true, ListFiles: true}
+}
+
 type sufficientTestSpace struct{}
 
 func (sufficientTestSpace) Check(context.Context, string, download.CapacityPolicy) (download.CapacityResult, error) {

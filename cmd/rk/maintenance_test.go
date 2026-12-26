@@ -137,9 +137,7 @@ func equalIDs(got, want []int64) bool {
 func TestMaintainFavoritesFirstThenNonFavorites(t *testing.T) {
 	const favoriteID, otherID = 4321, 4322
 	env := newFullSeasonEnv(t)
-	// Each show's TMDB list must match what its site carries: the metadata re-check
-	// now runs on every picked title, and a TMDB list longer than the site's would
-	// (correctly) report a no-source gap instead of "complete".
+	// Both initially complete titles fit in the metadata budget.
 	env.tmdb = newPerTitleSeasonTMDB(t, map[int64][]string{
 		favoriteID: {"第1期", "第2期", "第3期"},
 		otherID:    {"第1期", "第2期"},
@@ -303,17 +301,16 @@ func TestMaintainReportsMissingFileAsRepair(t *testing.T) {
 	if !strings.Contains(row.Detail, "rk library reconcile") {
 		t.Errorf("detail = %q, want it to point at the 056 repair command", row.Detail)
 	}
-	if maintain.NeedsRepair != 1 || maintain.Filled != 0 {
-		t.Fatalf("maintain = needs_repair %d / filled %d, want 1/0", maintain.NeedsRepair, maintain.Filled)
+	if maintain.NeedsRepair != 1 || maintain.Filled != 1 || fmt.Sprint(row.FilledEpisodes) != "[2]" {
+		t.Fatalf("maintain = needs_repair %d / filled %d, want 1/1", maintain.NeedsRepair, maintain.Filled)
 	}
-	// The catch-up did not rewrite the file behind the registry's back, and it did
-	// not fill the second episode either (the title needs repair first).
+	// The missing file stays under reconcile's control. E02 is independent.
 	if _, err := os.Stat(seededFile); !os.IsNotExist(err) {
 		t.Errorf("the catch-up wrote the missing file: %v", err)
 	}
 	matches, _ := filepath.Glob(filepath.Join(env.mediaRoot, "tv", "*", "*S01E02*.strm"))
-	if len(matches) != 0 {
-		t.Errorf("E02 was filled although the title needs repair: %v", matches)
+	if len(matches) != 1 {
+		t.Errorf("E01 repair blocked E02: %v", matches)
 	}
 }
 
@@ -362,10 +359,7 @@ func seedAvailableWithEpisode(t *testing.T, env *fullSeasonEnv, tmdbID int64, na
 		t.Fatalf("UpsertEpisode(materialized): %v", err)
 	}
 	for _, ep := range missing {
-		// "New episodes appeared": the episode table knows them (a metadata refresh
-		// registered them as discovered) but no file exists yet. `missing` would
-		// mean "already probed, nobody carries it this round", which the catch-up
-		// correctly treats as no work.
+		// A metadata refresh discovered these episodes before this round.
 		state := registry.State(store.EpisodeStateDiscovered)
 		if err := st.UpsertEpisode(ctx, &registry.Episode{
 			TMDBID: tmdbID, Season: 1, Episode: ep, State: &state,

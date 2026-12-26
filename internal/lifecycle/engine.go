@@ -302,10 +302,11 @@ type SourceResult struct {
 // candidate becomes a source row". advanceMatched uses it for Matched → Sourced;
 // episode backfill uses it for an Available title that must not move.
 type SourceOutcome struct {
-	Result   *SourceResult       `json:"result,omitempty"`
-	Alive    int                 `json:"alive"`
-	Recorded []string            `json:"recorded,omitempty"`
-	Route    rules.RouteDecision `json:"route"`
+	aliveRows []registry.Source
+	Result    *SourceResult       `json:"result,omitempty"`
+	Alive     int                 `json:"alive"`
+	Recorded  []string            `json:"recorded,omitempty"`
+	Route     rules.RouteDecision `json:"route"`
 	// RouteNote explains a degraded route resolution (rules.yaml could not be
 	// re-read mid-edit, so the previous snapshot was used).
 	RouteNote string `json:"route_note,omitempty"`
@@ -338,8 +339,9 @@ func (f SourceFinderFunc) FindSources(ctx context.Context, req SourceRequest) (*
 // Engine.MaterializeMissing, so the backfill command reports exactly the numbers
 // the state machine acted on.
 type MaterializationOutcome struct {
-	Unregistered *EpisodeRef `json:"published_unregistered,omitempty"`
-	Failed       *EpisodeRef `json:"failed_episode,omitempty"`
+	Unregistered *EpisodeRef  `json:"published_unregistered,omitempty"`
+	Failed       *EpisodeRef  `json:"failed_episode,omitempty"`
+	Unverified   []EpisodeRef `json:"unverified,omitempty"`
 	// Pending is the episode list that was requested from the materializer (cms
 	// source rows that have no artifact yet).
 	Pending []EpisodeRef `json:"pending,omitempty"`
@@ -443,10 +445,11 @@ type MaterializeRequest struct {
 // did work that produces no new artifact row; a pan source never takes this
 // path (it is downloaded into a real file, see Downloader).
 type MaterializeResult struct {
-	Failed    *EpisodeRef         `json:"failed_episode,omitempty"`
-	Artifacts []registry.Artifact `json:"artifacts,omitempty"`
-	Done      bool                `json:"done,omitempty"`
-	Detail    string              `json:"detail,omitempty"`
+	Failed     *EpisodeRef         `json:"failed_episode,omitempty"`
+	Unverified []EpisodeRef        `json:"unverified,omitempty"`
+	Artifacts  []registry.Artifact `json:"artifacts,omitempty"`
+	Done       bool                `json:"done,omitempty"`
+	Detail     string              `json:"detail,omitempty"`
 	// Remaining is how many of the requested episodes still have no file after
 	// this call. A positive value keeps the title in Sourced so
 	// the next round continues: a budget-limited batch must never look like a
@@ -1220,7 +1223,7 @@ func routeSummary(decision rules.RouteDecision) string {
 // episodes should this show have, and which site serves each" — in the finder,
 // never in this package.
 func (e *Engine) RefreshSources(ctx context.Context, title *registry.Title) (*SourceOutcome, error) {
-	return e.refreshSources(ctx, title, false)
+	return e.refreshSources(ctx, title, false, nil)
 }
 
 // RefreshSourcesManual is RefreshSources for an explicit manual repair
@@ -1228,16 +1231,20 @@ func (e *Engine) RefreshSources(ctx context.Context, title *registry.Title) (*So
 // the finder probes every configured channel. The repair writes strm files from
 // existing source rows; it never downloads, so download permission does not apply.
 func (e *Engine) RefreshSourcesManual(ctx context.Context, title *registry.Title) (*SourceOutcome, error) {
-	return e.refreshSources(ctx, title, true)
+	return e.refreshSources(ctx, title, true, nil)
 }
 
 // refreshSources is the one implementation of the source step; manual only
 // changes whether the finder is policy-bound.
-func (e *Engine) refreshSources(ctx context.Context, title *registry.Title, manual bool) (*SourceOutcome, error) {
+func (e *Engine) refreshSources(ctx context.Context, title *registry.Title, manual bool, finder SourceFinder) (*SourceOutcome, error) {
 	if e == nil || e.store == nil {
 		return nil, ErrNoStore
 	}
-	if e.sources == nil {
+	keepRows := finder != nil
+	if finder == nil {
+		finder = e.sources
+	}
+	if finder == nil {
 		return nil, ErrNoSourceFinder
 	}
 
@@ -1246,7 +1253,7 @@ func (e *Engine) refreshSources(ctx context.Context, title *registry.Title, manu
 		return nil, err
 	}
 
-	result, err := e.sources.FindSources(ctx, SourceRequest{
+	result, err := finder.FindSources(ctx, SourceRequest{
 		Title:        title,
 		Route:        route.Decision,
 		Favorited:    route.Favorited,
@@ -1285,6 +1292,9 @@ func (e *Engine) refreshSources(ctx context.Context, title *registry.Title, manu
 		}
 		if *src.Alive {
 			outcome.Alive++
+			if keepRows {
+				outcome.aliveRows = append(outcome.aliveRows, *src)
+			}
 		}
 		if _, upsertErr := e.store.UpsertSource(ctx, src); upsertErr != nil {
 			return nil, fmt.Errorf("record %s source for title %d: %w", kind, title.TMDBID, upsertErr)
@@ -1669,6 +1679,7 @@ func (e *Engine) materializeSourced(ctx context.Context, title *registry.Title, 
 		return &scope, ErrNoArtifacts
 	}
 	scope.Failed = result.Failed
+	scope.Unverified = result.Unverified
 	scope.Withdrawn = append(scope.Withdrawn, result.Withdrawn...)
 	scope.Withdrawn = sortAndCompactEpisodeRefs(scope.Withdrawn)
 	scope.Detail = result.Detail
@@ -1813,6 +1824,32 @@ func (e *Engine) MaterializeMissing(ctx context.Context, title *registry.Title, 
 // normal round's decision, with its own permission and completion semantics.
 var ErrMaintainDownloadRequired = errors.New("lifecycle: the routing decision requires a landing channel; the automatic catch-up pass never downloads")
 
+// RefreshMissingAuto restricts automatic publication to the fresh results of
+// this lookup. Older source rows can belong to a different season, a future
+// episode, or a site that did not answer this round.
+func (e *Engine) RefreshMissingAuto(ctx context.Context, title *registry.Title, finder SourceFinder) (*MaterializationOutcome, string, error) {
+	if e == nil || e.store == nil {
+		return nil, "", ErrNoStore
+	}
+	if title == nil || finder == nil {
+		return nil, "", errors.New("refresh missing: title and finder required")
+	}
+	if e.materializer == nil {
+		return nil, "", ErrNoMaterializer
+	}
+	found, err := e.refreshSources(ctx, title, false, finder)
+	if err != nil {
+		return nil, "", err
+	}
+	if !found.Route.Allows(rules.SourceKindCMS) {
+		if found.Route.Download {
+			return &MaterializationOutcome{Detail: "download-only route"}, ReasonPermission, ErrMaintainDownloadRequired
+		}
+		return &MaterializationOutcome{Detail: "route disallows streaming"}, ReasonPermission, nil
+	}
+	return e.materializeMissingAuto(ctx, title, found.aliveRows)
+}
+
 // MaterializeMissingAuto is MaterializeMissing for the automatic catch-up pass. It
 // shares the write path (materializeScope + materializeSourced); what differs is
 // policy and write mode:
@@ -1845,6 +1882,10 @@ func (e *Engine) MaterializeMissingAuto(ctx context.Context, title *registry.Tit
 	if err != nil {
 		return nil, "", err
 	}
+	return e.materializeMissingAuto(ctx, title, sources)
+}
+
+func (e *Engine) materializeMissingAuto(ctx context.Context, title *registry.Title, sources []registry.Source) (*MaterializationOutcome, string, error) {
 	if len(sources) == 0 {
 		// No usable source row was recorded for this title (the routing-aware finder
 		// may have found nothing it is allowed to probe). That is "no candidate",

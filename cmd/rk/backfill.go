@@ -198,7 +198,7 @@ type backfillPlan struct {
 	results         map[int]backfillEpisode
 }
 
-func (r *backfillRun) plan(item store.InventoryItem) *backfillPlan {
+func (r *backfillRun) plan(item store.InventoryItem, season int) *backfillPlan {
 	p := &backfillPlan{
 		store: r.stack.store, id: item.TMDBID, retry: r.retry, now: time.Now(),
 		episodes: map[int]registry.Episode{}, have: map[int]bool{},
@@ -208,17 +208,17 @@ func (r *backfillRun) plan(item store.InventoryItem) *backfillPlan {
 		k := m.Key()
 		if k.Scope == registry.WithdrawalScopeTitle {
 			p.blocked = true
-		} else if k.Season == 1 {
+		} else if k.Season == season {
 			p.withdrawn[k.Episode] = true
 		}
 	}
 	for _, g := range item.Artifacts {
-		if g.Season != nil && *g.Season == 1 && g.Episode != nil && *g.Episode > 0 {
+		if g.Season != nil && *g.Season == season && g.Episode != nil && *g.Episode > 0 {
 			p.have[*g.Episode] = true
 		}
 	}
 	for _, e := range item.Episodes {
-		if e.Season == 1 && e.Episode > 0 {
+		if e.Season == season && e.Episode > 0 {
 			p.episodes[e.Episode] = e
 		}
 	}
@@ -360,7 +360,7 @@ func (r *backfillRun) run(ctx context.Context, items []store.InventoryItem) *epi
 			report.Skipped++
 			continue
 		}
-		p := r.plan(item)
+		p := r.plan(item, 1)
 		var result *lifecycle.SourceResult
 		var err error
 		if p.needsWork() {

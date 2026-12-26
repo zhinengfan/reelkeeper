@@ -99,7 +99,7 @@ func newAutoCmd(global *globalOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.serveURL, "serve-url", "", serveURLHelp)
 	cmd.Flags().StringVar(&opts.tmdbBase, "tmdb-base", "", "TMDB API base URL")
 	cmd.Flags().IntVar(&opts.maintainLimit, "maintain-limit", defaultMaintainLimit,
-		"Refresh this many library titles, favoring favorites with one slot for others (0 disables)")
+		"Fill gaps in this many titles across registered seasons, reserving a slot for non-favorites (0 disables)")
 	cmd.Flags().IntVar(&opts.episodeBatch, "episode-batch", 0,
 		"Episodes to publish per pass (0 for unlimited, remaining episodes stay Sourced)")
 	return cmd
@@ -215,10 +215,23 @@ func renderAutoReport(cmd *cobra.Command, report *pipeline.RunReport, asJSON boo
 		fmt.Fprintf(out, "auto: reasons %s\n", reasonDistribution(report.Reasons))
 	}
 	if maintain := report.Maintain; maintain != nil {
-		fmt.Fprintf(out, "auto: refresh limit=%d favorites=%d others=%d deferred=%d added=%d complete=%d no-source=%d repair=%d failed=%d\n",
+		fmt.Fprintf(out, "auto: refresh limit=%d favorites=%d others=%d deferred=%d added=%d complete=%d no-source=%d repair=%d failed=%d metadata=%d cooling=%d\n",
 			maintain.Limit, maintain.Favorites, maintain.Others, maintain.Deferred,
 			maintain.Filled, maintain.AlreadyComplete, maintain.NoSource,
-			maintain.NeedsRepair, maintain.Failed)
+			maintain.NeedsRepair, maintain.Failed, maintain.MetadataChecked, maintain.Cooling)
+		if len(maintain.Reasons) > 0 {
+			fmt.Fprintf(out, "auto: refresh reasons %s\n", reasonDistribution(maintain.Reasons))
+		}
+		for _, source := range maintain.Sources {
+			fmt.Fprintf(out, "  %s %s failures=%d", source.Source, source.Reason, source.Failures)
+			if source.RetryAt != nil {
+				fmt.Fprintf(out, " next=%s", source.RetryAt.Format(time.RFC3339))
+			}
+			if source.RecoveredAt != nil {
+				fmt.Fprintf(out, " recovered=%s", source.RecoveredAt.Format(time.RFC3339))
+			}
+			fmt.Fprintln(out)
+		}
 		for _, row := range maintain.Rows {
 			if row.Action == maintainActionComplete {
 				continue
@@ -234,12 +247,21 @@ func renderAutoReport(cmd *cobra.Command, report *pipeline.RunReport, asJSON boo
 			if row.Favorited {
 				favorite = " favorite"
 			}
-			line := fmt.Sprintf("  %s %d %s%s %s added=%d missing=%d", mark, row.TMDBID, row.Name, favorite, row.Action, row.Filled, row.StillMissing)
+			line := fmt.Sprintf("  %s %d %s%s S%02d %s added=%d missing=%d", mark, row.TMDBID, row.Name, favorite, row.Season, row.Action, row.Filled, row.StillMissing)
+			if row.Reason != "" {
+				line += " [" + row.Stage + "/" + row.Reason + "]"
+			}
+			if row.RetryAt != nil {
+				line += " next=" + row.RetryAt.Format(time.RFC3339)
+			}
 			if len(row.RepairEpisodes) > 0 {
 				line += fmt.Sprintf(" missing-files=%v", row.RepairEpisodes)
 			}
 			if row.Detail != "" {
 				line += "  " + row.Detail
+			}
+			if row.Next != "" && !strings.Contains(row.Detail, row.Next) {
+				line += ". " + row.Next
 			}
 			fmt.Fprintln(out, line)
 		}
@@ -379,6 +401,7 @@ type autoStack struct {
 	// maintainLimit is the round's favorites-first catch-up budget; 0
 	// disables the pass.
 	maintainLimit int
+	maintenance   maintenanceState
 	// sourcesUnion / selectionRules / playbackRules are the documents the playback
 	// resolver needs. `rk queue resolve playback_unhealthy retry` re-checks one
 	// scope without starting a serve loop, and it must use the same site table and
@@ -547,6 +570,7 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 		store:         registryStore,
 		reports:       opts.reports,
 		maintainLimit: opts.maintainLimit,
+		maintenance:   maintenanceState{dir: dir, now: time.Now},
 		warnf:         warnf,
 	}
 
@@ -660,6 +684,9 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 		finder.episodeList = tmdbClient
 		finder.episodeRows = registryStore
 		stack.finder = finder
+		if !cmsOnly && !opts.dryRun {
+			finder.health = &stack.maintenance
+		}
 		finder.maxEpisodes = maxEpisodes
 		engineOpts = append(engineOpts, lifecycle.WithSourceFinder(finder))
 	} else {
@@ -833,6 +860,11 @@ func panDownloaderMountRoot(sites []pan.Site) (root string, distinct []string) {
 }
 
 func (s *autoStack) bindRoundState(cache *cms.ResultCache, gates *cms.SiteGateRegistry) {
+	for key, status := range s.maintenance.sources {
+		if sourcePaused(status, s.maintenance.now()) {
+			gates.PauseBackground(key)
+		}
+	}
 	if s.finder != nil {
 		s.finder.cache, s.finder.gates = cache, gates
 	}
@@ -1130,6 +1162,7 @@ func (a *autoMatcher) Match(ctx context.Context, title *registry.Title) (*lifecy
 // PanSou hits are scored with selection.pan.yaml, so `rk auto` and
 // `rk episode fetch --source pan` agree on which links are worth keeping.
 type autoSourceFinder struct {
+	health       *maintenanceState
 	backfill     *backfillPlan
 	sites        []config.CMSSource
 	panSites     []pan.Site
@@ -1314,19 +1347,11 @@ func (f *autoSourceFinder) FindSources(ctx context.Context, req lifecycle.Source
 	}
 
 	if wantCMS {
-		for _, site := range f.sites {
-			cfg := cmsConfigFromSite(site)
-			cfg.Timeout = f.timeout
-			cfg.Purpose = cms.PurposeBackground
-			client := cms.New(cfg).ShareRoundState(f.cache, f.gates)
-			items, err := client.Search(ctx, name)
-			if err != nil {
-				problems = append(problems, site.Key+": "+err.Error())
-				continue
+		for i, probe := range f.searchCMS(ctx, name, season) {
+			if probe.err != nil {
+				problems = append(problems, f.sites[i].Key+": "+probe.err.Error())
 			}
-			for _, item := range items {
-				cmsHits = append(cmsHits, cmsSearchHit{site: site, item: item})
-			}
+			cmsHits = append(cmsHits, probe.hits...)
 		}
 	}
 
@@ -1519,6 +1544,10 @@ func (f *autoSourceFinder) expectedEpisodes(ctx context.Context, title *registry
 		return fallback, false
 	}
 
+	return f.registerEpisodes(ctx, title, season, episodes, problems, notes), true
+}
+
+func (f *autoSourceFinder) registerEpisodes(ctx context.Context, title *registry.Title, season int, episodes []tmdb.Episode, problems, notes *[]string) []tmdb.Episode {
 	expected := episodes
 	if f.maxEpisodes > 0 && len(episodes) > f.maxEpisodes {
 		expected = episodes[:f.maxEpisodes]
@@ -1590,7 +1619,7 @@ func (f *autoSourceFinder) expectedEpisodes(ctx context.Context, title *registry
 		}
 
 		if f.backfill != nil {
-			return expected, true
+			return expected
 		}
 		refreshed := refreshEpisodeAirDates(ctx, f.episodeRows, title.TMDBID, season, episodes,
 			airDateRefreshOptions{Limit: airDateRefreshLimit, Apply: true})
@@ -1610,7 +1639,7 @@ func (f *autoSourceFinder) expectedEpisodes(ctx context.Context, title *registry
 			*problems = append(*problems, "update episode air dates: "+message)
 		}
 	}
-	return expected, true
+	return expected
 }
 
 // airDateRefreshLimit bounds how many episode rows one round fills with a
@@ -1767,6 +1796,12 @@ func (f *autoSourceFinder) cmsEpisodeSources(
 		TargetYears: targetYearsOfEpisodes(episodes),
 	}
 
+	if season > 1 && f.backfill != nil {
+		titles := play.SeasonSearchTitles(name, season)
+		if len(titles) > 0 {
+			query.Title, query.Aliases = titles[0], titles[1:]
+		}
+	}
 	numbers := make([]int, 0, len(episodes))
 	for _, episode := range episodes {
 		if episode.Number > 0 {
@@ -1779,6 +1814,9 @@ func (f *autoSourceFinder) cmsEpisodeSources(
 	// The TMDB count caps every site: a site claiming 40 episodes of a 16-episode
 	// show is advertising a different edit, not more episodes.
 	tmdbTotal := len(numbers)
+	if f.backfill != nil {
+		tmdbTotal = max(tmdbTotal, numbers[len(numbers)-1])
+	}
 
 	// §2.4: how many episodes each site entry really carries. Unverified counts
 	// degrade to the TMDB total with a loud warning instead of failing.
@@ -2015,7 +2053,15 @@ func minIntValue(a, b int) int {
 	return b
 }
 
-var errStrmPathsOccupied = errors.New("target occupied, no overwrite")
+var (
+	errStrmPathsOccupied = errors.New("target occupied, no overwrite")
+	errStrmPreflight     = errors.New("L0 preflight failed")
+	errStrmVerification  = errors.New("L1 stable URL verification failed")
+	errStrmValidation    = errors.New("L0/L1 validation failed")
+	errStrmRoot          = errors.New("media root unavailable")
+	errStrmPublish       = errors.New("write strm")
+	errStrmNoSource      = errors.New("no materializable source")
+)
 
 // autoMaterializer writes CMS sources into the media library as strm files.
 //
@@ -2266,7 +2312,7 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 	}
 	if cmsRows == 0 {
 		sort.Strings(skipped)
-		return result, fmt.Errorf("no materializable source (cms only; got %s): pan transfer is not implemented and bt needs a finished download",
+		return result, fmt.Errorf("%w (cms only; got %s): pan transfer is not implemented and bt needs a finished download", errStrmNoSource,
 			firstNonEmptyString(strings.Join(skipped, ","), "none"))
 	}
 
@@ -2331,11 +2377,11 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 	// nothing marks it Failed), exactly like a failed source lookup.
 	if len(jobs) > 0 {
 		if name == "" || req.Title.TMDBID <= 0 {
-			return result, fmt.Errorf("L0 requires a TMDB ID and searchable title")
+			return result, fmt.Errorf("%w: L0 requires a TMDB ID and searchable title", errStrmPreflight)
 		}
 		if !m.serveURL.Valid {
 			result.Detail = "L0 validation failed, nothing written: " + m.serveURL.Reason
-			return result, fmt.Errorf("L0 preflight failed: %s", m.serveURL.rejection("auto"))
+			return result, fmt.Errorf("%w: %s", errStrmPreflight, m.serveURL.rejection("auto"))
 		}
 	}
 	var rejected []string
@@ -2352,6 +2398,7 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 				m.backfill.record(job.ref.Episode, "unverified", reason)
 			}
 			rejected = append(rejected, job.ref.String()+" "+reason)
+			result.Unverified = append(result.Unverified, job.ref)
 			m.markEpisodeUnverified(ctx, req.Title.TMDBID, job.ref)
 		}
 		jobs = kept
@@ -2363,7 +2410,7 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 		guard, err = libraryfile.NewRootGuard(m.mediaRoot)
 		allowNewRoot := !m.exclusiveCreate && !req.Exclusive && m.strmPolicy.ZeroModeRoot != m.mediaRoot && errors.Is(err, os.ErrNotExist)
 		if err != nil && !allowNewRoot {
-			return result, err
+			return result, fmt.Errorf("%w: %w", errStrmRoot, err)
 		}
 	}
 
@@ -2375,6 +2422,7 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 	if l1.rejected != nil {
 		for _, failure := range l1.rejected {
 			rejected = append(rejected, failure.ref.String()+" "+failure.reason)
+			result.Unverified = append(result.Unverified, failure.ref)
 			m.markEpisodeUnverified(ctx, req.Title.TMDBID, failure.ref)
 		}
 		jobs = l1.passed
@@ -2383,6 +2431,9 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 	// When every aggregate check fails, leave the batch unchanged and report the
 	// failure; no individual episode was verified as playable.
 	if l1.stableFailure != "" {
+		for _, job := range jobs {
+			result.Unverified = append(result.Unverified, job.ref)
+		}
 		// The episode rows keep their prior state (whatever it was — discovered,
 		// sourced, or an earlier round's unverified; the forward-only state
 		// machine never rewinds) even though every episode is now probed
@@ -2395,14 +2446,14 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 		// failed the write-time verification, no file written"). The title stays
 		// Sourced either way, so the next round retries.
 		result.Detail = "L1 playback verification failed, nothing written: " + l1.stableFailure
-		return result, fmt.Errorf("L1 stable URL verification failed: %s", l1.stableFailure)
+		return result, fmt.Errorf("%w: %s", errStrmVerification, l1.stableFailure)
 	}
 
 	if len(jobs) == 0 && len(rejected) > 0 {
 		sort.Strings(rejected)
 		reasons := summarizeRejections(rejected, 5)
 		result.Detail = fmt.Sprintf("L0/L1 validation failed, none of %d episodes written: %s", len(rejected), reasons)
-		return result, fmt.Errorf("L0/L1 validation failed, nothing written: %s", reasons)
+		return result, fmt.Errorf("%w, nothing written: %s", errStrmValidation, reasons)
 	}
 
 	sites := make(map[string]struct{})
@@ -2448,17 +2499,17 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 		content := m.strmContent(req.Title, job) + "\n"
 		if guard == nil {
 			if err := os.MkdirAll(m.mediaRoot, 0755); err != nil {
-				return result, err
+				return result, fmt.Errorf("%w: %w", errStrmRoot, err)
 			}
 			var err error
 			guard, err = libraryfile.NewRootGuard(m.mediaRoot)
 			if err != nil {
-				return result, err
+				return result, fmt.Errorf("%w: %w", errStrmRoot, err)
 			}
 		}
 		outcome, err := m.strmPolicy.Create(guard, path, content)
 		if err != nil {
-			return result, fmt.Errorf("write strm %q: %w", path, err)
+			return result, fmt.Errorf("%w %q: %w", errStrmPublish, path, err)
 		}
 		if !outcome.Created {
 			if m.backfill != nil {
