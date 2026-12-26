@@ -21,6 +21,8 @@ type Round struct {
 }
 
 type Episode struct {
+	AirDate         string `json:"air_date,omitempty"`
+	DateReason      string `json:"date_reason,omitempty"`
 	Episode         int    `json:"-"` // key in the episode map
 	JobID           int64  `json:"job_id,omitempty"`
 	IntentID        *int64 `json:"intent_id,omitempty"`

@@ -44,11 +44,12 @@ func transferLockKey(kind, instance, resource string) string {
 func (r *Runner) lockJob(ctx context.Context, job registry.DownloadJob) (func(), error) {
 	key := fmt.Sprintf("search/%d", job.TMDBID)
 	if job.AttemptNo > 0 {
-		a, err := r.latestAttempt(ctx, job.ID)
+		attempts, err := r.cfg.Store.ListAttempts(ctx, job.ID)
 		if err != nil {
 			return nil, err
 		}
-		if a.ExternalID != nil {
+		if len(attempts) > 0 && attempts[0].Generation == job.AttemptNo && attempts[0].ExternalID != nil {
+			a := attempts[0]
 			key = transferLockKey(a.DownloaderKind, a.DownloaderInstanceID, *a.ExternalID)
 		}
 	}

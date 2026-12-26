@@ -148,6 +148,12 @@ func printDownloadWhy(out io.Writer, r decision.Report) {
 }
 
 func printWhyEntry(out io.Writer, episode int, e decision.Entry) {
+	if e.AirDate != "" {
+		fmt.Fprintf(out, "  Broadcast date %s\n", e.AirDate)
+	}
+	if e.DateReason != "" {
+		fmt.Fprintf(out, "  Broadcast date unavailable (%s)\n", whyText(e.DateReason))
+	}
 	if e.JobID != 0 {
 		fmt.Fprintf(out, "  Linked job #%d\n", e.JobID)
 	}
@@ -255,6 +261,7 @@ var downloadWhyText = map[string]string{
 	"capacity_candidate": "candidate needs more space", "stall": "download stalled", "authorization": "authorization check failed",
 	"no_save_authorization": "download not authorized", "intent_not_active_on": "continuous saving disabled", "route_permission": "rules disallow automatic downloads",
 	"withdrawal": "withdrawn", "exclusion": "excluded", "episode_unaired_or_unknown": "unaired or air date unknown",
+	"episode_unaired": "episode has not aired", "episode_dates_missing": "broadcast date not known",
 	"episode_conflict": "multiple active jobs for this episode", "review_conflict": "Cancel duplicate jobs. The remaining job will retry next round.",
 	"active_job": "active job exists", "local_present": "local video exists", "repair_grace": "repair cooldown active",
 	"repair_disabled": "automatic repair disabled", "upgrade_requires_authorization": "upgrade requires separate authorization",

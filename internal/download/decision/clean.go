@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/zhinengfan/reelkeeper/internal/rules"
@@ -84,6 +85,13 @@ func (e *event) clean() {
 	}
 	for id, ep := range e.Episodes {
 		ep.Episode = id
+		ep.DateReason = e.code(ep.DateReason)
+		if ep.AirDate != "" {
+			if _, err := time.Parse("2006-01-02", ep.AirDate); err != nil {
+				ep.AirDate = ""
+				e.Redacted = true
+			}
+		}
 		ep.Authorization, ep.QualityUpgrade = e.code(ep.Authorization), e.code(ep.QualityUpgrade)
 		ep.MinQuality = e.quality(ep.MinQuality)
 		ep.TargetQuality, ep.LocalQuality = e.quality(ep.TargetQuality), e.quality(ep.LocalQuality)

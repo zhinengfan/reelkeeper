@@ -13,6 +13,7 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/source/bt"
 	"github.com/zhinengfan/reelkeeper/internal/store"
+	"github.com/zhinengfan/reelkeeper/internal/tmdb"
 )
 
 type downloadOps interface {
@@ -136,7 +137,15 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 	if !ok {
 		return nil, result, errNoBTSource
 	}
+	loc := time.Local
+	if sources.Automation.TimeZone != "" {
+		loc, err = time.LoadLocation(sources.Automation.TimeZone)
+		if err != nil {
+			return nil, result, errors.New("unknown library time zone")
+		}
+	}
 	cfg := download.Config{
+		Location: loc, RefreshDates: seasonDates(deps.Store, tmdb.Config{APIKey: tmdbKey(dataDir, sources, "")}),
 		Policy: deps.Policy, Store: deps.Store, Adapter: target.Driver,
 		MediaRoot: mediaRoot, PrivateDir: privateDir, StagingDir: stagingDir, LockDir: lockDir,
 		SavePath: target.SavePath, Category: target.Category, Instances: instances,

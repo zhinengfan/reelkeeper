@@ -121,8 +121,21 @@ func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gat
 			}
 			in.episode = &row
 		}
-		if !episodeAired(*in.episode, in.now) {
-			return deny("episode_unaired_or_unknown")
+		when := in.now
+		if r.cfg.Location != nil {
+			when = when.In(r.cfg.Location)
+		}
+		if !episodeAired(*in.episode, when) {
+			if manual {
+				return deny("episode_unaired_or_unknown")
+			}
+			if in.episode.AirDate != nil {
+				if day, err := time.Parse("20060102", *in.episode.AirDate); err == nil {
+					result.detail = day.Format("2006-01-02")
+					return deny("episode_unaired")
+				}
+			}
+			return deny("episode_dates_missing")
 		}
 	}
 	if in.active {

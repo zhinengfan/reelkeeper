@@ -26,10 +26,6 @@ func (r *Runner) Plan(ctx context.Context, now time.Time) (PlanReport, error) {
 	return r.plan(ctx, now, 0)
 }
 
-// PlanTitle runs the same planner for one title only. Lifecycle uses it as a
-// strategy: it needs the policy, withdrawal/exclusion and local-file gates of
-// Plan without creating jobs for any other title in the same round. A non-positive
-// tmdbID is not accepted here; callers that want every title call Plan.
 func (r *Runner) PlanTitle(ctx context.Context, now time.Time, tmdbID int64) (PlanReport, error) {
 	if tmdbID <= 0 {
 		return PlanReport{Now: now.Unix()}, fmt.Errorf("download: PlanTitle requires a positive tmdb_id, got %d", tmdbID)
@@ -81,10 +77,7 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 		active[jobCoordinateKey(job)] = job
 	}
 
-	type seasonKey struct {
-		tmdb   int64
-		season int
-	}
+	checks := map[seasonKey]string{}
 	plans := map[seasonKey][]trace.Episode{}
 	for _, intent := range intents {
 		if err := ctx.Err(); err != nil {
@@ -113,10 +106,23 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 			report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Scope: intent.Scope, Reason: "unsupported_media_type", Detail: "BT plans require TV episodes"})
 			continue
 		}
-		episodes, err := r.episodesForIntent(ctx, intent)
+		episodes, err := r.planEpisodes(ctx, now, auth, intent, intents, checks)
 		if err != nil {
 			report.Errors = append(report.Errors, err.Error())
 			continue
+		}
+		if len(episodes) == 0 && registry.SaveIntentProtecting(&intent) {
+			key := intent.Key()
+			reason := "episode_dates_missing"
+			detail := checks[seasonKey{intent.TMDBID, key.Season}]
+			if key.Season == 0 {
+				detail = "season_required"
+			}
+			if !cfg.Auto || !decision.Download {
+				reason = "route_permission"
+				detail = decision.Denial
+			}
+			report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Season: key.Season, Episode: key.Episode, Scope: intent.Scope, Reason: reason, Detail: detail})
 		}
 		for _, episode := range episodes {
 			report.Considered++
@@ -159,6 +165,12 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 			}
 			if gate.skip != "" {
 				evidence.LocalQuality = gate.localQuality
+				if gate.skip == "episode_dates_missing" {
+					gate.detail = checks[group]
+					evidence.DateReason = gate.detail
+				} else if gate.skip == "episode_unaired" {
+					evidence.AirDate = gate.detail
+				}
 				skip(gate.skip, gate.detail)
 				continue
 			}

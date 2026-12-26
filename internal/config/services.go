@@ -21,6 +21,7 @@ type Services struct {
 }
 
 type Automation struct {
+	TimeZone         string        `yaml:"time_zone,omitempty" json:"time_zone,omitempty"`
 	Enabled          bool          `yaml:"enabled" json:"enabled"`
 	SyncInterval     time.Duration `yaml:"sync_interval,omitempty" json:"sync_interval,omitempty"`
 	PlanInterval     time.Duration `yaml:"plan_interval,omitempty" json:"plan_interval,omitempty"`
@@ -142,6 +143,11 @@ func validRoot(path string) bool {
 }
 
 func (s Services) Validate() error {
+	if s.Automation.TimeZone != "" {
+		if _, err := time.LoadLocation(s.Automation.TimeZone); err != nil {
+			return fmt.Errorf("automation.time_zone: unknown time zone")
+		}
+	}
 	if len(s.Indexers) > 32 || len(s.Downloaders) > 32 || len(s.Drives) > 32 {
 		return fmt.Errorf("configure at most 32 instances of each service")
 	}
