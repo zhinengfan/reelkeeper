@@ -22,14 +22,48 @@ type favoritePage struct {
 	HasMore    *bool             `json:"has_more"`
 }
 
-// FetchFavoriteSnapshot accepts account proof from the authenticated reply
-// itself. A configured account or a token string cannot prove who answered.
-// Servers that only expose {total,list} remain usable for display.
+// FetchFavoriteSnapshot requires stable server and user identifiers. Some
+// versions return them separately, so bracket a fresh read with both checks.
 func (c *FeiniuClient) FetchFavoriteSnapshot(ctx context.Context) (registry.FavoriteSnapshot, error) {
 	var snapshot registry.FavoriteSnapshot
 	if !c.TokenConfigured() || c.SigningError() != nil {
 		return snapshot, store.ErrFavoriteIdentity
 	}
+	return c.favoritePages(ctx, registry.FavoriteAccount{})
+}
+
+func (c *FeiniuClient) favoriteIdentity(ctx context.Context) (registry.FavoriteAccount, error) {
+	var account registry.FavoriteAccount
+	for _, request := range []struct {
+		path string
+		id   *string
+	}{
+		{"/v/api/v1/server/info", &account.ServerID},
+		{"/v/api/v1/user/info", &account.SubjectID},
+	} {
+		raw, err := c.do(ctx, http.MethodGet, request.path, nil)
+		if ctx.Err() != nil {
+			return registry.FavoriteAccount{}, ctx.Err()
+		}
+		var reply struct {
+			Code *int `json:"code"`
+			Data struct {
+				GUID string `json:"guid"`
+			} `json:"data"`
+		}
+		if err != nil || json.Unmarshal(raw, &reply) != nil || reply.Code == nil || (*reply.Code != 0 && *reply.Code != 200) {
+			return registry.FavoriteAccount{}, store.ErrFavoriteIdentity
+		}
+		*request.id = reply.Data.GUID
+	}
+	if !account.Valid() {
+		return registry.FavoriteAccount{}, store.ErrFavoriteIdentity
+	}
+	return account, nil
+}
+
+func (c *FeiniuClient) favoritePages(ctx context.Context, account registry.FavoriteAccount) (registry.FavoriteSnapshot, error) {
+	var snapshot registry.FavoriteSnapshot
 	const maxPages = 256
 	body := []byte(`{}`)
 	pageSize := 0
@@ -56,6 +90,20 @@ func (c *FeiniuClient) FetchFavoriteSnapshot(ctx context.Context) (registry.Favo
 		data := reply.Data
 		if data.Total == nil || *data.Total < 0 || data.List == nil {
 			return registry.FavoriteSnapshot{}, store.ErrFavoriteIncomplete
+		}
+		if data.FavoriteAccount == (registry.FavoriteAccount{}) {
+			switch {
+			case account.Valid():
+				data.FavoriteAccount = account
+			case n == 1:
+				before, err := c.favoriteIdentity(ctx)
+				if err != nil {
+					return registry.FavoriteSnapshot{}, err
+				}
+				return c.favoritePages(ctx, before)
+			}
+		} else if account.Valid() {
+			return registry.FavoriteSnapshot{}, store.ErrFavoriteIdentity
 		}
 		if !data.FavoriteAccount.Valid() || (n > 1 && data.FavoriteAccount != snapshot.Account) {
 			return registry.FavoriteSnapshot{}, store.ErrFavoriteIdentity
@@ -98,6 +146,15 @@ func (c *FeiniuClient) FetchFavoriteSnapshot(ctx context.Context) (registry.Favo
 			}
 		}
 		if !more {
+			if account.Valid() {
+				after, err := c.favoriteIdentity(ctx)
+				if err != nil {
+					return registry.FavoriteSnapshot{}, err
+				}
+				if after != account {
+					return registry.FavoriteSnapshot{}, store.ErrFavoriteIdentity
+				}
+			}
 			snapshot.Complete = true
 			return snapshot, nil
 		}

@@ -574,6 +574,9 @@ func (s *roundLibrarySync) run(ctx context.Context, stack *autoStack) (int, stri
 	if names := newWatchingNames(before, watchingTitles(ctx, stack.store)); len(names) > 0 {
 		s.logf("sync: now Watching: %s", strings.Join(names, ", "))
 	}
+	if result.Favorites != nil && result.Favorites.Reason != "" {
+		return result.UserStates, result.Favorites.Reason
+	}
 	return result.UserStates, ""
 }
 

@@ -29,6 +29,8 @@ func feiniuFavorites(t *testing.T, token, plays string, pages ...string) *Feiniu
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		requireFeiniuAuth(t, r, token)
 		switch r.URL.Path {
+		case "/v/api/v1/server/info", "/v/api/v1/user/info":
+			w.WriteHeader(http.StatusNotFound)
 		case "/v/api/v1/mediadb/sum":
 			io.WriteString(w, `{"code":0,"data":{"favorite":1}}`)
 		case "/v/api/v1/play/list":
@@ -225,5 +227,61 @@ func TestFeiniuFavoriteErrorsHideEndpointAndBody(t *testing.T) {
 		if strings.Contains(diagnostics, "private fixture message") || strings.Contains(diagnostics, server.URL) {
 			t.Fatalf("exposed %s in diagnostics", phase)
 		}
+	}
+}
+
+func TestFavoriteSnapshotWithSeparateAuthenticatedIdentity(t *testing.T) {
+	setTestAuthX(t)
+	for _, tc := range []struct {
+		name, server, user string
+		ok                 bool
+	}{
+		{"stable", "screen", "viewer", true},
+		{"different user", "screen", "other", false},
+		{"different server", "elsewhere", "viewer", false},
+		{"missing user", "screen", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var lists atomic.Int32
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				requireFeiniuAuth(t, r, "viewer-session")
+				var id string
+				switch r.URL.Path {
+				case "/v/api/v1/favorite/list":
+					if lists.Add(1) == 1 {
+						io.WriteString(w, `{"code":0,"data":{"total":0,"list":[]}}`)
+					} else {
+						io.WriteString(w, favoriteListFixture)
+					}
+					return
+				case "/v/api/v1/server/info":
+					id = "screen"
+					if lists.Load() > 1 {
+						id = tc.server
+					}
+				case "/v/api/v1/user/info":
+					id = "viewer"
+					if lists.Load() > 1 {
+						id = tc.user
+					}
+				default:
+					t.Errorf("unexpected path %q", r.URL.Path)
+				}
+				if r.Method != http.MethodGet {
+					t.Error("identity read must use GET")
+				}
+				_ = json.NewEncoder(w).Encode(map[string]any{"code": 0, "data": map[string]string{"guid": id, "name": "display only"}})
+			}))
+			defer server.Close()
+			client := NewFeiniuClient(FeiniuConfig{BaseURL: server.URL, Token: "viewer-session"})
+			snap, err := client.FetchFavoriteSnapshot(context.Background())
+			if tc.ok {
+				if err != nil || !snap.Complete || snap.Account.SubjectID != tc.user || snap.Account.ServerID != tc.server || len(snap.Entries) != 1 || snap.Entries[0].TMDBID != 900001 {
+					t.Fatalf("snapshot=%+v err=%v", snap, err)
+				}
+			} else if !errors.Is(err, store.ErrFavoriteIdentity) || snap.Complete || len(snap.Entries) != 0 {
+				t.Fatalf("cross-account snapshot=%+v err=%v", snap, err)
+			}
+		})
 	}
 }
