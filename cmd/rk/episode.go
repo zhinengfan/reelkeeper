@@ -42,19 +42,21 @@ type episodeFetchOptions struct {
 
 	// BT-only options. The CMS path rejects the ones that would silently
 	// change meaning (--wait, --media-root, --query).
-	source     string
-	query      string
-	aliases    []string // BT-only: operator-asserted trusted names (--alias)
-	wait       bool
-	timeout    time.Duration
-	poll       time.Duration
-	mediaRoot  string
-	mediaType  string
-	year       int
-	tmdbID     int64
-	minSeeders int
-	maxSizeGB  float64
-	preferTags []string
+	source      string
+	handoffFile string
+	handoffID   string
+	query       string
+	aliases     []string // BT-only: operator-asserted trusted names (--alias)
+	wait        bool
+	timeout     time.Duration
+	poll        time.Duration
+	mediaRoot   string
+	mediaType   string
+	year        int
+	tmdbID      int64
+	minSeeders  int
+	maxSizeGB   float64
+	preferTags  []string
 
 	// BT: overrides for the real Runner's save path / qB category. Empty keeps
 	// the explicit bt[].downloader values from sources.yaml.
@@ -108,8 +110,9 @@ func newEpisodeFetchCmd(global *globalOptions) *cobra.Command {
 			"  --wait advances selected jobs only. --timeout returns progress without cancellation.\n" +
 			"  Local MKV and existing strm files follow the keep policy.\n" +
 			"  Use a NAS-local --media-root.\n\n" +
-			"Pan searches PanSou and registers unique links (kind=pan).\n" +
-			"  Manual fetch saves links only. Automatic copies require transfer.qas and a pan mount.",
+			"With --source pan, set --season and --episodes to queue a drive delivery.\n" +
+			"  Use --file and --instance to hand off one completed file from a configured drive or BT folder.\n" +
+			"  Without --episodes, --source pan searches for share references only.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			opts.seasonSet = cmd.Flags().Changed("season")
 			return runEpisodeFetch(cmd.Context(), cmd, global, opts)
@@ -118,21 +121,23 @@ func newEpisodeFetchCmd(global *globalOptions) *cobra.Command {
 
 	cmd.Flags().StringVar(&opts.site, "site", "", "CMS site key (default scores all enabled sites)")
 	cmd.Flags().StringVar(&opts.title, "title", "", "CMS or pan search title, or registered BT title")
-	cmd.Flags().IntVar(&opts.season, "season", 1, "Season for CMS naming and validation, required for BT, optional for pan")
-	cmd.Flags().StringVar(&opts.episodes, "episodes", "", "Episodes (1, 8-14, 1,3,5 or all). CMS defaults to all, BT requires a selection")
+	cmd.Flags().IntVar(&opts.season, "season", 1, "Season for naming and delivery, required with BT and drive jobs")
+	cmd.Flags().StringVar(&opts.episodes, "episodes", "", "Episodes (1, 8-14, 1,3,5 or all). CMS defaults to all, BT and drive jobs require a selection")
 	cmd.Flags().StringVar(&opts.serveURL, "serve-url", "", serveURLHelp)
 	cmd.Flags().StringVar(&opts.sources, "sources", "", sourcesHelp)
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Preview results and planned writes without saving")
 
 	cmd.Flags().StringVar(&opts.source, "source", "cms", "Source type: cms, bt or pan")
+	cmd.Flags().StringVar(&opts.handoffID, "instance", "", "Configured downloader (bt) or drive (pan) for --file")
+	cmd.Flags().StringVar(&opts.handoffFile, "file", "", "Completed video relative to --instance, one episode only")
 	cmd.Flags().StringVar(&opts.torrentFile, "torrent", "", "Local .torrent file for this manual BT request, no indexer required")
 	cmd.Flags().BoolVar(&opts.acceptUnknownSeeders, "accept-unknown-seeders", false, "Accept unknown seeder count for this local torrent only")
-	cmd.Flags().StringVar(&opts.upgrade, "upgrade", "", "One-time BT upgrade for a verified managed episode, e.g. 2160p")
+	cmd.Flags().StringVar(&opts.upgrade, "upgrade", "", "One-time upgrade for a verified managed episode, e.g. 2160p")
 	cmd.Flags().StringVar(&opts.query, "query", "", "Reserved, BT uses registered titles and aliases only")
 	cmd.Flags().StringSliceVar(&opts.aliases, "alias", nil, "Registered BT alias, incompatible with --tmdb-id")
-	cmd.Flags().BoolVar(&opts.wait, "wait", false, "Wait for BT download and import without canceling jobs on timeout")
+	cmd.Flags().BoolVar(&opts.wait, "wait", false, "Wait for download and import without canceling jobs on timeout")
 	cmd.Flags().DurationVar(&opts.timeout, "timeout", 30*time.Minute, "BT download timeout")
-	cmd.Flags().DurationVar(&opts.poll, "poll", 5*time.Second, "qB polling interval")
+	cmd.Flags().DurationVar(&opts.poll, "poll", 5*time.Second, "Job polling interval")
 	cmd.Flags().StringVar(&opts.mediaRoot, "media-root", "", "CMS/BT absolute NAS-local media root (default fntv.media_root)")
 	cmd.Flags().StringVar(&opts.mediaType, "media-type", "tv", "BT supports tv only")
 	cmd.Flags().IntVar(&opts.year, "year", 0, "Year to distinguish titles")
@@ -147,12 +152,19 @@ func newEpisodeFetchCmd(global *globalOptions) *cobra.Command {
 
 // runEpisodeFetch executes the command and renders its result.
 func runEpisodeFetch(ctx context.Context, cmd *cobra.Command, global *globalOptions, opts *episodeFetchOptions) error {
+	opts.source = strings.ToLower(strings.TrimSpace(opts.source))
+	if opts.handoffFile != "" || opts.handoffID != "" {
+		if opts.handoffFile == "" || opts.handoffID == "" || opts.torrentFile != "" || (opts.source != "pan" && opts.source != "bt") ||
+			opts.site != "" || opts.downloadSavePath != "" || opts.downloadCategory != "" {
+			return invalidArgument("use --file RELATIVE --instance ID with one episode and --source bt or pan")
+		}
+	}
 	if (opts.torrentFile != "" || opts.acceptUnknownSeeders) && (!strings.EqualFold(strings.TrimSpace(opts.source), "bt") || opts.torrentFile == "") {
 		return invalidArgument("use --source bt --torrent FILE for local torrent imports")
 	}
 	if opts.upgrade != "" || (cmd != nil && cmd.Flags().Changed("upgrade")) {
-		if !strings.EqualFold(strings.TrimSpace(opts.source), "bt") || strings.TrimSpace(opts.upgrade) == "" {
-			return invalidArgument("episode fetch: --upgrade requires --source bt and a target quality")
+		if (opts.source != "bt" && opts.source != "pan") || strings.TrimSpace(opts.upgrade) == "" || opts.episodes == "" {
+			return invalidArgument("episode fetch: --upgrade requires one registered BT or drive episode and a target quality")
 		}
 	}
 	switch source := strings.ToLower(strings.TrimSpace(opts.source)); source {
@@ -161,6 +173,24 @@ func runEpisodeFetch(ctx context.Context, cmd *cobra.Command, global *globalOpti
 			return err
 		}
 		return runCMSFetch(ctx, cmd, global, opts)
+	case "pan":
+		if opts.episodes == "" && opts.handoffFile == "" {
+			if err := rejectPanFlags(cmd, opts); err != nil {
+				return err
+			}
+			result, err := fetchPanLinks(ctx, global, opts)
+			if result != nil {
+				printEpisodeWarnings(result.Warnings)
+			}
+			if err != nil {
+				return err
+			}
+			return printPanFetchResult(result, global != nil && global.json)
+		}
+		if opts.site != "" || opts.downloadSavePath != "" || opts.downloadCategory != "" {
+			return invalidArgument("drive deliveries use configured roots and search permissions")
+		}
+		fallthrough
 	case "bt":
 		result, err := fetchBTEpisodes(ctx, global, opts)
 		if result != nil {
@@ -172,18 +202,6 @@ func runEpisodeFetch(ctx context.Context, cmd *cobra.Command, global *globalOpti
 			}
 		}
 		return err
-	case "pan":
-		if err := rejectPanFlags(cmd, opts); err != nil {
-			return err
-		}
-		result, err := fetchPanLinks(ctx, global, opts)
-		if result != nil {
-			printEpisodeWarnings(result.Warnings)
-		}
-		if err != nil {
-			return err
-		}
-		return printPanFetchResult(result, global != nil && global.json)
 	default:
 		return invalidArgument("episode fetch: --source %q is not supported (want cms, bt or pan)", opts.source)
 	}

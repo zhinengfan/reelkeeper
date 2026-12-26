@@ -127,7 +127,12 @@ func (r *Runner) forJob(ctx context.Context, job registry.DownloadJob) (*Runner,
 			bound.input = route.Torrent
 			bound.cfg.Indexer = torrentInput{payloads: r.cfg.Payloads, stored: route.Torrent}
 		} else {
-			if len(bound.cfg.Drives) != 1 {
+			if route.Kinds[0] == rules.SourceKindBT {
+				if bound.cfg.Adapter == nil {
+					return nil, errTarget
+				}
+				bound.delivery = bound.downloadFolder()
+			} else if len(bound.cfg.Drives) != 1 {
 				return nil, errTarget
 			}
 			bound.handoff = route.Handoff
@@ -140,11 +145,11 @@ func (r *Runner) forJob(ctx context.Context, job registry.DownloadJob) (*Runner,
 		}
 		if len(attempts) > 0 && attempts[0].Generation == job.AttemptNo {
 			a := attempts[0]
-			if !slices.Contains(route.Kinds, a.DownloaderKind) {
+			if !slices.Contains(route.Kinds, a.Channel()) {
 				return nil, errTarget
 			}
-			bound.kinds = []string{a.DownloaderKind}
-			if a.DownloaderKind == rules.SourceKindPan {
+			bound.kinds = []string{a.Channel()}
+			if a.IsDelivery() {
 				for i, d := range bound.cfg.Drives {
 					if d.ID == a.DownloaderInstanceID {
 						bound.delivery = &bound.cfg.Drives[i]
@@ -174,20 +179,35 @@ func (r *Runner) availableKinds(kinds []string) []string {
 		if !slices.Contains(kinds, k) {
 			continue
 		}
-		if k == rules.SourceKindBT && r.cfg.Adapter != nil || k == rules.SourceKindPan && len(r.cfg.Drives) > 0 {
+		if k == rules.SourceKindBT && r.canUseBT() || k == rules.SourceKindPan && len(r.cfg.Drives) > 0 {
 			out = append(out, k)
 		}
 	}
 	return out
 }
 
+func (r *Runner) canUseBT() bool {
+	if r.cfg.Adapter == nil {
+		return false
+	}
+	if r.delivery != nil && r.delivery.Provider == rules.SourceKindBT {
+		return true
+	}
+	caps := r.cfg.Adapter.Capabilities()
+	return caps.Submit && caps.Inspect && caps.ListFiles
+}
+
+func (r *Runner) downloadFolder() *Drive {
+	return &Drive{ID: r.cfg.AdapterInstanceID, Provider: rules.SourceKindBT, Root: r.cfg.SavePath, Identity: r.cfg.Identity}
+}
+
 var errTarget = errors.New("configured downloader no longer matches the recorded instance, path or category")
 
 func (r *Runner) recoverSelections(ctx context.Context) []string {
-	if r.cfg.Adapter == nil {
-		return nil
-	}
 	if len(r.cfg.Instances) == 0 {
+		if r.cfg.Adapter == nil {
+			return nil
+		}
 		return r.retrySelections(ctx)
 	}
 	ids := make([]string, 0, len(r.cfg.Instances))
@@ -234,7 +254,7 @@ func (r *Runner) reconcileClosed(ctx context.Context, report *RecoveryReport) {
 			continue
 		}
 		budget--
-		if a.DownloaderKind == rules.SourceKindPan {
+		if a.IsDelivery() {
 			if err := bound.reconcileDelivery(ctx, job, a); err != nil {
 				report.Errors = append(report.Errors, err.Error())
 			} else {

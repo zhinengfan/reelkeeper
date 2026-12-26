@@ -530,3 +530,38 @@ default_downloader_id: selected
 		t.Fatal("setup started a network operation")
 	}
 }
+
+func TestDriveOnlyAndNamedDevices(t *testing.T) {
+	for _, kind := range []string{"pan", "fnos", "transmission"} {
+		t.Run(kind, func(t *testing.T) {
+			e := newWiringEnv(t)
+			entry := fmt.Sprintf("downloaders:\n  - {id: test, driver: %s, save_path: %q, category: rk-tv, url: %q}\ndefault_downloader_id: test\n", kind, e.savePath, e.qb.URL)
+			if kind == "pan" {
+				entry = fmt.Sprintf("drives:\n  - {id: test, provider: aliyun, root: %q}\n", e.savePath)
+			}
+			e.sourcesYAML(t, entry)
+			e.writeRules(t, "download:\n  kinds: [bt, pan]\n")
+			r, result, err := buildDownloadRunner(e.deps(t))
+			if err != nil || r == nil {
+				t.Fatal(result, err)
+			}
+			switch kind {
+			case "pan":
+				if result.Kind != "pan" || !strings.Contains(result.Summary, "drives=1") {
+					t.Fatal(result)
+				}
+			case "fnos":
+				if result.InstanceID != "test" || !strings.Contains(result.Summary, "manual") {
+					t.Fatal(result)
+				}
+			default:
+				if result.InstanceID != "test" || !strings.Contains(result.Summary, "indexers=0") {
+					t.Fatal(result)
+				}
+			}
+			if calls, requests := e.counts(); calls != 0 || len(requests) > 0 {
+				t.Fatal("construction contacted a service")
+			}
+		})
+	}
+}

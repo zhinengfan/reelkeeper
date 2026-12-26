@@ -179,18 +179,34 @@ func (r *Runner) planHandoff(ctx context.Context, now time.Time, req ManualReque
 		return ManualBatch{}, errDeliveryFile
 	}
 	var d Drive
-	for _, drive := range r.cfg.Drives {
-		if req.DriveID == drive.ID {
-			d = drive
-			break
-		}
-	}
-	if d.ID == "" {
-		return ManualBatch{}, errTarget
-	}
 	local := *r
-	local.cfg.Drives = []Drive{d}
-	local.kinds = []string{rules.SourceKindPan}
+	if req.Source == rules.SourceKindBT {
+		bound, ok := r.withInstance(req.DriveID)
+		if !ok {
+			return ManualBatch{}, errTarget
+		}
+		local = *bound
+		local.delivery = bound.downloadFolder()
+		d = *local.delivery
+		local.kinds = []string{rules.SourceKindBT}
+		for _, private := range []string{r.cfg.PrivateDir, r.cfg.StagingDir, r.cfg.MediaRoot, r.cfg.LockDir} {
+			if libraryfile.WithinRoot(private, d.Root) || libraryfile.WithinRoot(d.Root, private) {
+				return ManualBatch{}, errDeliveryFile
+			}
+		}
+	} else {
+		for _, drive := range r.cfg.Drives {
+			if req.DriveID == drive.ID {
+				d = drive
+				break
+			}
+		}
+		if d.ID == "" {
+			return ManualBatch{}, errTarget
+		}
+		local.cfg.Drives = []Drive{d}
+		local.kinds = []string{rules.SourceKindPan}
+	}
 	check := req
 	check.LocalPreview, check.DryRun = true, true
 	batch, err := local.planManual(ctx, now, check)

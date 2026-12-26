@@ -75,7 +75,7 @@ func (r *Runner) PlanEpisodes(ctx context.Context, now time.Time, req ManualRequ
 		r = &local
 	}
 	if req.File != "" || req.DriveID != "" {
-		if req.Source == rules.SourceKindBT || req.Torrent != nil || req.AcceptUnknownSeeders {
+		if req.Torrent != nil || req.AcceptUnknownSeeders {
 			return ManualBatch{}, ErrUnsupported
 		}
 		return r.planHandoff(ctx, now, req)

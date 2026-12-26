@@ -276,3 +276,45 @@ func TestDriveRestarts(t *testing.T) {
 		})
 	}
 }
+
+func TestFNOSDeliveryAcceptsOnlyConfiguredCompletedFile(t *testing.T) {
+	f := newFixture(t)
+	marker := filepath.Join(f.root, "called")
+	f.cfg.Adapter = fnosDriver(t, fmt.Sprintf("echo called > '%s'; exit 1", marker))
+	f.cfg.Identity = "device"
+	f.plan(t)
+	if len(f.jobs(t)) != 0 {
+		t.Fatal("unverified driver must not receive new automated jobs")
+	}
+	req := ManualRequest{Source: "bt", TMDBID: 101, Season: 1, Episodes: []int{1}, DriveID: "nas", File: filepath.Base(f.sourcePath)}
+	denied := req
+	denied.Source = "pan"
+	if _, err := f.runner(t).PlanEpisodes(f.ctx, f.now, denied); err == nil {
+		t.Fatal("BT file accepted as drive share")
+	}
+	bad := req
+	bad.DriveID = "unregistered"
+	if _, err := f.runner(t).PlanEpisodes(f.ctx, f.now, bad); err == nil {
+		t.Fatal("unknown downloader accepted")
+	}
+	batch, err := f.runner(t).PlanEpisodes(f.ctx, f.now, req)
+	if err != nil || len(batch.Plans) != 1 || !batch.Plans[0].Created {
+		t.Fatal(batch, err)
+	}
+	j := driveRun(t, f, registry.JobCompleted)
+	a, err := f.runner(t).latestAttempt(f.ctx, j.ID)
+	if err != nil || a.DownloaderKind != registry.DeliveryBTFile || a.Channel() != "bt" || a.DownloaderInstanceID != "nas" {
+		t.Fatalf("attempt %+v %v", a, err)
+	}
+	if _, err := os.Stat(marker); !errors.Is(err, os.ErrNotExist) {
+		t.Fatal("hand-off called external client")
+	}
+	old, err := os.ReadFile(f.sourcePath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got, err := os.ReadFile(f.finalPath)
+	if err != nil || !bytes.Equal(old, got) {
+		t.Fatal("copy", err)
+	}
+}

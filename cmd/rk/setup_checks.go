@@ -126,10 +126,19 @@ func probeDevice(ctx context.Context, d config.Downloader, vault config.Credenti
 	adapter, err := buildDriver(d, vault, timeout)
 	result := driverProbe(ctx, d.ID, adapter, err, timeout)
 	checks := []setupCheck{checkResult("downloader", d.ID, "connection_or_login_failed", result.OK)}
+	if d.Driver == "fnos" {
+		if !result.OK {
+			checks[0] = pendingCheck("downloader", d.ID, "fnos_cli_unavailable")
+		}
+		checks = append(checks, pendingCheck("execution", d.ID, "manual_delivery_required"))
+	}
+
 	if !result.OK {
 		return checks, false
 	}
-	checks = append(checks, checkResult("selection", d.ID, "selection_unavailable", result.Selection))
+	if d.Driver != "fnos" {
+		checks = append(checks, checkResult("selection", d.ID, "selection_unavailable", result.Selection))
+	}
 	check := pendingCheck("mount", d.ID, "no_completed_comparison")
 	if _, err := libraryfile.NewRootGuard(d.SavePath); err != nil {
 		return append(checks, checkResult("mount", d.ID, "directory_unavailable", false)), false
@@ -142,7 +151,7 @@ func probeDevice(ctx context.Context, d config.Downloader, vault config.Credenti
 			check = checkResult("mount", d.ID, "path_mismatch", err == nil)
 		}
 	}
-	return append(checks, check), check.State != "blocked"
+	return append(checks, check), adapter.Capabilities().Submit && check.State != "blocked"
 }
 
 func connectionChecks(ctx context.Context, p *setup.Plan, draft setup.Draft) []setupCheck {

@@ -106,6 +106,10 @@ func Endpoint(address string) (string, error) {
 	return strings.TrimRight(u.String(), "/"), nil
 }
 
+func (d Drive) Identity() string {
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(fmt.Sprintf("%s\x00%s\x00%s\x00%t", d.Provider, d.Account, d.Root, d.Official))))
+}
+
 func (d Downloader) Identity() string {
 	address, _ := Endpoint(d.URL)
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(d.Driver+"\x00"+address)))

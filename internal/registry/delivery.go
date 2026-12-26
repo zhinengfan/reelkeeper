@@ -15,3 +15,16 @@ type DeliveryStep struct {
 	ReceiptSHA256 string `db:"receipt_sha256" json:"-"`
 	UpdatedAt     int64  `db:"updated_at"`
 }
+
+const DeliveryBTFile = "bt_file"
+
+func (a DownloadAttempt) IsDelivery() bool {
+	return a.DownloaderKind == "pan" || a.DownloaderKind == DeliveryBTFile
+}
+
+func (a DownloadAttempt) Channel() string {
+	if a.DownloaderKind == DeliveryBTFile {
+		return "bt"
+	}
+	return a.DownloaderKind
+}

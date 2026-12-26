@@ -9,7 +9,6 @@ import (
 	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/registry"
-	"github.com/zhinengfan/reelkeeper/internal/rules"
 )
 
 const deliverySchema = `
@@ -36,7 +35,7 @@ func deliveryDigest(value string) bool {
 
 func (s DownloadSubmission) validateDelivery(a registry.DownloadAttempt) error {
 	e := s.Episode
-	if a.DownloaderKind != rules.SourceKindPan || a.DownloaderInstanceID == "" || a.SavePath == nil || !filepath.IsAbs(*a.SavePath) ||
+	if !a.IsDelivery() || a.DownloaderKind == registry.DeliveryBTFile && s.Delivery.Transfer || a.DownloaderInstanceID == "" || a.SavePath == nil || !filepath.IsAbs(*a.SavePath) ||
 		a.ExternalID == nil || !deliveryDigest(*a.ExternalID) || a.PayloadSHA256 == nil || !deliveryDigest(*a.PayloadSHA256) ||
 		a.PayloadRef == nil || *a.PayloadRef != *a.PayloadSHA256+".payload" ||
 		e.Bytes == nil || *e.Bytes <= 0 || e.SourceRelPath == nil || !filepath.IsLocal(*e.SourceRelPath) ||
@@ -88,7 +87,7 @@ func (s *Store) AdvanceDelivery(ctx context.Context, before registry.DeliverySte
 		if err != nil {
 			return err
 		}
-		if a.DownloaderKind != rules.SourceKindPan {
+		if !a.IsDelivery() {
 			return ErrInvalidTransition
 		}
 		send := to == registry.SubmissionSubmitted
@@ -117,7 +116,7 @@ func (s *Store) AdvanceDelivery(ctx context.Context, before registry.DeliverySte
 					return ErrInvalidTransition
 				}
 			}
-			grant, err := s.jobGrant(ctx, tx, j, rules.SourceKindPan)
+			grant, err := s.jobGrant(ctx, tx, j, a.Channel())
 			if err != nil {
 				return err
 			}

@@ -36,7 +36,7 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 	if ledger.SourceRelPath == nil || ledger.Bytes == nil {
 		return r.failStep(ctx, job, "ledger", "selected source evidence missing")
 	}
-	if attempt.DownloaderKind == rules.SourceKindPan {
+	if attempt.IsDelivery() {
 		spec, err := r.deliveryInput(ctx, job, attempt)
 		if err != nil || deliveryName(spec) != *ledger.SourceRelPath || spec.Bytes != *ledger.Bytes || ledger.SHA256 == nil {
 			return r.waitDelivery(ctx, job, "delivery_record", 1)
@@ -86,7 +86,7 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 	if err != nil {
 		return r.failStep(ctx, job, "episode_metadata", err.Error())
 	}
-	if _, known := rules.QualityRank(candidate.Quality); !known && attempt.DownloaderKind != rules.SourceKindPan {
+	if _, known := rules.QualityRank(candidate.Quality); !known && !attempt.IsDelivery() {
 		capacity, err := r.checkCapacity(ctx, authorization.config, selected.Size)
 		if err != nil {
 			return job, "capacity", err
@@ -131,7 +131,7 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 	stagePath := filepath.Join(stageDir, filepath.Base(selected.Name))
 	var dev, ino uint64
 	var digest string
-	if attempt.DownloaderKind == rules.SourceKindPan {
+	if attempt.IsDelivery() {
 		step, err := r.cfg.Store.DeliveryStep(ctx, attempt.ID, registry.DeliveryFetch)
 		if err != nil {
 			return job, "delivery_receipt", err
@@ -190,7 +190,7 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 		}
 	}
 	if err != nil {
-		if attempt.DownloaderKind == rules.SourceKindPan && toolUnavailable(err) {
+		if attempt.IsDelivery() && toolUnavailable(err) {
 			return r.waitForVerifier(ctx, job, authorization.config)
 		}
 		if removeErr := removeExactFile(stagePath, dev, ino, selected.Size, digest); removeErr != nil {
@@ -199,7 +199,7 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 		if toolUnavailable(err) {
 			return r.waitForVerifier(ctx, job, authorization.config)
 		}
-		if reason := verificationRejection(verification, err, digest); reason != "" && attempt.DownloaderKind != rules.SourceKindPan && (candidate.Manifest || job.UpgradeFrom != nil) {
+		if reason := verificationRejection(verification, err, digest); reason != "" && !attempt.IsDelivery() && (candidate.Manifest || job.UpgradeFrom != nil) {
 			return r.rejectFile(ctx, job, attempt, ledger, reason, candidate.Manifest)
 		}
 		return r.failStep(ctx, job, "verification", err.Error())

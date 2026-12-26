@@ -98,7 +98,7 @@ func (s *Store) ResolveSubmission(ctx context.Context, id, jobVersion int64, out
 			a.SubmissionState != registry.SubmissionUnknown && !(a.SubmissionState == registry.SubmissionConfirmed && outcome == "ended") {
 			return ErrInvalidTransition
 		}
-		if a.DownloaderKind == "pan" {
+		if a.IsDelivery() {
 			if _, err = tx.ExecContext(ctx, `UPDATE download_delivery SET state='failed',version=version+1,updated_at=unixepoch()
 WHERE attempt_id=? AND state IN ('submitted','unknown')`, a.ID); err != nil {
 				return err

@@ -51,7 +51,11 @@ func (r *Runner) findDelivery(ctx context.Context, j registry.DownloadJob, auth 
 	var best deliverySpec
 	var chosen Drive
 	reason := "delivery_missing"
-	for _, d := range r.cfg.Drives {
+	drives := r.cfg.Drives
+	if r.handoff != nil && r.delivery != nil {
+		drives = []Drive{*r.delivery}
+	}
+	for _, d := range drives {
 		var spec deliverySpec
 		var err error
 		if r.handoff != nil {
@@ -112,7 +116,11 @@ func (r *Runner) searchDelivery(ctx context.Context, j registry.DownloadJob, aut
 	if err != nil {
 		return r.authorizationFailure(ctx, j, err)
 	}
-	if !current.decision.Allows(rules.SourceKindPan) {
+	kind, channel := rules.SourceKindPan, rules.SourceKindPan
+	if d.Provider == rules.SourceKindBT {
+		kind, channel = registry.DeliveryBTFile, rules.SourceKindBT
+	}
+	if !current.decision.Allows(channel) {
 		return r.authorizationFailure(ctx, j, ErrAuthorization)
 	}
 	if current.quality.Rejection(spec.Quality) != "" {
@@ -126,7 +134,7 @@ func (r *Runner) searchDelivery(ctx context.Context, j registry.DownloadJob, aut
 	name := deliveryName(spec)
 	sub := store.DownloadSubmission{
 		JobVersion: j.Version, Delivery: &store.DeliveryBinding{},
-		Attempt: registry.DownloadAttempt{JobID: j.ID, DownloaderKind: rules.SourceKindPan, DownloaderInstanceID: d.ID,
+		Attempt: registry.DownloadAttempt{JobID: j.ID, DownloaderKind: kind, DownloaderInstanceID: d.ID,
 			SavePath: &d.Root, Category: &d.Identity, ExternalID: &stored.SHA256, PayloadRef: &stored.Ref, PayloadSHA256: &stored.SHA256, CandidateSnapshot: &snapshot},
 		Episode: registry.DownloadAttemptEpisode{Season: spec.Season, Episode: spec.Episode, Bytes: &spec.Bytes, SourceRelPath: &name},
 	}

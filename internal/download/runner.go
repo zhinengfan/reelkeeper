@@ -75,11 +75,13 @@ func New(cfg Config) (*Runner, error) {
 			instances[id] = endpoint
 		}
 		cfg.Instances = instances
-		e, ok := instances[cfg.AdapterInstanceID]
-		if !ok || e.SavePath != cfg.SavePath || e.Category != cfg.Category {
-			return nil, errors.New("download: default target is not in the instance catalog")
+		if cfg.Adapter != nil {
+			e, ok := instances[cfg.AdapterInstanceID]
+			if !ok || e.SavePath != cfg.SavePath || e.Category != cfg.Category {
+				return nil, errors.New("download: default target is not in the instance catalog")
+			}
+			cfg.Adapter, cfg.Identity = e.Driver, e.Identity
 		}
-		cfg.Adapter, cfg.Identity = e.Driver, e.Identity
 	}
 	if cfg.Payloads == nil {
 		payloads, err := NewFilePayloadStore(cfg.PrivateDir)
@@ -122,7 +124,7 @@ func (r *Runner) adapterHandle(id string) ExternalHandle {
 }
 
 func (r *Runner) matchesAttemptTarget(attempt registry.DownloadAttempt) bool {
-	if attempt.DownloaderKind == rules.SourceKindPan {
+	if attempt.IsDelivery() {
 		d := r.delivery
 		return d != nil && attempt.DownloaderInstanceID == d.ID && attempt.Category != nil && *attempt.Category == d.Identity && attempt.SavePath != nil && *attempt.SavePath == d.Root
 	}

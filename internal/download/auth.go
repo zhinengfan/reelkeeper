@@ -85,6 +85,10 @@ func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gat
 		result.unsupported = true
 		return deny(reason)
 	}
+	if len(result.allowedKinds) == 0 && route.Allows(rules.SourceKindBT) && r.cfg.Adapter != nil && !r.canUseBT() {
+		result.unsupported = true
+		return deny("manual_delivery_required")
+	}
 	if !manual && !cfg.Auto || !strings.EqualFold(route.Action, rules.ActionDownload) || !route.Download || len(result.allowedKinds) == 0 {
 		result.detail = route.Denial
 		return deny("route_permission")
@@ -275,12 +279,6 @@ func (r *Runner) authorize(ctx context.Context, expected registry.DownloadJob) (
 	}
 	auth.decision.DownloadKinds = gate.allowedKinds
 	auth.localQuality, auth.quality = gate.localQuality, gate.quality
-	if auth.decision.Allows(rules.SourceKindBT) {
-		caps := r.cfg.Adapter.Capabilities()
-		if !caps.Submit || !caps.Inspect || !caps.ListFiles {
-			return denied, fmt.Errorf("%w: adapter lacks required capabilities", ErrUnsupported)
-		}
-	}
 	return auth, nil
 }
 

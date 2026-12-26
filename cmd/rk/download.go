@@ -148,7 +148,7 @@ func resolveDownloadRuntime(global *globalOptions, needRunner bool, command stri
 	if err != nil {
 		rt.shutdown()
 		if errors.Is(err, errNoBTSource) {
-			return nil, invalidArgument("%s: no BT source configured. Add bt[] to sources.yaml and run rk source check", command)
+			return nil, invalidArgument("%s: no BT source configured or drive available. Configure a downloader or drive, then run rk source check", command)
 		}
 		return nil, fmt.Errorf("%s: %w", command, err)
 	}

@@ -12,7 +12,6 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
-	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
@@ -139,7 +138,7 @@ func (r *Runner) resumeWaiting(ctx context.Context, job registry.DownloadJob) (r
 			return job, "attempt", err
 		}
 		if _, _, err := r.authorizeAttempt(ctx, job, attempt); err != nil {
-			if resume == registry.JobQueued && attempt.DownloaderKind != rules.SourceKindPan {
+			if resume == registry.JobQueued && !attempt.IsDelivery() {
 				return r.queuedDenial(ctx, job, attempt, err)
 			}
 			return r.authorizationFailure(ctx, job, err)
@@ -272,7 +271,7 @@ func (r *Runner) Recover(ctx context.Context) (RecoveryReport, error) {
 				report.Errors = append(report.Errors, err.Error())
 				continue
 			}
-			if a.DownloaderKind == rules.SourceKindPan {
+			if a.IsDelivery() {
 				continue
 			}
 			c, err := attemptCandidate(a)

@@ -21,10 +21,7 @@ type downloadOps interface {
 	download.Executor
 }
 
-// errNoBTSource is the one "degrade" case: sources.yaml carries no bt[] entry
-// at all. Callers keep the channel-unsupported behaviour. A bt[]
-// entry that exists but is unusable is a *different* error and is loud.
-var errNoBTSource = errors.New("no bt[] source configured")
+var errNoBTSource = errors.New("no download device or drive configured")
 
 // downloadWiringDeps are the already-open collaborators the wiring needs.
 // The registry handle and rules document are owned by the caller so a stack
@@ -62,7 +59,7 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 	if err != nil {
 		return nil, result, invalidArgument("download wiring: %s: %w", sourcesPath, err)
 	}
-	if len(sources.BT) == 0 && len(sources.Downloaders) == 0 {
+	if len(sources.BT) == 0 && len(sources.Downloaders) == 0 && len(sources.Drives) == 0 {
 		return nil, result, errNoBTSource
 	}
 
@@ -95,12 +92,19 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 			return nil, result, errors.New("download wiring: migrate bt[] before adding separate downloaders and indexers")
 		}
 		catalog, err = legacyBT(sources.BT, vault, timeout, deps.SavePath, deps.Category)
+		catalog.Drives = sources.Drives
 		if err != nil {
 			return nil, result, err
 		}
 	}
 	if err := catalog.Validate(); err != nil {
 		return nil, result, err
+	}
+	var drives []download.Drive
+	for _, d := range catalog.Drives {
+		if !d.Disabled {
+			drives = append(drives, download.Drive{ID: d.ID, Provider: d.Provider, Root: d.Root, Identity: d.Identity()})
+		}
 	}
 	var indexes download.Indexers
 	var warnings []string
@@ -125,7 +129,7 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 		}
 		driver, err := buildDriver(d, vault, timeout)
 		if err != nil {
-			if d.ID == catalog.DefaultDownloaderID {
+			if d.ID == catalog.DefaultDownloaderID && len(drives) == 0 {
 				return nil, result, fmt.Errorf("downloader %s: %w", d.ID, err)
 			}
 			warnings = append(warnings, fmt.Sprintf("downloader %s unavailable", d.ID))
@@ -134,7 +138,7 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 		instances[d.ID] = download.Instance{Driver: driver, SavePath: d.SavePath, Category: d.Category, Identity: d.Identity()}
 	}
 	target, ok := instances[catalog.DefaultDownloaderID]
-	if !ok {
+	if !ok && len(drives) == 0 {
 		return nil, result, errNoBTSource
 	}
 	loc := time.Local
@@ -146,7 +150,7 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 	}
 	cfg := download.Config{
 		Location: loc, RefreshDates: seasonDates(deps.Store, tmdb.Config{APIKey: tmdbKey(dataDir, sources, "")}),
-		Policy: deps.Policy, Store: deps.Store, Adapter: target.Driver,
+		Policy: deps.Policy, Store: deps.Store, Adapter: target.Driver, Drives: drives,
 		MediaRoot: mediaRoot, PrivateDir: privateDir, StagingDir: stagingDir, LockDir: lockDir,
 		SavePath: target.SavePath, Category: target.Category, Instances: instances,
 		LegacyDefault: legacy && len(catalog.Downloaders) == 1, FFprobePath: "ffprobe", FFMpegPath: "ffmpeg", Logger: rklog.Default(),
@@ -158,8 +162,18 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 	if err != nil {
 		return nil, result, err
 	}
-	result = downloadWiringResult{InstanceID: target.Driver.InstanceID(), Kind: target.Driver.Kind(), SavePath: target.SavePath, Category: target.Category}
-	result.Summary = fmt.Sprintf("BT executor ready: instance=%s category=%s downloaders=%d indexers=%d", result.InstanceID, result.Category, len(instances), len(indexes))
+	if target.Driver != nil {
+		result = downloadWiringResult{InstanceID: target.Driver.InstanceID(), Kind: target.Driver.Kind(), SavePath: target.SavePath, Category: target.Category}
+		result.Summary = fmt.Sprintf("BT executor ready: instance=%s category=%s downloaders=%d indexers=%d", result.InstanceID, result.Category, len(instances), len(indexes))
+		if !target.Driver.Capabilities().Submit {
+			result.Summary = fmt.Sprintf("BT requires manual file handoff for %s", result.InstanceID)
+		}
+	} else {
+		result.Kind = rules.SourceKindPan
+	}
+	if len(drives) > 0 {
+		result.Summary = strings.TrimSpace(fmt.Sprintf("%s drives=%d", result.Summary, len(drives)))
+	}
 	if len(warnings) > 0 {
 		result.Summary += ". " + strings.Join(warnings, ". ")
 	}
@@ -252,6 +266,18 @@ func buildDriver(d config.Downloader, vault config.Credentials, timeout time.Dur
 		return nil, err
 	}
 	switch d.Driver {
+	case "fnos":
+		client, err := bt.NewFNOS(bt.FNOSConfig{Profile: d.ID, URL: d.URL, Timeout: timeout})
+		if err != nil {
+			return nil, err
+		}
+		return download.NewFNOSDownloader(d.ID, client)
+	case "transmission":
+		client, err := bt.NewTransmission(bt.TransmissionConfig{URL: d.URL, Username: user, Password: pass, Timeout: timeout})
+		if err != nil {
+			return nil, err
+		}
+		return download.NewTransmissionDownloader(d.ID, client)
 	case "qbittorrent":
 		if user == "" || pass == "" {
 			return nil, errors.New("configure qBittorrent username and password")

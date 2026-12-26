@@ -43,7 +43,7 @@ func (r *Runner) advanceSearching(ctx context.Context, job registry.DownloadJob,
 		return r.waitForCandidateCapacity(ctx, job, cfg, 0, capacity)
 	}
 	order := authorization.decision.DownloadKinds
-	if order[0] == rules.SourceKindPan {
+	if r.handoff != nil || order[0] == rules.SourceKindPan {
 		if out, reason, err := r.searchDelivery(ctx, job, authorization, len(order) > 1); reason != "" || err != nil {
 			return out, reason, err
 		}
@@ -490,8 +490,8 @@ func (r *Runner) authorizeAttempt(ctx context.Context, job registry.DownloadJob,
 	if err != nil {
 		return auth, Candidate{}, err
 	}
-	if attempt.DownloaderKind == rules.SourceKindPan {
-		if !auth.decision.Allows(rules.SourceKindPan) || !r.matchesAttemptTarget(attempt) || candidate.PayloadKind != "delivery" ||
+	if attempt.IsDelivery() {
+		if !auth.decision.Allows(attempt.Channel()) || !r.matchesAttemptTarget(attempt) || candidate.PayloadKind != "delivery" ||
 			attempt.PayloadSHA256 == nil || candidate.PayloadSHA256 != *attempt.PayloadSHA256 || attempt.ExternalID == nil || *attempt.ExternalID != candidate.ExternalID ||
 			candidate.Provider != r.delivery.Provider || candidate.Manifest || candidate.Selective || candidate.Imported {
 			return auth, Candidate{}, fmt.Errorf("%w: invalid delivery binding", ErrAuthorization)
