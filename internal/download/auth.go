@@ -6,6 +6,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -13,6 +14,9 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
+
+var errFavoritePending = errors.New("favorite sync required")
+var errEpisodePending = errors.New("episode date is missing or unaired")
 
 type AuthGrant struct {
 	FollowFavorite           bool
@@ -55,6 +59,7 @@ type gateInput struct {
 }
 
 type gateDecision struct {
+	allowedKinds                         []string
 	quality                              rules.QualityPolicy
 	localQuality, skip, detail           string
 	blocked, upgradeAllowed, unsupported bool
@@ -72,7 +77,7 @@ func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gat
 	} else {
 		q = auth.currentQuality(*in.job, in.intent)
 	}
-	result := gateDecision{quality: q, blocked: true}
+	result := gateDecision{quality: q, blocked: true, allowedKinds: route.DownloadKinds}
 	deny := func(reason string) (gateDecision, error) { result.skip = reason; return result, nil }
 
 	if reason := unsupportedPolicyReason(cfg); reason != "" {
@@ -107,7 +112,23 @@ func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gat
 		result.skip = reason
 		return result, err
 	}
-	if planning {
+	if planning && grant.FollowFavorite {
+		decision, err := r.cfg.Store.DecideEpisodeSave(ctx, registry.EpisodeKey{MediaType: auth.title.MediaType, TMDBID: auth.title.TMDBID, Season: coord.season, Episode: coord.episode})
+		if err != nil {
+			return result, err
+		}
+		if decision.Reason != "" {
+			return deny(decision.Reason)
+		}
+		if decision.Favorite == nil || decision.Intent.ID != grant.IntentID || decision.Intent.Revision != grant.IntentRevision {
+			return deny("intent_stale")
+		}
+		result.allowedKinds = allowedKinds(route.DownloadKinds, decision)
+		if len(result.allowedKinds) == 0 {
+			return deny("channel_not_allowed")
+		}
+	}
+	if planning || grant.FollowFavorite {
 		if in.episode == nil {
 			row, err := r.cfg.Store.GetEpisode(ctx, auth.title.TMDBID, coord.season, coord.episode)
 			if errors.Is(err, store.ErrNotFound) {
@@ -177,6 +198,10 @@ func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gat
 	return result, nil
 }
 
+func allowedKinds(kinds []string, d registry.SaveDecision) []string {
+	return slices.DeleteFunc(slices.Clone(kinds), func(kind string) bool { return !d.AllowsKind(kind) })
+}
+
 func (r *Runner) authorize(ctx context.Context, expected registry.DownloadJob) (jobAuthorization, error) {
 	var denied jobAuthorization
 	job, err := r.cfg.Store.GetJob(ctx, expected.ID)
@@ -192,19 +217,21 @@ func (r *Runner) authorize(ctx context.Context, expected registry.DownloadJob) (
 	if job.Season == nil || job.Episode == nil {
 		return denied, ErrUnsupported
 	}
-	in := gateInput{coord: coordinate{*job.Season, *job.Episode}, job: &job}
-	grant := AuthGrant{Kind: job.Authorization}
+	proof, err := r.cfg.Store.CheckJobSaveGrant(ctx, job, rules.SourceKindBT)
+	if err != nil {
+		return denied, err
+	}
+	if proof.Reason != "" {
+		if strings.HasPrefix(proof.Reason, "favorite_") && proof.Intent.Mode == registry.SaveModeFollowFavorite {
+			return denied, fmt.Errorf("%w: %s", errFavoritePending, proof.Reason)
+		}
+		return denied, fmt.Errorf("%w: %s", ErrAuthorization, proof.Reason)
+	}
+	in := gateInput{coord: coordinate{*job.Season, *job.Episode}, job: &job, now: r.now()}
+	grant := AuthGrant{Kind: job.Authorization, FollowFavorite: proof.Favorite != nil}
 	if job.Authorization == registry.JobAuthorizationIntent {
 		grant.IntentID, grant.IntentRevision = *job.IntentID, *job.IntentRevision
-		intents, err := r.cfg.Store.ListSaveIntents(ctx, job.TMDBID, true)
-		if err != nil {
-			return denied, err
-		}
-		intent, ok := registry.ResolveSaveIntent(intents, job.MediaType, job.TMDBID, *job.Season, *job.Episode)
-		if ok {
-			in.intent = &intent
-			grant.FollowFavorite = intent.Mode == registry.SaveModeFollowFavorite
-		}
+		in.intent = &proof.Intent
 	}
 	title, err := r.cfg.Store.GetTitle(ctx, job.TMDBID)
 	if errors.Is(err, store.ErrNotFound) {
@@ -221,11 +248,18 @@ func (r *Runner) authorize(ctx context.Context, expected registry.DownloadJob) (
 	if err != nil {
 		return denied, err
 	}
+	auth.decision.DownloadKinds = allowedKinds(auth.decision.DownloadKinds, proof)
+	if proof.Favorite != nil && !proof.Favorite.AllowPack {
+		auth.config.AllowPack = rules.PackOff
+	}
 	gate, err := r.evaluateGate(ctx, auth, in)
 	if err != nil {
 		return denied, err
 	}
 	if gate.skip != "" {
+		if gate.skip == "episode_unaired" || gate.skip == "episode_dates_missing" {
+			return denied, fmt.Errorf("%w: %s", errEpisodePending, gate.skip)
+		}
 		cause := ErrAuthorization
 		if gate.unsupported {
 			cause = ErrUnsupported
@@ -245,6 +279,14 @@ func deniedGrant(err error) bool {
 }
 
 func (r *Runner) authorizationFailure(ctx context.Context, job registry.DownloadJob, err error) (registry.DownloadJob, string, error) {
+	if errors.Is(err, errFavoritePending) || errors.Is(err, errEpisodePending) {
+		reason := store.FavoriteSyncRequired
+		if errors.Is(err, errEpisodePending) {
+			reason = "episode_date_pending"
+		}
+		out, waitErr := r.wait(ctx, job, reason, err.Error(), r.now().Add(r.policyConfig().PollInterval))
+		return out, reason, waitErr
+	}
 	if errors.Is(err, errQualityChanged) || errors.Is(err, errQualityUnknown) {
 		return r.holdQuality(ctx, job, err)
 	}

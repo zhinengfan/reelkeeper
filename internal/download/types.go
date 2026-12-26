@@ -44,6 +44,8 @@ type Policy interface {
 // operations while a Store transaction is open.
 type Store interface {
 	IsFavorited(context.Context, int64) (bool, error)
+	DecideEpisodeSave(context.Context, registry.EpisodeKey) (registry.SaveDecision, error)
+	CheckJobSaveGrant(context.Context, registry.DownloadJob, string) (registry.SaveDecision, error)
 	ListSaveIntents(context.Context, int64, bool) ([]registry.LocalSaveIntent, error)
 	GetSaveIntent(context.Context, int64) (registry.LocalSaveIntent, error)
 	GetTitle(context.Context, int64) (*registry.Title, error)

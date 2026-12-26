@@ -88,6 +88,15 @@ func (s *Store) CreateJob(ctx context.Context, job registry.DownloadJob) (regist
 
 	var id int64
 	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if job.Authorization == registry.JobAuthorizationIntent && job.Route != "" && job.Season != nil && job.Episode != nil {
+			d, err := s.episodeGrant(ctx, tx, registry.EpisodeKey{MediaType: job.MediaType, TMDBID: job.TMDBID, Season: *job.Season, Episode: *job.Episode}, false)
+			if err != nil {
+				return err
+			}
+			if d.Reason != "" || job.IntentID == nil || job.IntentRevision == nil || *job.IntentID != d.Intent.ID || *job.IntentRevision != d.Intent.Revision {
+				return ErrVersionConflict
+			}
+		}
 		if err := requireFreeEpisode(ctx, tx, job, 0); err != nil {
 			return err
 		}
@@ -227,7 +236,8 @@ func (s *Store) TransitionJob(ctx context.Context, id, expectedVersion int64, ne
 		renew := current.State == registry.JobWaiting && next == registry.JobWaiting &&
 			current.ResumeState != nil && *current.ResumeState == string(opts.ResumeState) && opts.RejectedAttempt == 0 && opts.AttemptNo == nil &&
 			(opts.WaitReason == "external_conflict" || opts.ResumeState == registry.JobQueued && opts.WaitReason == "add_unknown" ||
-				opts.WaitReason == "quality_policy_changed" || opts.WaitReason == "quality_unknown")
+				opts.WaitReason == "quality_policy_changed" || opts.WaitReason == "quality_unknown" ||
+				opts.WaitReason == FavoriteSyncRequired || opts.WaitReason == "episode_date_pending")
 		if !renew && !registry.ValidJobTransition(current.State, next) {
 			return fmt.Errorf("transition download job %d from %s to %s: %w",
 				id, current.State, next, ErrInvalidTransition)

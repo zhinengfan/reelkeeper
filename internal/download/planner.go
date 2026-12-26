@@ -128,6 +128,9 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 			coord := coordinate{season: episode.Season, episode: episode.Episode}
 			selected, ok := registry.ResolveSaveIntent(intents, title.MediaType, title.TMDBID, coord.season, coord.episode)
 			if !ok || selected.ID != intent.ID {
+				if !ok && grant.FollowFavorite {
+					report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Season: coord.season, Episode: coord.episode, Scope: intent.Scope, Reason: "favorite_season_not_allowed"})
+				}
 				// A broader intent may enumerate an episode governed by a more
 				// specific intent. That specific row performs the decision once.
 				continue
@@ -191,7 +194,9 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 				skip("intent_changed", "")
 				continue
 			}
-			candidate.Route = r.snapshot(auth.decision)
+			effective := auth.decision
+			effective.DownloadKinds = gate.allowedKinds
+			candidate.Route = r.snapshot(effective)
 			job, err := r.cfg.Store.CreateJob(ctx, candidate)
 			if errors.Is(err, store.ErrExists) {
 				skip("active_job", "")

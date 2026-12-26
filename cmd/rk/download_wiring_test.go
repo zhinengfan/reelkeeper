@@ -331,6 +331,10 @@ func TestEnabledWiringRunsDueOnceAgainstHttptestServices(t *testing.T) {
 	if err := s.CreateTitle(ctx, &registry.Title{TMDBID: 501, MediaType: "tv", NameZH: &name, NameEN: &english, Year: &year, State: registry.StateAvailable}); err != nil {
 		t.Fatalf("CreateTitle: %v", err)
 	}
+	aired := "20240101"
+	if err := s.UpsertEpisode(ctx, &registry.Episode{TMDBID: 501, Season: 1, Episode: 1, AirDate: &aired}); err != nil {
+		t.Fatal(err)
+	}
 	intent, err := s.CreateSaveIntent(ctx, registry.LocalSaveIntent{
 		TMDBID: 501, MediaType: "tv", Scope: registry.SaveScopeEpisode,
 		Season: intPtrCLI(1), Episode: intPtrCLI(1), Mode: registry.SaveModeOn, TargetQuality: "1080p",
