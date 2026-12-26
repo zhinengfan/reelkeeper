@@ -7,6 +7,6 @@ import (
 	"errors"
 )
 
-func (*SnapshotReport) run(context.Context, string, bool) error {
+func (*SnapshotReport) run(context.Context, string, snapshotRequest) error {
 	return errors.New("snapshot directory locking and file identity checks unavailable on this platform")
 }

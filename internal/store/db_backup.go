@@ -6,6 +6,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"net/url"
 	"os"
 	"time"
@@ -21,7 +22,7 @@ func (r *SnapshotReport) create(ctx context.Context, path string, dirFD int) err
 	defer db.Close()
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrSnapshotRegistry, err)
 	}
 	defer conn.Close()
 	tx, err := conn.BeginTx(ctx, nil)
@@ -29,16 +30,9 @@ func (r *SnapshotReport) create(ctx context.Context, path string, dirFD int) err
 		return err
 	}
 	defer tx.Rollback()
-	var pages, pageSize int64
-	if err = tx.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pages); err != nil {
-		return err
-	}
-	if err = tx.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
-		return err
-	}
-	size := pages * pageSize
-	if size <= 0 {
-		return errors.New("empty registry")
+	size, err := snapshotSize(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrSnapshotRegistry, err)
 	}
 	old, err := r.planRotation(size, time.Now())
 	if err != nil {
@@ -62,7 +56,13 @@ func (r *SnapshotReport) create(ctx context.Context, path string, dirFD int) err
 		if err != nil {
 			return err
 		}
-		_, err = b.Step(-1)
+		// Keep the read transaction pinned but let shutdown interrupt large copies.
+		for more := true; more && err == nil; {
+			if err = ctx.Err(); err != nil {
+				break
+			}
+			more, err = b.Step(256)
+		}
 		return errors.Join(err, b.Finish())
 	})
 	if err != nil {
@@ -76,7 +76,7 @@ func (r *SnapshotReport) create(ctx context.Context, path string, dirFD int) err
 		return err
 	}
 	if info.Size() != size {
-		return errors.New("snapshot size differs from read transaction")
+		return fmt.Errorf("%w: size differs from read transaction", ErrSnapshotVerification)
 	}
 	copyDB, err := sql.Open("sqlite", readOnlySQLiteURI(tmp, false)+"&immutable=1")
 	if err != nil {
@@ -84,10 +84,10 @@ func (r *SnapshotReport) create(ctx context.Context, path string, dirFD int) err
 	}
 	err = integrityCheck(ctx, copyDB)
 	if err = errors.Join(err, copyDB.Close()); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrSnapshotVerification, err)
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	return r.publish(file, size, old, dirFD)
+	return r.publish(ctx, file, size, old, dirFD)
 }

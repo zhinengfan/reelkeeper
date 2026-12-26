@@ -50,11 +50,17 @@ func newDBCmd(opts *globalOptions) *cobra.Command {
 		Short: "Create a verified snapshot (3 copies, 2-hour protection, 1 GiB total)",
 		Args:  cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			r, err := store.RegistrySnapshots(cmd.Context(), resolveDataDir(opts), list)
+			dir := resolveDataDir(opts)
+			r, err := store.RegistrySnapshots(cmd.Context(), dir, list)
 			if !list && errors.Is(err, os.ErrNotExist) {
-				path := filepath.Join(resolveDataDir(opts), "registry.db")
+				path := filepath.Join(dir, "registry.db")
 				if _, statErr := os.Stat(path); errors.Is(statErr, os.ErrNotExist) {
 					return dbError(cmd, opts, fmt.Errorf("registry missing at %s. "+registryHint, path))
+				}
+			}
+			if !list && cmd.Context().Err() == nil {
+				if _, saveErr := recordSnapshot(dir, time.Now(), r, err); saveErr != nil {
+					fmt.Fprintln(cmd.ErrOrStderr(), "warn: could not save snapshot health")
 				}
 			}
 			if err != nil {

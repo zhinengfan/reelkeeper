@@ -27,8 +27,7 @@ import (
 )
 
 // defaultStatusTimeout bounds the only network call `rk status` may make: the
-// token-free 飞牛 /health probe. Every other datum comes from local SQLite, so
-// the command finishes quickly even when every external site is down.
+// token-free 飞牛 /health probe. The rest of the report comes from local data.
 const defaultStatusTimeout = 2 * time.Second
 
 // statusRecentEventLimit is how many lifecycle events the overview shows.
@@ -73,18 +72,19 @@ type withdrawalCounts struct {
 
 // statusReport is the --json document and the source of the human rendering.
 type statusReport struct {
-	Artifacts    artifactCounts     `json:"artifacts"`
-	Withdrawals  withdrawalCounts   `json:"withdrawals"`
-	MediaRoot    writeSetting       `json:"media_root"`
-	ServeURL     writeSetting       `json:"serve_url"`
-	RegistryPath string             `json:"registry_path"`
-	GeneratedAt  int64              `json:"generated_at"`
-	Titles       statusTitleCounts  `json:"titles"`
-	Sources      statusSourceHealth `json:"sources"`
-	Queue        statusQueueCounts  `json:"queue"`
-	RecentEvents []statusEvent      `json:"recent_events"`
-	FNTV         statusFNTV         `json:"fntv"`
-	Warnings     []string           `json:"warnings,omitempty"`
+	Artifacts      artifactCounts     `json:"artifacts"`
+	Withdrawals    withdrawalCounts   `json:"withdrawals"`
+	MediaRoot      writeSetting       `json:"media_root"`
+	ServeURL       writeSetting       `json:"serve_url"`
+	RegistryPath   string             `json:"registry_path"`
+	GeneratedAt    int64              `json:"generated_at"`
+	Titles         statusTitleCounts  `json:"titles"`
+	Sources        statusSourceHealth `json:"sources"`
+	Queue          statusQueueCounts  `json:"queue"`
+	RecentEvents   []statusEvent      `json:"recent_events"`
+	FNTV           statusFNTV         `json:"fntv"`
+	BusinessHealth businessHealth     `json:"business_health"`
+	Warnings       []string           `json:"warnings,omitempty"`
 }
 
 type statusTitleCounts struct {
@@ -185,7 +185,8 @@ func newStatusCmd() *cobra.Command {
 		Use:   "status",
 		Short: "Show library counts, pending decisions and service health",
 		Long: `Read the local registry and check FNTV /health. No CMS, TMDB or Prowlarr requests.
-Use --verbose for source details and recent events or --json for the full report.`,
+Use --verbose for source details and recent events. Use --json for the full report,
+including business_health with stage results, stale probes and snapshot capacity.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			global := globalFlags(cmd)
 			report, err := collectStatus(cmd.Context(), statusOptions{
@@ -194,6 +195,15 @@ Use --verbose for source details and recent events or --json for the full report
 				timeout:     timeout,
 			})
 			if err != nil {
+				if global.json {
+					health := collectBusinessHealth(cmd.Context(), nil, resolveDataDir(global), time.Now(), nil)
+					if writeErr := encodeJSON(cmd.OutOrStdout(), map[string]any{
+						"ok": false, "error": "registry_unavailable", "business_health": health,
+					}); writeErr != nil {
+						return writeErr
+					}
+					return reportedError{err}
+				}
 				return err
 			}
 			if !global.json {
@@ -266,6 +276,7 @@ FROM artifact`).Scan(&a.Total, &a.STRM, &a.MP4, &w.Titles, &w.Episodes); err != 
 	if err != nil {
 		return nil, fmt.Errorf("status: read source probes: %w", err)
 	}
+	report.BusinessHealth = collectBusinessHealth(ctx, db, filepath.Dir(opts.dbPath), time.Unix(report.GeneratedAt, 0), deadProbes)
 	endpointObs, err := readStatusEndpointObservations(ctx, db, statusDeadEventScanLimit)
 	if err != nil {
 		return nil, fmt.Errorf("status: read endpoint observations: %w", err)
@@ -876,6 +887,14 @@ func renderStatus(w io.Writer, report *statusReport, asJSON, verbose bool) error
 		}
 	}
 
+	snapshot := report.BusinessHealth.Snapshot
+	detail := fmt.Sprintf("count=%d", snapshot.Count)
+	if snapshot.InventoryError != "" {
+		detail = snapshot.InventoryError
+	}
+	if _, err := fmt.Fprintf(w, "Business: %s. Registry snapshots: %s (%s)\n", report.BusinessHealth.State, snapshot.State, detail); err != nil {
+		return err
+	}
 	if !verbose {
 		fmt.Fprintf(w, "Sources: %d CMS, %d BT entries (use -v for details)\n", len(report.Sources.CMS), len(report.Sources.BT))
 		for _, site := range report.Sources.CMS {

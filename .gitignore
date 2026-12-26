@@ -40,6 +40,7 @@ credentials/
 *.bak-*
 .rules-backups/
 db-snapshots/
+runtime-health/
 data/
 /downloads/
 /media/
