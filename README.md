@@ -82,6 +82,10 @@ docker compose exec reelkeeper rk auto
 
 </details>
 
+## 鸣谢
+
+感谢 [fish2018/PanSou](https://github.com/fish2018/pansou) 及其贡献者。内置网盘搜索基于 [PanSou 固定版本](https://github.com/fish2018/pansou/tree/221665fb2c9279f22af4684ea2d8c0c331eac1cc)，随包保留 [MIT 许可与版权声明](tools/pansou/LICENSE) 和第三方依赖声明。请在获得授权的范围内使用各搜索来源。详见[来源清单、启用和更新方法](docs/pansearch.md)与[第三方许可](THIRD_PARTY.md)。
+
 ---
 
 [缺集盘点](docs/library-inventory.md) · [补集与修复](docs/repair.md) · [备份与升级](docs/operations.md) · [参与开发](CONTRIBUTING.md) · [MIT 许可证](LICENSE)

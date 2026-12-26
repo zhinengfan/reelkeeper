@@ -11,12 +11,16 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"io"
 	"net/http"
 	"net/url"
+	"slices"
 	"strings"
 	"time"
+
+	"github.com/zhinengfan/reelkeeper/internal/source/pan/panwire"
 )
 
 const (
@@ -27,10 +31,6 @@ const (
 
 	// searchPath is appended to Config.Base. PanSou's own API path is stable.
 	searchPath = "/api/search"
-
-	// maxSearchBody caps one response. 16 MiB is far above a real result set
-	// (~20 KB for 48 links) and keeps a hostile/broken instance bounded.
-	maxSearchBody = 16 << 20
 
 	// defaultCloudType is the provider searched when Config.Types is empty.
 	defaultCloudType = "quark"
@@ -44,7 +44,7 @@ const browserUA = "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 
 
 // Config describes one PanSou endpoint, matching one sources.yaml pan[] entry.
 type Config struct {
-	// Base is required for searches. A trailing slash is tolerated.
+	// Base selects an explicit endpoint or BuiltinBase. No automatic fallback.
 	Base string
 
 	// Timeout bounds one Search call. Zero means DefaultTimeout.
@@ -53,6 +53,10 @@ type Config struct {
 	// Types lists the cloud providers to query, e.g. ["quark"]. Empty means
 	// ["quark"]. Order is preserved in the result.
 	Types []string
+
+	// Only for BuiltinBase. A grant covers one reviewed ID, never a wildcard.
+	ApprovedSources []string
+	DisabledSources []string
 }
 
 // Result is one share link returned by PanSou.
@@ -61,6 +65,7 @@ type Config struct {
 // the operator (and a future trust heuristic) whether a link came from a
 // PanSou plugin ("plugin:sample") or a Telegram channel ("tg:sample").
 type Result struct {
+	Type     string `json:"-"`
 	URL      string `json:"url"`
 	Password string `json:"password,omitempty"`
 	Note     string `json:"note,omitempty"`
@@ -71,8 +76,9 @@ type Result struct {
 // Client is a PanSou client. One Client owns one *http.Client so connections
 // are pooled across searches; do not create a Client per request.
 type Client struct {
-	cfg Config
-	hc  *http.Client
+	cfg     Config
+	hc      *http.Client
+	builtin *builtinSearch
 }
 
 // New returns a Client for cfg, applying defaults and de-duplicating Types.
@@ -99,10 +105,13 @@ func New(cfg Config) *Client {
 		types = []string{defaultCloudType}
 	}
 	cfg.Types = types
+	cfg.ApprovedSources = slices.Clone(cfg.ApprovedSources)
+	cfg.DisabledSources = slices.Clone(cfg.DisabledSources)
 
 	return &Client{
-		cfg: cfg,
-		hc:  &http.Client{Timeout: cfg.Timeout},
+		cfg:     cfg,
+		hc:      &http.Client{Timeout: cfg.Timeout, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }},
+		builtin: &bundled,
 	}
 }
 
@@ -124,16 +133,16 @@ func (c *Client) endpoint() (string, error) {
 	}
 	parsed, err := url.Parse(base)
 	if err != nil {
-		return "", fmt.Errorf("pan %s: parse base URL: %w", c.Base(), err)
+		return "", errors.New("pan: invalid base URL")
 	}
 	if parsed.Scheme != "http" && parsed.Scheme != "https" {
-		return "", fmt.Errorf("pan %s: base URL scheme must be http or https", c.Base())
+		return "", errors.New("pan: base URL scheme must be http or https")
 	}
-	if parsed.Host == "" {
-		return "", fmt.Errorf("pan %s: base URL is missing a host", c.Base())
+	if parsed.Hostname() == "" || parsed.User != nil {
+		return "", errors.New("pan: base URL needs a host and must omit credentials")
 	}
-	if parsed.RawQuery != "" || parsed.Fragment != "" {
-		return "", fmt.Errorf("pan %s: base URL must not contain a query or fragment", c.Base())
+	if parsed.RawQuery != "" || parsed.ForceQuery || parsed.Fragment != "" {
+		return "", errors.New("pan: base URL must not contain a query or fragment")
 	}
 	return strings.TrimRight(base, "/") + searchPath, nil
 }
@@ -156,119 +165,145 @@ type searchResponse struct {
 }
 
 type searchData struct {
-	Total        int                    `json:"total"`
-	MergedByType map[string][]rawResult `json:"merged_by_type"`
+	MergedByType map[string][]Result `json:"merged_by_type"`
 }
 
-type rawResult struct {
-	URL      string `json:"url"`
-	Password string `json:"password"`
-	Note     string `json:"note"`
-	Source   string `json:"source"`
-	DateTime string `json:"datetime"`
-}
-
-// Search asks PanSou for share links matching keyword.
-//
-// It requests Config.Types in order and returns the results of those types,
-// preserving PanSou's order inside each type. A limit > 0 truncates the final
-// slice; limit <= 0 means "everything the server returned".
-//
-// An empty merged_by_type is a normal outcome (no match): it returns an empty
-// slice and a nil error. Transport failures, timeouts, non-2xx statuses,
-// oversized bodies, malformed JSON and code != 0 all return contextual errors.
-func (c *Client) Search(ctx context.Context, keyword string, limit int) ([]Result, error) {
-	keyword = strings.TrimSpace(keyword)
-	if keyword == "" {
-		return nil, fmt.Errorf("pan %s: search: empty keyword", c.Base())
+// An 8 MiB array of empty objects expands to hundreds of MiB of Result
+// structs. Count tokens before allocating slices. A full hit needs at most
+// 14 tokens including braces, with two spare per hit for envelope fields.
+func decodeReply(body []byte, dst any) error {
+	const maxTokens = 16 * panwire.MaxSources * panwire.MaxHits
+	if len(body) > maxTokens {
+		d := json.NewDecoder(bytes.NewReader(body))
+		for n := 0; ; n++ {
+			if _, err := d.Token(); err != nil {
+				if !errors.Is(err, io.EOF) {
+					return err
+				}
+				break
+			}
+			if n >= maxTokens {
+				return errors.New("excessive search response")
+			}
+		}
 	}
+	return json.Unmarshal(body, dst)
+}
+
+func validShare(raw string) bool {
+	link, err := url.Parse(raw)
+	return err == nil && link.User == nil && link.Hostname() != "" && (link.Scheme == "http" || link.Scheme == "https")
+}
+
+// Search preserves the share-only API. SearchWithStatus also returns partial
+// coverage, source health, and leads which cannot authorize a transfer.
+func (c *Client) Search(ctx context.Context, keyword string, limit int) ([]Result, error) {
+	report, err := c.SearchWithStatus(ctx, keyword, limit)
+	return report.Results, err
+}
+
+func (c *Client) external(ctx context.Context, keyword string, limit int) (SearchReport, error) {
+	var report SearchReport
 	endpoint, err := c.endpoint()
 	if err != nil {
-		return nil, err
+		return report, err
 	}
-
-	payload, err := json.Marshal(searchRequest{
-		KW:         keyword,
-		Res:        "merge",
-		CloudTypes: c.cfg.Types,
-	})
-	if err != nil {
-		return nil, fmt.Errorf("pan %s: search %q: encode request: %w", c.Base(), keyword, err)
+	payload, err := json.Marshal(searchRequest{KW: keyword, Res: "merge", CloudTypes: c.cfg.Types})
+	if err != nil || len(payload) > panwire.MaxRequest {
+		return report, errors.New("pan: search request too large")
 	}
-
 	req, err := http.NewRequestWithContext(ctx, http.MethodPost, endpoint, bytes.NewReader(payload))
 	if err != nil {
-		return nil, fmt.Errorf("pan %s: search %q: build request: %w", c.Base(), keyword, err)
+		return report, errors.New("pan: invalid search endpoint")
 	}
 	req.Header.Set("Content-Type", "application/json")
 	req.Header.Set("Accept", "application/json")
 	req.Header.Set("User-Agent", browserUA)
-
 	resp, err := c.hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("pan %s: search %q: %w", c.Base(), keyword, err)
+		if ctx.Err() != nil {
+			return report, ctx.Err()
+		}
+		if errors.Is(err, context.DeadlineExceeded) {
+			return report, context.DeadlineExceeded
+		}
+		return report, errors.New("pan: external search failed")
 	}
 	defer resp.Body.Close()
-
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		snippet, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("pan %s: search %q: HTTP %d: %s",
-			c.Base(), keyword, resp.StatusCode, collapseWhitespace(string(snippet)))
+		return report, fmt.Errorf("pan: HTTP %d: %s", resp.StatusCode, strings.ToLower(http.StatusText(resp.StatusCode)))
 	}
-
-	body, err := io.ReadAll(io.LimitReader(resp.Body, maxSearchBody+1))
+	body, err := io.ReadAll(io.LimitReader(resp.Body, panwire.MaxResponse+1))
 	if err != nil {
-		return nil, fmt.Errorf("pan %s: search %q: read body: %w", c.Base(), keyword, err)
+		return report, errors.New("pan: cannot read search response")
 	}
-	if len(body) > maxSearchBody {
-		return nil, fmt.Errorf("pan %s: search %q: response exceeds %d bytes", c.Base(), keyword, maxSearchBody)
+	if len(body) > panwire.MaxResponse {
+		return report, fmt.Errorf("pan: response exceeds %d bytes", panwire.MaxResponse)
 	}
-
 	var envelope searchResponse
-	if err := json.Unmarshal(body, &envelope); err != nil {
-		return nil, fmt.Errorf("pan %s: search %q: decode JSON: %w", c.Base(), keyword, err)
+	if decodeReply(body, &envelope) != nil {
+		return report, errors.New("pan: cannot decode JSON response")
 	}
 	if envelope.Code != 0 {
 		message := strings.TrimSpace(envelope.Message)
 		if message == "" {
 			message = strings.TrimSpace(envelope.Msg)
 		}
-		if message == "" {
-			message = "no message"
-		}
-		return nil, fmt.Errorf("pan %s: search %q: server returned code %d: %s",
-			c.Base(), keyword, envelope.Code, message)
+		return report, fmt.Errorf("pan: server returned code %d: %s", envelope.Code, publicMessage(message, keyword))
 	}
+	report.Results = []Result{}
 	if envelope.Data == nil {
-		return []Result{}, nil
+		return report, nil
 	}
-
-	results := make([]Result, 0, envelope.Data.Total)
-	for _, cloudType := range c.cfg.Types {
-		for _, raw := range envelope.Data.MergedByType[cloudType] {
-			link := strings.TrimSpace(raw.URL)
-			if link == "" {
-				// A link without a URL cannot be recorded or transferred.
+	kinds := c.cfg.Types
+	if !slices.Contains(kinds, "magnet") && len(envelope.Data.MergedByType["magnet"]) > 0 {
+		kinds = append(slices.Clone(kinds), "magnet")
+	}
+	for _, kind := range kinds {
+		for _, raw := range envelope.Data.MergedByType[kind] {
+			raw.Type = kind
+			raw.URL = strings.TrimSpace(raw.URL)
+			if raw.URL == "" {
 				continue
 			}
-			results = append(results, Result{
-				URL:      link,
-				Password: strings.TrimSpace(raw.Password),
-				Note:     strings.TrimSpace(raw.Note),
-				Source:   strings.TrimSpace(raw.Source),
-				DateTime: strings.TrimSpace(raw.DateTime),
-			})
-			if limit > 0 && len(results) >= limit {
-				return results, nil
+			raw.Source = strings.TrimSpace(raw.Source)
+			raw.Note = strings.TrimSpace(raw.Note)
+			if strings.HasPrefix(strings.ToLower(raw.URL), "magnet:?") {
+				report.Hints = append(report.Hints, Hint{Source: raw.Source, Note: raw.Note, Magnet: raw.URL, Reason: "manifest_unavailable"})
+				continue
 			}
+			if kind == "magnet" || !validShare(raw.URL) || (limit > 0 && len(report.Results) >= limit) {
+				report.Partial = true
+				continue
+			}
+			raw.Password = strings.TrimSpace(raw.Password)
+			raw.DateTime = strings.TrimSpace(raw.DateTime)
+			report.Results = append(report.Results, raw)
 		}
 	}
-	return results, nil
+	return report, nil
 }
 
-// collapseWhitespace turns a multi-line HTML error body into one readable
-// line. PanSou sits behind nginx/Cloudflare, whose error pages are several
-// lines of markup that would otherwise wreck the CLI output.
-func collapseWhitespace(text string) string {
-	return strings.Join(strings.Fields(text), " ")
+// Preserve short, plain error descriptions. A server may echo credentials,
+// share URLs, response bodies or signed requests in its message.
+func publicMessage(s, keyword string) string {
+	const generic = "external search failed"
+	if len(s) > 120 || len(strings.Fields(s)) < 2 {
+		return generic
+	}
+	for _, r := range s {
+		if !(r >= 'a' && r <= 'z' || r >= 'A' && r <= 'Z' || r == ' ') {
+			return generic
+		}
+	}
+	lower := strings.ToLower(s)
+	if strings.Contains(lower, strings.ToLower(keyword)) {
+		return generic
+	}
+	for _, key := range []string{"token", "cookie", "authorization", "bearer", "secret", "password", "passcode"} {
+		if strings.Contains(lower, key) {
+			return generic
+		}
+	}
+	return s
 }

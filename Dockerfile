@@ -19,6 +19,14 @@ ARG VERSION
 ARG COMMIT
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X 'main.buildVersion=${VERSION}' -X 'main.buildCommit=${COMMIT}'" -o /out/rk ./cmd/rk
 
+FROM --platform=$BUILDPLATFORM golang:1.25.11-alpine AS pansearch
+WORKDIR /src
+COPY go.mod go.sum LICENSE THIRD_PARTY.md ./
+COPY internal/source/pan/panwire/ internal/source/pan/panwire/
+COPY tools/pansou/ tools/pansou/
+ARG TARGETARCH
+RUN GOWORK=off GOTOOLCHAIN=local go -C tools/pansou run -mod=readonly . -os linux -arch "$TARGETARCH" -out /bundle
+
 FROM alpine:3.20
 # ffmpeg/ffprobe are runtime verification tools, not build dependencies:
 # internal/mediaprobe shells out to both (container probe + first-frame decode)
@@ -27,6 +35,8 @@ FROM alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata ffmpeg \
  && adduser -D -u 1000 rk
 COPY --from=build /out/rk /usr/local/bin/rk
+COPY --from=pansearch /bundle/rk-pansearch /usr/local/bin/rk-pansearch
+COPY --from=pansearch /bundle/licenses/ /usr/share/licenses/rk-pansearch/
 
 # 默认非 root；实际部署时用 user: "UID:GID" 覆盖成能读写媒体库的那个用户。
 ENV RK_CONFIG=/config

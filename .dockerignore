@@ -4,5 +4,14 @@
 !go.sum
 !cmd/rk/**/*.go
 !internal/**/*.go
+!internal/source/pan/panwire/sources.tsv
+!LICENSE
+!THIRD_PARTY.md
+!tools/pansou/go.mod
+!tools/pansou/go.sum
+!tools/pansou/LICENSE
+!tools/pansou/upstream.lock
+!tools/pansou/dependencies.tsv
+!tools/pansou/**/*.go
 **/*_test.go
 **/testdata/**
