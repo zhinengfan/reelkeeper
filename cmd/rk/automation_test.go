@@ -4,6 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"testing"
 	"time"
@@ -71,6 +72,9 @@ func TestSaveCycleMergesTriggersAndReadsOneReport(t *testing.T) {
 }
 
 func TestSavedSettingsActivateWithoutPlaybackOrRestart(t *testing.T) {
+	if runtime.GOOS != "linux" && runtime.GOOS != "darwin" {
+		t.Skip("requires a platform with statfs")
+	}
 	e := newWiringEnv(t)
 	t.Setenv("FNTV_TOKEN", "")
 	t.Setenv("TMDB_API_KEY", "")

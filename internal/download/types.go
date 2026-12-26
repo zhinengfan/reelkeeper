@@ -286,6 +286,7 @@ type ScanNotifier interface {
 
 type LockManager interface {
 	LockScheduler(context.Context) (func(), error)
+	LockWork(context.Context, string) (func(), error)
 	LockLibrary(context.Context) (func(), error)
 }
 

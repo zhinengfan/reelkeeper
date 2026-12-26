@@ -21,11 +21,6 @@ func (r *Runner) RunDue(ctx context.Context, limit int) (RunReport, error) {
 	// does) keeps its id.
 	ctx, _ = rklog.EnsureRound(ctx)
 	report := RunReport{}
-	unlock, err := r.cfg.Locks.LockScheduler(ctx)
-	if err != nil {
-		return report, err
-	}
-	defer unlock()
 	policy, err := r.cfg.Policy.CurrentPolicy()
 	if err != nil {
 		return report, err
@@ -39,7 +34,12 @@ func (r *Runner) RunDue(ctx context.Context, limit int) (RunReport, error) {
 	}
 	report.Errors = append(report.Errors, r.recoverSelections(ctx)...)
 	now := r.now()
+	unlock, err := r.cfg.Locks.LockScheduler(ctx)
+	if err != nil {
+		return report, err
+	}
 	jobs, err := r.cfg.Store.ListJobs(ctx, store.JobFilter{ActiveOnly: true})
+	unlock()
 	if err != nil {
 		return report, fmt.Errorf("download: list due jobs: %w", err)
 	}
@@ -109,6 +109,11 @@ func (r *Runner) RunDue(ctx context.Context, limit int) (RunReport, error) {
 }
 
 func (r *Runner) stepJob(ctx context.Context, job registry.DownloadJob, scope []int64) (registry.DownloadJob, JobStep, error) {
+	unlock, err := r.lockJob(ctx, job)
+	if err != nil {
+		return job, JobStep{JobID: job.ID, From: job.State, To: job.State, Reason: "job_busy"}, err
+	}
+	defer unlock()
 	out, reason, err := r.advanceOne(ctx, job, scope...)
 	return out, JobStep{JobID: job.ID, From: job.State, To: out.State, Reason: reason}, err
 }
@@ -186,11 +191,6 @@ func (r *Runner) Recover(ctx context.Context) (RecoveryReport, error) {
 	// caller already stamped one (the serve tick recovers then runs due in one).
 	ctx, _ = rklog.EnsureRound(ctx)
 	report := RecoveryReport{}
-	unlock, err := r.cfg.Locks.LockScheduler(ctx)
-	if err != nil {
-		return report, err
-	}
-	defer unlock()
 	r.reconcileClosed(ctx, &report)
 	report.Errors = append(report.Errors, r.recoverSelections(ctx)...)
 	ingests, err := r.cfg.Store.ListIngests(ctx, store.IngestFilter{States: []registry.IngestState{
@@ -221,7 +221,7 @@ func (r *Runner) Recover(ctx context.Context) (RecoveryReport, error) {
 			}
 			bound = r
 		}
-		if _, _, err := bound.recoverIngest(ctx, job, attempt, ingest); err != nil {
+		if err := bound.resumeRecordedIngest(ctx, job, attempt, ingest); err != nil {
 			report.Errors = append(report.Errors, err.Error())
 		} else {
 			report.Ingests++
@@ -268,7 +268,7 @@ func (r *Runner) Recover(ctx context.Context) (RecoveryReport, error) {
 				continue
 			}
 		}
-		if _, _, err := r.advanceOne(ctx, job); err != nil {
+		if _, _, err := r.stepJob(ctx, job, nil); err != nil {
 			report.Errors = append(report.Errors, err.Error())
 		} else {
 			report.Reconciled++
@@ -293,11 +293,6 @@ func (r *Runner) recoverIngest(ctx context.Context, job registry.DownloadJob, at
 }
 
 func (r *Runner) Cancel(ctx context.Context, jobID, expectedVersion int64) (registry.DownloadJob, error) {
-	unlock, err := r.cfg.Locks.LockScheduler(ctx)
-	if err != nil {
-		return registry.DownloadJob{}, err
-	}
-	defer unlock()
 	job, err := r.cfg.Store.GetJob(ctx, jobID)
 	if err != nil {
 		return registry.DownloadJob{}, err
@@ -307,6 +302,13 @@ func (r *Runner) Cancel(ctx context.Context, jobID, expectedVersion int64) (regi
 	}
 	if job.State == registry.JobCompleted {
 		return job, nil
+	}
+	if job.AttemptNo > 0 {
+		unlock, err := r.lockJob(ctx, job)
+		if err != nil {
+			return job, err
+		}
+		defer unlock()
 	}
 	attempts, err := r.cfg.Store.ListAttempts(ctx, jobID)
 	if err != nil {
@@ -404,4 +406,21 @@ func (r *Runner) removeUnpreparedStaging(ctx context.Context, job registry.Downl
 		return err
 	}
 	return libraryfile.SyncDir(filepath.Dir(path))
+}
+
+func (r *Runner) resumeRecordedIngest(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, prev registry.LibraryIngest) error {
+	unlock, err := r.lockJob(ctx, job)
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	current, err := r.cfg.Store.GetIngest(ctx, prev.ID)
+	if err != nil {
+		return err
+	}
+	if current.Version != prev.Version {
+		return nil
+	}
+	_, _, err = r.recoverIngest(ctx, job, attempt, current)
+	return err
 }

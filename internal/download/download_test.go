@@ -204,8 +204,9 @@ func (s *fakeScan) count() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.
 
 type fakeLocks struct{}
 
-func (fakeLocks) LockScheduler(context.Context) (func(), error) { return func() {}, nil }
-func (fakeLocks) LockLibrary(context.Context) (func(), error)   { return func() {}, nil }
+func (fakeLocks) LockWork(context.Context, string) (func(), error) { return func() {}, nil }
+func (fakeLocks) LockScheduler(context.Context) (func(), error)    { return func() {}, nil }
+func (fakeLocks) LockLibrary(context.Context) (func(), error)      { return func() {}, nil }
 
 type faultHooks struct {
 	mu       sync.Mutex

@@ -152,8 +152,9 @@ func (manualFakeVerifier) Verify(_ context.Context, path string, _ download.Veri
 
 type manualFakeLocks struct{}
 
-func (manualFakeLocks) LockScheduler(context.Context) (func(), error) { return func() {}, nil }
-func (manualFakeLocks) LockLibrary(context.Context) (func(), error)   { return func() {}, nil }
+func (manualFakeLocks) LockWork(context.Context, string) (func(), error) { return func() {}, nil }
+func (manualFakeLocks) LockScheduler(context.Context) (func(), error)    { return func() {}, nil }
+func (manualFakeLocks) LockLibrary(context.Context) (func(), error)      { return func() {}, nil }
 
 type manualFakeScan struct{}
 

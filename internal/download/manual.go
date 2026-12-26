@@ -281,11 +281,6 @@ func (r *Runner) AdvanceJob(ctx context.Context, jobID int64, batch ...int64) (r
 	if len(batch) == 0 {
 		batch = []int64{jobID}
 	}
-	unlock, err := r.cfg.Locks.LockScheduler(ctx)
-	if err != nil {
-		return registry.DownloadJob{}, JobStep{}, err
-	}
-	defer unlock()
 	job, err := r.cfg.Store.GetJob(ctx, jobID)
 	if err != nil {
 		return registry.DownloadJob{}, JobStep{}, err

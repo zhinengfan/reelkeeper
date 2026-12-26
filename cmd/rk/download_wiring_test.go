@@ -369,7 +369,7 @@ func TestEnabledWiringRunsDueOnceAgainstHttptestServices(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetJob: %v", err)
 	}
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
 		if report.Advanced != 1 || prowlarrCalls < 1 || qbCalls["/api/v2/torrents/delete"] != 0 {
 			t.Fatalf("search: report=%+v prowlarr=%d qb=%v", report, prowlarrCalls, qbCalls)
 		}

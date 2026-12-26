@@ -370,7 +370,12 @@ func (r *Runner) retrySelections(ctx context.Context) []string {
 		if ctx.Err() != nil {
 			break
 		}
-		if err := r.releaseSelection(ctx, hash); err != nil {
+		unlock, err := r.cfg.Locks.LockWork(ctx, transferLockKey(r.cfg.AdapterKind, r.cfg.AdapterInstanceID, hash))
+		if err == nil {
+			err = r.releaseSelection(ctx, hash)
+			unlock()
+		}
+		if err != nil {
 			failures = append(failures, selectionReason(err))
 		}
 	}
