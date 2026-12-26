@@ -67,9 +67,14 @@ func runLibrarySync(cmd *cobra.Command, opts *librarySyncOptions) error {
 		return baseErr
 	}
 
+	settings, err := fntvSettings(resolveDataDir(global), sourceDocument(resolveSourcesPath(global, "")), base)
+	if err != nil {
+		return err
+	}
 	client := lifecycle.NewFeiniuClient(lifecycle.FeiniuConfig{
 		BaseURL: base,
-		Token:   token,
+		Token:   settings.Token,
+		Signing: settings.Signing,
 		Timeout: opts.timeout,
 	})
 

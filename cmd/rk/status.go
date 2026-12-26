@@ -324,8 +324,11 @@ FROM artifact`).Scan(&a.Total, &a.STRM, &a.MP4, &w.Titles, &w.Episodes); err != 
 	if base == "" {
 		base = fntv.BaseFromEnv()
 	}
-	token := fntv.TokenFromEnv()
-	report.FNTV = collectStatusFNTV(ctx, base, token, timeout)
+	settings, credErr := fntvSettings(filepath.Dir(opts.dbPath), sources, base)
+	if credErr != nil {
+		report.Warnings = append(report.Warnings, credErr.Error())
+	}
+	report.FNTV = collectStatusFNTV(ctx, base, settings.Token, timeout)
 	return report, nil
 }
 

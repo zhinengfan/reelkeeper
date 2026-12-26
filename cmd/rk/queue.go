@@ -2,7 +2,6 @@ package main
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"path/filepath"
 	"strconv"
@@ -169,9 +168,7 @@ func newQueueResolveCmd() *cobra.Command {
 	return cmd
 }
 
-var queueScanTrigger queue.ScanTrigger = func(context.Context, string) (int, error) {
-	return 0, errors.New("Scan trigger unavailable. Item remains pending. FNTV still detects new local files")
-}
+var queueScanTrigger = triggerQueueScan
 
 // runQueueResolve executes "rk queue resolve".
 func runQueueResolve(cmd *cobra.Command, args []string, opts *queueResolveOptions) error {
@@ -195,7 +192,7 @@ func runQueueResolve(cmd *cobra.Command, args []string, opts *queueResolveOption
 		Action:   opts.action,
 		Note:     opts.note,
 		By:       opts.by,
-		Scan:     queueScanTrigger,
+		Scan:     func(ctx context.Context, guid string) (int, error) { return queueScanTrigger(ctx, global, guid) },
 		Playback: queuePlaybackCheck(global),
 	})
 	if err != nil {

@@ -155,8 +155,15 @@ func runDoctor(cmd *cobra.Command, opts *doctorOptions) error {
 
 	// Make the 飞牛 receipt gap visible. No degradation
 	// behaviour changes: this only reads env/config and prints.
-	token := fntv.TokenFromEnv()
-	report.Scan.TokenConfigured = token != ""
+	base := fntv.BaseFromEnv()
+	if base == "" && sources != nil {
+		base = sources.FNTv.Base
+	}
+	settings, err := fntvSettings(dir, sources, base)
+	if err != nil {
+		report.Warnings = append(report.Warnings, err.Error())
+	}
+	report.Scan.TokenConfigured = settings.Token != ""
 	report.Scan.Note = doctorScanNote(report.Scan)
 
 	if opts.prune {

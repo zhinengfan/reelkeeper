@@ -59,6 +59,7 @@ var (
 
 // Config configures one client.
 type Config struct {
+	Signing    *SigningConfig
 	BaseURL    string        // Empty = DefaultBase.
 	Token      string        // Empty = authenticated calls return ErrTokenMissing.
 	Timeout    time.Duration // Per-request timeout; zero = 2s.
@@ -89,7 +90,13 @@ func New(cfg Config) *Client {
 		}
 		hc = &http.Client{Timeout: timeout}
 	}
-	return &Client{baseURL: base, token: strings.TrimSpace(cfg.Token), signing: SigningFromEnv(), hc: hc}
+	signing := SigningFromEnv()
+	if cfg.Signing != nil {
+		signing = *cfg.Signing
+	}
+	client := *hc
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &Client{baseURL: base, token: strings.TrimSpace(cfg.Token), signing: signing, hc: &client}
 }
 
 // BaseURL returns the normalized endpoint, for display only.

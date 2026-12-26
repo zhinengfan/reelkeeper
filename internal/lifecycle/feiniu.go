@@ -33,6 +33,7 @@ const DefaultFeiniuBase = "http://127.0.0.1:8005"
 // (inotify still makes files appear) and turns every token endpoint into a
 // no-op, never an error.
 type FeiniuConfig struct {
+	Signing    *fntv.SigningConfig
 	BaseURL    string        // Defaults to DefaultFeiniuBase.
 	Token      string        // Empty = token features disabled.
 	Timeout    time.Duration // Per-request timeout; zero means 20s.
@@ -63,7 +64,13 @@ func NewFeiniuClient(cfg FeiniuConfig) *FeiniuClient {
 		}
 		hc = &http.Client{Timeout: timeout}
 	}
-	return &FeiniuClient{baseURL: base, token: strings.TrimSpace(cfg.Token), signing: fntv.SigningFromEnv(), hc: hc}
+	signing := fntv.SigningFromEnv()
+	if cfg.Signing != nil {
+		signing = *cfg.Signing
+	}
+	client := *hc
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &FeiniuClient{baseURL: base, token: strings.TrimSpace(cfg.Token), signing: signing, hc: &client}
 }
 
 // TokenConfigured reports whether FNTV_TOKEN was supplied.

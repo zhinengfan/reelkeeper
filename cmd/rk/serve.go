@@ -576,19 +576,18 @@ func newRoundLibrarySync(sourcesPath string, logf func(string, ...any)) *roundLi
 		return sync
 	}
 
-	token := fntv.TokenFromEnv()
-	if token == "" {
-		// Same graceful degradation as `rk library sync`: no token means no
-		// network at all. The media library still fills through inotify.
-		sync.skipReason = "FNTV_TOKEN missing"
+	base := fntv.BaseFromEnv()
+	if base == "" {
+		base = strings.TrimSpace(doc.FNTv.Base)
+	}
+	settings, err := fntvSettings(filepath.Dir(sourcesPath), doc, base)
+	if err != nil {
+		sync.skipReason = err.Error()
 		return sync
 	}
-
-	// Precedence is FNTV_BASE > sources.yaml fntv.base, the same as
-	// `rk library sync` minus its --base flag (serve has none).
-	base := fntv.BaseFromEnv()
-	if base = strings.TrimSpace(base); base == "" {
-		base = strings.TrimSpace(doc.FNTv.Base)
+	if settings.Token == "" {
+		sync.skipReason = "FNTV_TOKEN missing"
+		return sync
 	}
 	if base == "" {
 		sync.skipReason = fmt.Sprintf("%s has no fntv.base and FNTV_BASE is unset", sourcesPath)
@@ -596,7 +595,8 @@ func newRoundLibrarySync(sourcesPath string, logf func(string, ...any)) *roundLi
 	}
 	sync.client = lifecycle.NewFeiniuClient(lifecycle.FeiniuConfig{
 		BaseURL: base,
-		Token:   token,
+		Token:   settings.Token,
+		Signing: settings.Signing,
 		Timeout: roundLibrarySyncTimeout,
 	})
 	if err := sync.client.SigningError(); err != nil {

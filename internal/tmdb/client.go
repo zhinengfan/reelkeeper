@@ -1,7 +1,6 @@
 // Package tmdb is a tiny TMDB v3 client for title matching.
 //
-// The API key is read from TMDB_API_KEY (or Config.APIKey for tests) and is
-// never written to a file, a log line, or an error message. Search results are
+// The API key comes from Config.APIKey or TMDB_API_KEY. Search results are
 // deliberately not cached: matching is a low-frequency operation and TMDB's
 // rate limit is generous enough.
 package tmdb
@@ -37,8 +36,7 @@ const (
 
 // Config configures a Client.
 type Config struct {
-	// APIKey is optional and exists for tests. When empty, New reads
-	// TMDB_API_KEY from the environment.
+	// An empty APIKey uses TMDB_API_KEY.
 	APIKey string
 	// Language defaults to zh-CN.
 	Language string

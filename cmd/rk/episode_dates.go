@@ -145,7 +145,7 @@ func runEpisodeDates(cmd *cobra.Command, global *globalOptions, opts *episodeDat
 		return renderEpisodeDatesReport(cmd, global, report)
 	}
 
-	client := tmdb.New(tmdb.Config{BaseURL: opts.tmdbBase})
+	client := tmdb.New(metadataConfig(global, opts.tmdbBase))
 	for _, title := range titles {
 		row := episodeDatesTitle{TMDBID: title.TMDBID, Name: airDateTitleName(&title), Season: opts.season}
 		existing, listErr := st.ListEpisodes(ctx, title.TMDBID, opts.season, 0)

@@ -305,7 +305,7 @@ func TestQueueResolveCLIScanFailedSeam(t *testing.T) {
 	t.Cleanup(func() { queueScanTrigger = original })
 
 	var libraries []string
-	queueScanTrigger = func(_ context.Context, library string) (int, error) {
+	queueScanTrigger = func(_ context.Context, _ *globalOptions, library string) (int, error) {
 		libraries = append(libraries, library)
 		return 1, nil
 	}
@@ -332,7 +332,7 @@ func TestQueueResolveCLIScanFailedSeam(t *testing.T) {
 	// reports). The default seam is wired now, so this test no longer asserts
 	// the exact error text (that varies with whether FNTV_TOKEN is configured);
 	// "is it wired" is TestQueueScanTriggerIsWired's job.
-	queueScanTrigger = func(context.Context, string) (int, error) {
+	queueScanTrigger = func(context.Context, *globalOptions, string) (int, error) {
 		return 0, errors.New("scan failed for test")
 	}
 	failed := seedQueueDecision(t, st, queue.KindScanFailed, map[string]any{"library": "tv-lib"})

@@ -89,9 +89,11 @@ func runScanTrigger(ctx context.Context, opts *scanTriggerOptions, out, errOut i
 	}
 
 	base, warning := resolveScanBase(opts)
-	token := fntv.TokenFromEnv()
-
-	if token == "" {
+	settings, err := scanSettings(opts.sourcesPath, base)
+	if err != nil {
+		return err
+	}
+	if settings.Token == "" {
 		hint := scanMissingTokenHint
 		result := scanTriggerResult{
 			Triggered: false,
@@ -109,11 +111,8 @@ func runScanTrigger(ctx context.Context, opts *scanTriggerOptions, out, errOut i
 		return err
 	}
 
-	client := fntv.New(fntv.Config{
-		BaseURL: base,
-		Token:   token,
-		Timeout: opts.timeout,
-	})
+	settings.Timeout = opts.timeout
+	client := fntv.New(settings)
 
 	library := strings.TrimSpace(opts.library)
 	result := scanTriggerResult{
@@ -143,7 +142,6 @@ func runScanTrigger(ctx context.Context, opts *scanTriggerOptions, out, errOut i
 		}
 	}
 
-	var err error
 	if library != "" {
 		err = client.ScanLibrary(ctx, library)
 	} else {

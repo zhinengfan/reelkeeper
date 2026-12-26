@@ -7,7 +7,7 @@ package discover
 //	GET /3/trending/{tv|movie}/{day|week}?language=zh-CN&page=N
 //	GET /3/discover/{tv|movie}?with_origin_country=KR&sort_by=popularity.desc&page=N
 //
-// The API key is read only from TMDB_API_KEY (or TMDBConfig.APIKey in tests) and
+// The API key is read from TMDBConfig.APIKey or TMDB_API_KEY and
 // never reaches disk, logs or error text. Chart items carry year, country and ID:
 // Year is usable directly; ExternalID holds the TMDB ID as a dedupe key only.
 
@@ -51,7 +51,7 @@ const (
 
 // TMDBConfig configures the TMDB source.
 type TMDBConfig struct {
-	// APIKey is optional and test-only; empty reads TMDB_API_KEY.
+	// An empty APIKey uses TMDB_API_KEY.
 	APIKey string
 	// BaseURL defaults to the official endpoint; tests point it at httptest.
 	BaseURL string

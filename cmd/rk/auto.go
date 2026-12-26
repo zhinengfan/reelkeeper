@@ -568,6 +568,7 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 		mediaType: discover.MediaTV,
 		limit:     autoDiscoverLimit,
 		tmdbBase:  opts.tmdbBase,
+		tmdbKey:   tmdbKey(dir, sources, opts.tmdbBase),
 	}
 	builder := DiscoverBuilder{
 		global: global,
@@ -620,7 +621,7 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 	// One TMDB client serves matching (search) and episode listing (/tv/{id},
 	// /tv/{id}/season/1): the key, base URL and timeout must not diverge between
 	// the two halves of a round.
-	tmdbClient := tmdb.New(tmdb.Config{BaseURL: opts.tmdbBase})
+	tmdbClient := tmdb.New(tmdb.Config{BaseURL: opts.tmdbBase, APIKey: discoverOpts.tmdbKey})
 	stack.matcher = &autoMatcher{matcher: match.New(ruleEngine, tmdbClient, registryStore)}
 	stack.cmsSites = append([]config.CMSSource(nil), sources.CMS...)
 	stack.selectionRules = selectionRules

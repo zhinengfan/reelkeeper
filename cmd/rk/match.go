@@ -83,7 +83,7 @@ func runMatchRun(cmd *cobra.Command, opts *matchRunOptions) error {
 	}
 	defer registryStore.Close()
 
-	matcher := match.New(engine, tmdb.New(tmdb.Config{BaseURL: opts.tmdbBase}), registryStore)
+	matcher := match.New(engine, tmdb.New(metadataConfig(global, opts.tmdbBase)), registryStore)
 	if err := matcher.SetMediaType(opts.mediaType); err != nil {
 		return fmt.Errorf("match run: %w", err)
 	}
