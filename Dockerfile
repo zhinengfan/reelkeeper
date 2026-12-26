@@ -27,7 +27,7 @@ COPY tools/pansou/ tools/pansou/
 ARG TARGETARCH
 RUN GOWORK=off GOTOOLCHAIN=local go -C tools/pansou run -mod=readonly . -os linux -arch "$TARGETARCH" -out /bundle
 
-FROM alpine:3.20
+FROM alpine:3.20 AS runtime
 # ffmpeg/ffprobe are runtime verification tools, not build dependencies:
 # internal/mediaprobe shells out to both (container probe + first-frame decode)
 # and production verification is fail-closed when either is missing. Adding
@@ -35,8 +35,6 @@ FROM alpine:3.20
 RUN apk add --no-cache ca-certificates tzdata ffmpeg \
  && adduser -D -u 1000 rk
 COPY --from=build /out/rk /usr/local/bin/rk
-COPY --from=pansearch /bundle/rk-pansearch /usr/local/bin/rk-pansearch
-COPY --from=pansearch /bundle/licenses/ /usr/share/licenses/rk-pansearch/
 
 # 默认非 root；实际部署时用 user: "UID:GID" 覆盖成能读写媒体库的那个用户。
 ENV RK_CONFIG=/config
@@ -48,3 +46,7 @@ HEALTHCHECK --interval=30s --timeout=3s --start-period=5s \
 
 ENTRYPOINT ["rk"]
 CMD ["serve", "--addr", "0.0.0.0:7570"]
+
+FROM runtime AS reelkeeper
+COPY --from=pansearch /bundle/rk-pansearch /usr/local/bin/rk-pansearch
+COPY --from=pansearch /bundle/licenses/ /usr/share/licenses/rk-pansearch/
