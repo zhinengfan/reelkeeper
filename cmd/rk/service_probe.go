@@ -48,8 +48,12 @@ func checkIndex(ctx context.Context, index config.Indexer, vault config.Credenti
 }
 
 func checkDriver(ctx context.Context, d config.Downloader, vault config.Credentials, timeout time.Duration) sourceCheckEntry {
-	out := sourceCheckEntry{Site: d.ID, Kind: "bt-downloader"}
 	driver, err := buildDriver(d, vault, timeout)
+	return driverProbe(ctx, d.ID, driver, err, timeout)
+}
+
+func driverProbe(ctx context.Context, id string, driver download.BTDownloader, err error, timeout time.Duration) sourceCheckEntry {
+	out := sourceCheckEntry{Site: id, Kind: "bt-downloader"}
 	if err != nil {
 		out.Error = "configuration or credentials unavailable"
 		return out

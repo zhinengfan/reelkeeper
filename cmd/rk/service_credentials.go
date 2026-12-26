@@ -20,12 +20,15 @@ func sourceDocument(path string) *config.Sources {
 }
 
 func fntvSettings(dir string, doc *config.Sources, base string) (fntv.Config, error) {
+	return fntvWithCredentials(config.Credentials{DataDir: dir}, doc, base)
+}
+
+func fntvWithCredentials(vault config.Credentials, doc *config.Sources, base string) (fntv.Config, error) {
 	var cfg config.FNTVConfig
 	if doc != nil {
 		cfg = doc.FNTv
 	}
 	cfg.Base = strings.TrimRight(strings.TrimSpace(base), "/")
-	vault := config.Credentials{DataDir: dir}
 	read := func(field, env string) (string, error) {
 		v, err := vault.Value(cfg.Scope(), cfg.Credential, field, env)
 		if err != nil {
