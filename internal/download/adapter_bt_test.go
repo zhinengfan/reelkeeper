@@ -38,6 +38,9 @@ func TestBTAdapterUsesExistingClientsAndNeutralFacts(t *testing.T) {
 	}))
 	defer qb.Close()
 	prowlarr := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveIndexList(w, r) {
+			return
+		}
 		if r.URL.Path != "/api/v1/search" {
 			http.NotFound(w, r)
 			return
@@ -99,6 +102,9 @@ func TestBTAdapterHydratesTorrentBytesAndRejectsUnknownHash(t *testing.T) {
 	}
 	var base string
 	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveIndexList(w, r) {
+			return
+		}
 		switch r.URL.Path {
 		case "/api/v1/search":
 			_, _ = w.Write([]byte(`[{"guid":"g","title":"Show S01E01","size":123,"seeders":1,"protocol":"torrent","downloadUrl":"` + base + `/torrent","categories":[{"id":5000}]}]`))
@@ -156,6 +162,9 @@ func TestQBAddFailsIsUncertainSentinel(t *testing.T) {
 
 func TestBTAdapterRetriesGapsUsingRotatedAliasAndExactCoordinate(t *testing.T) {
 	s := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveIndexList(w, r) {
+			return
+		}
 		if r.URL.Path != "/api/v1/search" || r.URL.Query().Get("query") == "" {
 			t.Error("unexpected request")
 		}
@@ -174,4 +183,16 @@ func TestBTAdapterRetriesGapsUsingRotatedAliasAndExactCoordinate(t *testing.T) {
 			t.Fatalf("actual queries %v, need %s, %v", seen, required, err)
 		}
 	}
+}
+
+func serveIndexList(w http.ResponseWriter, r *http.Request) bool {
+	switch r.URL.Path {
+	case "/api/v1/indexer":
+		_, _ = w.Write([]byte(`[{"id":1,"enable":true}]`))
+	case "/api/v1/indexerstatus":
+		_, _ = w.Write([]byte("[]"))
+	default:
+		return false
+	}
+	return true
 }

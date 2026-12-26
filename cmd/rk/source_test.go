@@ -39,7 +39,15 @@ func newSourceTestEnv(t *testing.T, prowlarrStatus int) *sourceTestEnv {
 	env := &sourceTestEnv{}
 
 	env.prowlarr = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		if r.URL.Path != "/api/v1/search" {
+		if r.URL.Path == "/api/v1/indexer" {
+			_, _ = io.WriteString(w, `[{"id":5,"enable":true}]`)
+			return
+		}
+		if r.URL.Path == "/api/v1/indexerstatus" {
+			_, _ = io.WriteString(w, "[]")
+			return
+		}
+		if r.URL.Path != "/api/v1/search" || r.URL.Query().Get("indexerIds") != "5" {
 			http.NotFound(w, r)
 			return
 		}

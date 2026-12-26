@@ -23,6 +23,11 @@ func NewQBDownloader(id string, qb *bt.QBClient) (*QBDownloader, error) {
 	return &QBDownloader{qb: qb, instanceID: id}, nil
 }
 
+func (a *QBDownloader) Probe(ctx context.Context) error {
+	_, err := a.qb.List(ctx)
+	return err
+}
+
 func (a *QBDownloader) Kind() string       { return "bt" }
 func (a *QBDownloader) InstanceID() string { return a.instanceID }
 func (a *QBDownloader) Capabilities() Capabilities {

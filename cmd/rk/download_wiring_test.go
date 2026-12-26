@@ -72,7 +72,9 @@ func newWiringEnv(t *testing.T) *wiringEnv {
 
 	e.prowlarr = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e.mu.Lock()
-		e.prowlarrCalls++
+		if r.URL.Path == "/api/v1/search" {
+			e.prowlarrCalls++
+		}
 		key := r.Header.Get("X-Api-Key")
 		e.mu.Unlock()
 		if key != wiringProwlarrKey {
@@ -80,6 +82,10 @@ func newWiringEnv(t *testing.T) *wiringEnv {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/indexer" {
+			_, _ = w.Write([]byte(`[{"id":1,"enable":true}]`))
+			return
+		}
 		_, _ = w.Write([]byte(`[]`))
 	}))
 	t.Cleanup(e.prowlarr.Close)

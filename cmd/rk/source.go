@@ -49,13 +49,15 @@ type sourceCheckOptions struct {
 // (indexer and downloader) so a half-broken setup is visible at a glance; a
 // pan source yields one search entry, plus one shared mount probe.
 type sourceCheckEntry struct {
-	Site      string `json:"site"`
-	Kind      string `json:"kind"` // cms | bt-indexer | bt-downloader | pan-search | pan-mount
-	URL       string `json:"url,omitempty"`
-	OK        bool   `json:"ok"`
-	LatencyMS int64  `json:"latency_ms"`
-	Detail    string `json:"detail,omitempty"`
-	Error     string `json:"error,omitempty"`
+	Sources   []bt.SourceStatus `json:"sources,omitempty"`
+	Selection bool              `json:"selection_supported,omitempty"`
+	Site      string            `json:"site"`
+	Kind      string            `json:"kind"` // cms | bt-indexer | bt-downloader | pan-search | pan-mount
+	URL       string            `json:"url,omitempty"`
+	OK        bool              `json:"ok"`
+	LatencyMS int64             `json:"latency_ms"`
+	Detail    string            `json:"detail,omitempty"`
+	Error     string            `json:"error,omitempty"`
 }
 
 // sourceCheckResult is the --json document of "rk source check".
@@ -190,6 +192,21 @@ func collectSourceChecks(ctx context.Context, cmd *cobra.Command, opts *sourceCh
 		result.Warnings = append(result.Warnings, warnings...)
 	}
 
+	vault := config.Credentials{DataDir: resolveDataDir(global)}
+	for _, index := range sources.Indexers {
+		if site != "" && site != "bt" && site != index.ID {
+			continue
+		}
+		matched = true
+		result.Checks = append(result.Checks, checkIndex(ctx, index, vault, opts.timeout))
+	}
+	for _, driver := range sources.Downloaders {
+		if site != "" && site != "bt" && site != driver.ID {
+			continue
+		}
+		matched = true
+		result.Checks = append(result.Checks, checkDriver(ctx, driver, vault, opts.timeout))
+	}
 	// site == "pan" is a kind selector (roughly like --source pan); any other
 	// value is a concrete pan[].key. --all matches every configured entry.
 	matchedPanSites := make([]pan.Site, 0, len(panSites))
@@ -217,6 +234,12 @@ func collectSourceChecks(ctx context.Context, cmd *cobra.Command, opts *sourceCh
 		}
 		for _, btSite := range sources.BT {
 			available = append(available, "bt:"+btSite.Key)
+		}
+		for _, i := range sources.Indexers {
+			available = append(available, "indexer:"+i.ID)
+		}
+		for _, d := range sources.Downloaders {
+			available = append(available, "downloader:"+d.ID)
 		}
 		for _, panSite := range panSites {
 			available = append(available, "pan:"+panSite.Key)
@@ -259,6 +282,13 @@ func renderSourceCheck(result *sourceCheckResult, asJSON bool) error {
 	}
 
 	for _, check := range result.Checks {
+		for _, src := range check.Sources {
+			fmt.Printf("%s #%d %s %s %s results=%d", check.Site, src.IndexerID, src.Stage, src.Status, src.Reason, src.Returned)
+			if src.RetryAt != nil {
+				fmt.Printf(" retry=%s", src.RetryAt.Format(time.RFC3339))
+			}
+			fmt.Println()
+		}
 		if check.OK {
 			continue
 		}
@@ -471,30 +501,11 @@ func checkBTSource(ctx context.Context, site config.BTSource, timeout time.Durat
 	if keyEnv == "" {
 		keyEnv = defaultProwlarrKeyEnv
 	}
-	prowlarrEntry := sourceCheckEntry{Site: site.Key, Kind: "bt-indexer", URL: site.URL}
-	apiKey := os.Getenv(keyEnv)
-	switch {
-	case apiKey == "":
-		prowlarrEntry.Error = fmt.Sprintf("environment variable %s is unset", keyEnv)
-	case strings.TrimSpace(site.URL) == "":
-		prowlarrEntry.Error = "missing bt[].url in sources.yaml"
-	default:
-		client, err := bt.NewProwlarr(bt.ProwlarrConfig{URL: site.URL, APIKey: apiKey, Timeout: timeout})
-		if err != nil {
-			prowlarrEntry.Error = err.Error()
-			break
-		}
-		start := time.Now()
-		releases, err := client.Search(ctx, defaultProbeQuery, nil)
-		prowlarrEntry.LatencyMS = time.Since(start).Milliseconds()
-		if err != nil {
-			prowlarrEntry.Error = err.Error()
-			break
-		}
-		prowlarrEntry.OK = true
-		prowlarrEntry.Detail = fmt.Sprintf("search OK (query=%s, results=%d)", defaultProbeQuery, len(releases))
+	index := config.Indexer{ID: site.Key, URL: site.URL, APIKeyEnv: keyEnv, Driver: "prowlarr"}
+	if index.ID == "" {
+		index.ID = "bt"
 	}
-	entries = append(entries, prowlarrEntry)
+	entries = append(entries, checkIndex(ctx, index, config.Credentials{}, timeout))
 
 	qbEntry := sourceCheckEntry{Site: "qbittorrent", Kind: "bt-downloader", URL: site.Downloader.URL}
 	userEnv := strings.TrimSpace(site.Downloader.UsernameEnv)

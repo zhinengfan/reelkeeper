@@ -187,6 +187,7 @@ func Read(ctx context.Context, s *store.Store, f Filter) (Report, error) {
 func (e event) forEpisode(number int, id, at int64) Entry {
 	entry := Entry{RoundID: id, At: at, Episode: e.Episodes[number], Details: e.Details}
 	if entry.Outcome == "not_searched" {
+		entry.Sources = nil
 		entry.Queries, entry.Candidates = []QueryResult{}, []Candidate{}
 		entry.QueriesOmitted, entry.CandidatesOmitted = 0, 0
 	}

@@ -55,6 +55,8 @@ func (c *ProwlarrClient) discover(ctx context.Context) []sourceRun {
 		case item.ID <= 0 || item.Enable == nil || duplicate:
 			r.Stage = "indexers"
 			r.fail(errIndexerResponse)
+		case len(c.cfg.IndexerIDs) > 0 && !slices.Contains(c.cfg.IndexerIDs, item.ID):
+			r.Status, r.Reason = SourceDisabled, "not_selected"
 		case !*item.Enable:
 			r.Status, r.Reason = SourceDisabled, "disabled"
 		case item.Protocol != "" && !strings.EqualFold(item.Protocol, "torrent"),

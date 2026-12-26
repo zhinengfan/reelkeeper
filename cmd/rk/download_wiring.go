@@ -222,7 +222,7 @@ func legacyBT(sites []config.BTSource, vault config.Credentials, timeout time.Du
 	return catalog, catalog.Validate()
 }
 
-func buildIndex(i config.Indexer, vault config.Credentials, timeout time.Duration) (download.ReleaseClient, error) {
+func buildIndex(i config.Indexer, vault config.Credentials, timeout time.Duration) (bt.Indexer, error) {
 	if err := i.Validate(); err != nil {
 		return nil, err
 	}
@@ -230,13 +230,13 @@ func buildIndex(i config.Indexer, vault config.Credentials, timeout time.Duratio
 	if err != nil {
 		return nil, err
 	}
-	if i.Driver != "prowlarr" {
-		return nil, errors.New("unsupported indexer")
+	if i.Driver == "torznab" {
+		return bt.NewTorznab(bt.TorznabConfig{URL: i.URL, APIKey: key, Timeout: timeout})
 	}
 	if key == "" {
 		return nil, fmt.Errorf("set %s or authorize Prowlarr", i.APIKeyEnv)
 	}
-	return bt.NewProwlarr(bt.ProwlarrConfig{URL: i.URL, APIKey: key, Timeout: timeout})
+	return bt.NewProwlarr(bt.ProwlarrConfig{URL: i.URL, APIKey: key, Timeout: timeout, IndexerIDs: i.IndexerIDs})
 }
 
 func buildDriver(d config.Downloader, vault config.Credentials, timeout time.Duration) (download.BTDownloader, error) {

@@ -17,6 +17,7 @@ import (
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
+	"github.com/zhinengfan/reelkeeper/internal/source/bt"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
@@ -134,14 +135,15 @@ type ExternalFile struct {
 }
 
 type SearchQuery struct {
-	Attempt       int                      `json:"attempt,omitempty"`
-	BySeason      bool                     `json:"by_season,omitempty"`
-	Observe       func(string, int, error) `json:"-"`
-	Titles        []string                 `json:"titles"`
-	MediaType     string                   `json:"media_type"`
-	Season        int                      `json:"season"`
-	Episode       int                      `json:"episode"`
-	TargetQuality string                   `json:"target_quality"`
+	Receipt       func(string, bt.SearchResult) `json:"-"`
+	Attempt       int                           `json:"attempt,omitempty"`
+	BySeason      bool                          `json:"by_season,omitempty"`
+	Observe       func(string, int, error)      `json:"-"`
+	Titles        []string                      `json:"titles"`
+	MediaType     string                        `json:"media_type"`
+	Season        int                           `json:"season"`
+	Episode       int                           `json:"episode"`
+	TargetQuality string                        `json:"target_quality"`
 }
 
 type Candidate struct {

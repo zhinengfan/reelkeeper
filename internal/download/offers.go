@@ -8,7 +8,6 @@ import (
 	"slices"
 	"strings"
 	"sync"
-	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/download/decision"
 	"github.com/zhinengfan/reelkeeper/internal/download/pack"
@@ -57,9 +56,21 @@ func (r *Runner) findSources(ctx context.Context, needs []searchNeed, titles []s
 	if r.cfg.Indexer == nil {
 		return plan, errors.New("no BT indexer configured; import a torrent or enable an indexer")
 	}
-	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	ctx, cancel := context.WithTimeout(ctx, bt.SearchBudget)
 	defer cancel()
 	candidates, err := r.cfg.Indexer.Search(ctx, SearchQuery{Titles: titles, Attempt: job.AttemptNo, MediaType: job.MediaType, Season: *job.Season, Episode: *job.Episode, TargetQuality: job.TargetQuality, BySeason: first.packs() || len(needs) > 1,
+		Receipt: func(id string, result bt.SearchResult) {
+			if result.Status == bt.SearchFailed || result.Status == bt.SearchPartial {
+				round.Partial = true
+			}
+			for _, status := range result.Sources {
+				evidence := decision.Source{Instance: id, IndexerID: status.IndexerID, Stage: status.Stage, Status: string(status.Status), Reason: status.Reason, Returned: status.Returned, Aggregate: status.Aggregate}
+				if status.RetryAt != nil {
+					evidence.RetryAt = status.RetryAt.Unix()
+				}
+				round.Sources = append(round.Sources, evidence)
+			}
+		},
 		Observe: func(text string, count int, failure error) {
 			status := "ok"
 			if failure != nil {

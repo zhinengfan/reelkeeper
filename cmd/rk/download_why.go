@@ -167,6 +167,16 @@ func printWhyEntry(out io.Writer, episode int, e decision.Entry) {
 	if e.MinQuality != "" {
 		fmt.Fprintf(out, "  Minimum quality %s\n", whyText(e.MinQuality))
 	}
+	for _, status := range e.Sources {
+		fmt.Fprintf(out, "  Indexer %s #%d · %s · %s%s", status.Instance, status.IndexerID, status.Stage, status.Status, whyReason(status.Reason))
+		if status.Aggregate {
+			fmt.Fprint(out, " (aggregate)")
+		}
+		if status.RetryAt > 0 {
+			fmt.Fprintf(out, " · retry %s", formatUnix(status.RetryAt))
+		}
+		fmt.Fprintln(out)
+	}
 	if e.DetailExpired {
 		fmt.Fprintln(out, "  Details expired or unavailable. Decision and counts retained.")
 	} else if e.Partial {

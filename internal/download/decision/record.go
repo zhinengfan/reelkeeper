@@ -12,6 +12,7 @@ import (
 // Round contains one season's shared searches. Each episode supplies its own
 // outcome, and candidate Reasons override Reason for specific episodes.
 type Round struct {
+	Sources    []Source
 	TMDBID     int64
 	Season     int
 	Episodes   []Episode
@@ -67,7 +68,19 @@ type QueryResult struct {
 	Returned *int   `json:"returned"`
 }
 
+type Source struct {
+	Instance  string `json:"instance"`
+	IndexerID int    `json:"indexer_id,omitempty"`
+	Stage     string `json:"stage"`
+	Status    string `json:"status"`
+	Reason    string `json:"reason,omitempty"`
+	Returned  int    `json:"returned"`
+	RetryAt   int64  `json:"retry_at,omitempty"`
+	Aggregate bool   `json:"aggregate,omitempty"`
+}
+
 type Details struct {
+	Sources           []Source      `json:"sources,omitempty"`
 	DetailExpired     bool          `json:"detail_expired,omitempty"`
 	Queries           []QueryResult `json:"queries"`
 	Candidates        []Candidate   `json:"candidates"`
@@ -112,6 +125,7 @@ func Record(ctx context.Context, s Appender, round Round) error {
 	}
 	e := event{TMDBID: round.TMDBID, Season: round.Season, Episodes: make(map[int]Episode)}
 	e.Partial = round.Partial
+	e.Sources = slices.Clone(round.Sources)
 	e.EpisodesOmitted = max(0, len(round.Episodes)-MaxEpisodes)
 	for _, ep := range round.Episodes[:min(len(round.Episodes), MaxEpisodes)] {
 		if _, exists := e.Episodes[ep.Episode]; exists || ep.Episode <= 0 {
@@ -147,6 +161,6 @@ func Record(ctx context.Context, s Appender, round Round) error {
 	e.HasDetail = true
 	e.QueriesOmitted += len(e.Queries)
 	e.CandidatesOmitted += len(e.Candidates)
-	e.Queries, e.Candidates = nil, nil
+	e.Queries, e.Candidates, e.Sources = nil, nil, nil
 	return s.AppendDownloadSearch(ctx, name, e, details)
 }

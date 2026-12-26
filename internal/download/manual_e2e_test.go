@@ -40,6 +40,9 @@ func newE2EServers(t *testing.T, f *fixture) *e2eServers {
 	e := &e2eServers{preexisting: true}
 	e2eInfohash := f.adapter.candidates[0].ExternalID
 	e.prowlarr = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveIndexList(w, r) {
+			return
+		}
 		if r.URL.Path == "/fixture.torrent" {
 			_, _ = w.Write(f.payload)
 			return

@@ -27,9 +27,10 @@ var DefaultCategories = []int{5000, 2000}
 // ProwlarrConfig is one Prowlarr endpoint. APIKey comes from an environment
 // variable (PROWLARR_API_KEY by default) and must never be written to disk.
 type ProwlarrConfig struct {
-	URL     string        // Base URL, e.g. http://prowlarr:9696.
-	APIKey  string        `json:"-"` // X-Api-Key value; empty is rejected by NewProwlarr.
-	Timeout time.Duration // Whole-request timeout; zero means DefaultProwlarrTimeout.
+	IndexerIDs []int
+	URL        string        // Base URL, e.g. http://prowlarr:9696.
+	APIKey     string        `json:"-"` // X-Api-Key value; empty is rejected by NewProwlarr.
+	Timeout    time.Duration // Whole-request timeout; zero means DefaultProwlarrTimeout.
 }
 
 // Release is one search hit, already normalized to what selection needs.

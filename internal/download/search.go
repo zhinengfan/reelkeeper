@@ -237,6 +237,11 @@ func (r *Runner) queueSearch(ctx context.Context, needs []searchNeed, plan searc
 	if primary.State != registry.JobQueued {
 		return primary, reason, nil
 	}
+	unlock, err := r.lockJob(ctx, primary)
+	if err != nil {
+		return primary, "job_busy", err
+	}
+	defer unlock()
 	return r.advanceQueued(ctx, primary)
 }
 

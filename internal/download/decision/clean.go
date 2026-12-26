@@ -62,6 +62,17 @@ func (d *Details) quality(s string) string {
 // clean is applied before append and again on read. A forged event must not
 // bypass either the field allowlist or the size limits.
 func (e *event) clean() {
+	if len(e.Sources) > 96 {
+		e.Sources = e.Sources[:96]
+		e.Truncated = true
+	}
+	for i := range e.Sources {
+		source := &e.Sources[i]
+		source.Instance = e.label(source.Instance, 64)
+		source.Stage = e.code(source.Stage)
+		source.Status = e.code(source.Status)
+		source.Reason = e.code(source.Reason)
+	}
 	e.QueriesOmitted = max(e.QueriesOmitted, len(e.Queries)-maxQueries, 0)
 	e.CandidatesOmitted = max(e.CandidatesOmitted, len(e.Candidates)-maxCandidates, 0)
 	e.Truncated = e.Truncated || e.QueriesOmitted > 0 || e.CandidatesOmitted > 0 || e.EpisodesOmitted > 0
