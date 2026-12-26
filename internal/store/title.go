@@ -213,11 +213,11 @@ func (s *Store) transitionTitleWithEvent(ctx context.Context, tmdbID int64, to r
 		}
 
 		if to == registry.StatePruned {
-			intents, err := listTitleSaveIntents(ctx, tx, tmdbID)
+			protected, err := saveProtected(ctx, tx, tmdbID, 0, 0)
 			if err != nil {
 				return err
 			}
-			if registry.SaveIntentsCoverTitle(intents, tmdbID) {
+			if protected {
 				return ErrSaveIntentProtected
 			}
 		}

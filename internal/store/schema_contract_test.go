@@ -22,6 +22,8 @@ func TestRegistryColumns(t *testing.T) {
 		"local_save_exclusion": registry.LocalSaveExclusion{}, "download_job": registry.DownloadJob{},
 		"download_attempt": registry.DownloadAttempt{}, "download_torrent": registry.DownloadTorrent{},
 		"download_attempt_episode": registry.DownloadAttemptEpisode{}, "library_ingest": registry.LibraryIngest{},
+		"favorite_sync": registry.FavoriteSync{}, "favorite_member": registry.FavoriteMember{},
+		"artifact_retention": registry.ArtifactRetention{},
 	}
 	rows, err := s.db.Query(`SELECT m.name, p.name, p.type, p."notnull" = 0 AND p.pk = 0 FROM sqlite_master m, pragma_table_info(m.name) p
  WHERE m.type='table' AND m.name NOT LIKE 'sqlite_%'`)
@@ -71,6 +73,10 @@ func TestRegistryColumns(t *testing.T) {
 				ft = ft.Elem()
 			}
 			kind := types[ft.Kind()]
+			switch ft {
+			case reflect.TypeOf([]int{}), reflect.TypeOf(registry.FavoritePolicy{}):
+				kind = "TEXT" // JSON
+			}
 			if kind == "" || columns[name] != kind {
 				t.Errorf("%s.%s (%s): column %s got %q, want %q", typ, field.Name, ft, name, columns[name], kind)
 			}

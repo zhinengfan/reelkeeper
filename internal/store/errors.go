@@ -38,10 +38,8 @@ var (
 
 	ErrSaveIntentProtected = errors.New("active save intent protects this work")
 
-	// ErrSaveModeUnsupported reports a save mode this build must not enable.
-	// follow_favorite is representable for forward compatibility but is not an
-	// active download trigger in the first version.
-	ErrSaveModeUnsupported = errors.New("save mode is not enabled in this version")
+	// Only a verified sync may issue a follow_favorite intent.
+	ErrSaveModeUnsupported = errors.New("save mode cannot be created directly")
 )
 
 // sqliteConstraint is the primary SQLite result code SQLITE_CONSTRAINT (19).

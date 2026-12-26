@@ -529,6 +529,9 @@ RETURNING id`, artifact.WrittenAt, artifact.Scanned, artifact.VerifiedAt, artifa
 			return err
 		}
 
+		if err := retainFavoriteArtifact(ctx, tx, job, artifactID); err != nil {
+			return err
+		}
 		if ingest.Season != nil && ingest.Episode != nil {
 			if err := advanceEpisodeState(ctx, tx, ingest.TMDBID, *ingest.Season, *ingest.Episode, EpisodeStateMaterialized); err != nil {
 				return fmt.Errorf("commit download ingest episode: %w", err)

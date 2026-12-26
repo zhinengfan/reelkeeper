@@ -3,12 +3,13 @@ package registry
 import (
 	"errors"
 	"fmt"
+	"slices"
 	"strings"
 )
 
 // Local save intents and exclusions are the owner's explicit decisions about
-// which coordinates should keep a local copy. They are deliberately separate
-// from user_state.favorited: a favorite never creates or cancels a save intent.
+// which coordinates should keep a local copy. user_state.favorited alone
+// never grants permission to download.
 const (
 	SaveScopeTitle   = "title"
 	SaveScopeSeason  = "season"
@@ -27,19 +28,23 @@ const (
 // Season/Episode are nil for a title-scope intent and Episode is nil for a
 // season-scope intent.
 type LocalSaveIntent struct {
-	ID            int64  `db:"id"`
-	TMDBID        int64  `db:"tmdb_id"`
-	MediaType     string `db:"media_type"`
-	Scope         string `db:"scope"`
-	Season        *int   `db:"season"`
-	Episode       *int   `db:"episode"`
-	Mode          string `db:"mode"`
-	TargetQuality string `db:"target_quality"`
-	State         string `db:"state"`
-	Revision      int64  `db:"revision"`
-	CreatedAt     int64  `db:"created_at"`
-	UpdatedAt     int64  `db:"updated_at"`
-	CanceledAt    *int64 `db:"canceled_at"`
+	ID                 int64  `db:"id"`
+	TMDBID             int64  `db:"tmdb_id"`
+	MediaType          string `db:"media_type"`
+	Scope              string `db:"scope"`
+	Season             *int   `db:"season"`
+	Episode            *int   `db:"episode"`
+	Mode               string `db:"mode"`
+	TargetQuality      string `db:"target_quality"`
+	MinQuality         string `db:"min_quality" json:",omitempty"`
+	FavoriteGeneration *int64 `db:"favorite_generation" json:",omitempty"`
+	AllowedSeasons     []int  `db:"allowed_seasons" json:",omitempty"`
+	EndReason          string `db:"end_reason" json:",omitempty"`
+	State              string `db:"state"`
+	Revision           int64  `db:"revision"`
+	CreatedAt          int64  `db:"created_at"`
+	UpdatedAt          int64  `db:"updated_at"`
+	CanceledAt         *int64 `db:"canceled_at"`
 }
 
 // SaveIntentKey is the identity of one active or paused intent. It mirrors the
@@ -127,22 +132,20 @@ func ValidSaveIntentTransition(from, to string) bool {
 	return from == SaveIntentPaused && to == SaveIntentCanceled
 }
 
-// SaveModeEnabled reports whether this build may act on the mode. The first
-// version only enables an explicit "on"; follow_favorite stays representable so
-// an older/newer row is readable, but it must not create downloads yet.
+// SaveModeEnabled reports whether the mode alone grants manual consent.
 func SaveModeEnabled(mode string) bool {
 	return mode == SaveModeOn
 }
 
-// SaveIntentProtecting reports whether a row is a live decision this build acts on.
-// Canceled history, paused decisions and modes that are not enabled (including
-// follow_favorite) never protect a file, even when another column still says
-// "active". This is the single definition shared by prune and physical cleanup.
+// A temporary sync failure suspends dispatch, not protection. Legacy
+// follow_favorite rows have no enrollment and never grant either.
 func SaveIntentProtecting(intent *LocalSaveIntent) bool {
-	return intent != nil &&
-		intent.State == SaveIntentActive &&
-		intent.CanceledAt == nil &&
-		SaveModeEnabled(intent.Mode)
+	if intent == nil || intent.State != SaveIntentActive || intent.CanceledAt != nil {
+		return false
+	}
+	return SaveModeEnabled(intent.Mode) || (intent.Mode == SaveModeFollowFavorite &&
+		intent.Scope == SaveScopeTitle && intent.MediaType == "tv" &&
+		intent.FavoriteGeneration != nil && *intent.FavoriteGeneration > 0 && len(intent.AllowedSeasons) > 0)
 }
 
 // SaveIntentCovers reports whether a live save intent covers one coordinate.
@@ -163,12 +166,15 @@ func ResolveSaveIntent(intents []LocalSaveIntent, mediaType string, tmdbID int64
 		if intent.MediaType != mediaType || intent.State == SaveIntentCanceled || intent.CanceledAt != nil || !intent.covers(tmdbID, season, episode) {
 			continue
 		}
-		rank := 1
-		switch intent.Scope {
-		case SaveScopeEpisode:
-			rank = 3
-		case SaveScopeSeason:
+		rank := 1 // A manual decision at any scope takes precedence over following.
+		if intent.Mode != SaveModeFollowFavorite {
 			rank = 2
+			switch intent.Scope {
+			case SaveScopeEpisode:
+				rank = 4
+			case SaveScopeSeason:
+				rank = 3
+			}
 		}
 		if rank > bestRank || rank == bestRank && intent.ID > best.ID {
 			best, bestRank = intent, rank
@@ -180,6 +186,11 @@ func ResolveSaveIntent(intents []LocalSaveIntent, mediaType string, tmdbID int64
 func (intent LocalSaveIntent) covers(tmdbID int64, season, episode int) bool {
 	if intent.TMDBID != tmdbID {
 		return false
+	}
+	if intent.Mode == SaveModeFollowFavorite {
+		return intent.Scope == SaveScopeTitle && intent.MediaType == "tv" &&
+			intent.FavoriteGeneration != nil && *intent.FavoriteGeneration > 0 &&
+			season > 0 && episode > 0 && slices.Contains(intent.AllowedSeasons, season)
 	}
 	switch intent.Scope {
 	case SaveScopeTitle:

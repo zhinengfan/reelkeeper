@@ -3,6 +3,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"time"
@@ -10,13 +11,32 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 )
 
-// CreateSaveIntent inserts one explicit save intent. The first version only
-// enables mode "on"; follow_favorite is representable but refused here so no
-// planner can start downloads from a favorite without an explicit decision.
-//
-// The active/paused scope is unique in SQLite (NULL-safe partial index), so a
-// second live intent for the same coordinate returns ErrExists.
+// CreateSaveIntent accepts only a manual "on". Only the favorite sync
+// transaction can issue a follow_favorite grant.
 func (s *Store) CreateSaveIntent(ctx context.Context, intent registry.LocalSaveIntent) (registry.LocalSaveIntent, error) {
+	if !registry.SaveModeEnabled(intent.Mode) {
+		return registry.LocalSaveIntent{}, ErrSaveModeUnsupported
+	}
+	return s.createManualDecision(ctx, intent)
+}
+
+// CreateSaveOff records a persistent manual veto at the specified scope.
+// Canceling an individual download does not imply this decision.
+func (s *Store) CreateSaveOff(ctx context.Context, key registry.SaveIntentKey) (registry.LocalSaveIntent, error) {
+	intent := registry.LocalSaveIntent{TMDBID: key.TMDBID, MediaType: key.MediaType, Scope: key.Scope, Mode: registry.SaveModeOff}
+	if key.Season != 0 {
+		intent.Season = &key.Season
+	}
+	if key.Episode != 0 {
+		intent.Episode = &key.Episode
+	}
+	return s.createManualDecision(ctx, intent)
+}
+
+func (s *Store) createManualDecision(ctx context.Context, intent registry.LocalSaveIntent) (registry.LocalSaveIntent, error) {
+	if intent.FavoriteGeneration != nil || len(intent.AllowedSeasons) != 0 || intent.CanceledAt != nil || intent.EndReason != "" {
+		return registry.LocalSaveIntent{}, ErrInvalidTransition
+	}
 	if intent.State == "" {
 		intent.State = registry.SaveIntentActive
 	}
@@ -26,10 +46,6 @@ func (s *Store) CreateSaveIntent(ctx context.Context, intent registry.LocalSaveI
 	}
 	if err := registry.ValidSaveIntent(&intent); err != nil {
 		return registry.LocalSaveIntent{}, err
-	}
-	if !registry.SaveModeEnabled(intent.Mode) {
-		return registry.LocalSaveIntent{}, fmt.Errorf("create save intent tmdb=%d: %w",
-			intent.TMDBID, ErrSaveModeUnsupported)
 	}
 	if intent.Revision == 0 {
 		intent.Revision = 1
@@ -45,14 +61,33 @@ func (s *Store) CreateSaveIntent(ctx context.Context, intent registry.LocalSaveI
 		intent.UpdatedAt = now
 	}
 
-	result, err := s.db.ExecContext(ctx, `
+	var out registry.LocalSaveIntent
+	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if intent.Scope == registry.SaveScopeTitle {
+			if err := retireFollowForManual(ctx, tx, intent.TMDBID, intent.MediaType, now); err != nil {
+				return err
+			}
+		}
+		var err error
+		out, err = insertSaveIntent(ctx, tx, intent)
+		return err
+	})
+	return out, err
+}
+
+func insertSaveIntent(ctx context.Context, tx *sql.Tx, intent registry.LocalSaveIntent) (registry.LocalSaveIntent, error) {
+	seasons, err := json.Marshal(intent.AllowedSeasons)
+	if err != nil {
+		return registry.LocalSaveIntent{}, err
+	}
+	result, err := tx.ExecContext(ctx, `
 INSERT INTO local_save_intent (
   tmdb_id, media_type, scope, season, episode, mode, target_quality,
-  state, revision, created_at, updated_at, canceled_at
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, NULL)`,
+  state, revision, created_at, updated_at, favorite_generation, allowed_seasons, min_quality
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 		intent.TMDBID, intent.MediaType, intent.Scope, intent.Season, intent.Episode,
 		intent.Mode, intent.TargetQuality, intent.State, intent.Revision,
-		intent.CreatedAt, intent.UpdatedAt)
+		intent.CreatedAt, intent.UpdatedAt, intent.FavoriteGeneration, string(seasons), intent.MinQuality)
 	if err != nil {
 		if isConstraintViolation(err) {
 			return registry.LocalSaveIntent{}, fmt.Errorf("create save intent tmdb=%d %s: %w",
@@ -64,7 +99,8 @@ INSERT INTO local_save_intent (
 	if err != nil {
 		return registry.LocalSaveIntent{}, fmt.Errorf("create save intent tmdb=%d: last insert id: %w", intent.TMDBID, err)
 	}
-	return s.GetSaveIntent(ctx, id)
+	intent.ID = id
+	return intent, nil
 }
 
 // GetSaveIntent returns one intent by id.
@@ -73,23 +109,14 @@ func (s *Store) GetSaveIntent(ctx context.Context, id int64) (registry.LocalSave
 }
 
 func getSaveIntent(ctx context.Context, q queryer, id int64) (registry.LocalSaveIntent, error) {
-	row := q.QueryRowContext(ctx, `
-SELECT id, tmdb_id, media_type, scope, season, episode, mode, target_quality,
-       state, revision, created_at, updated_at, canceled_at
-FROM local_save_intent
-WHERE id = ?`, id)
-	var intent registry.LocalSaveIntent
-	err := row.Scan(&intent.ID, &intent.TMDBID, &intent.MediaType, &intent.Scope,
-		&intent.Season, &intent.Episode, &intent.Mode, &intent.TargetQuality,
-		&intent.State, &intent.Revision, &intent.CreatedAt, &intent.UpdatedAt,
-		&intent.CanceledAt)
-	if errors.Is(err, sql.ErrNoRows) {
+	rows, err := querySaveIntents(ctx, q, "id = ?", id)
+	if err != nil {
+		return registry.LocalSaveIntent{}, err
+	}
+	if len(rows) == 0 {
 		return registry.LocalSaveIntent{}, fmt.Errorf("save intent %d: %w", id, ErrNotFound)
 	}
-	if err != nil {
-		return registry.LocalSaveIntent{}, fmt.Errorf("get save intent %d: %w", id, err)
-	}
-	return intent, nil
+	return rows[0], nil
 }
 
 // ListSaveIntents returns intents oldest first. tmdbID 0 means every work;
@@ -117,9 +144,17 @@ func listTitleSaveIntents(ctx context.Context, db queryer, tmdbID int64) ([]regi
 }
 
 func querySaveIntents(ctx context.Context, db queryer, where string, args ...any) ([]registry.LocalSaveIntent, error) {
+	current, err := hasFavoriteSchema(ctx, db)
+	if err != nil {
+		return nil, err
+	}
+	columns := "NULL, '[]', '', ''"
+	if current {
+		columns = "favorite_generation, allowed_seasons, min_quality, end_reason"
+	}
 	rows, err := db.QueryContext(ctx, `
 SELECT id, tmdb_id, media_type, scope, season, episode, mode, target_quality,
-       state, revision, created_at, updated_at, canceled_at
+       state, revision, created_at, updated_at, canceled_at, `+columns+`
 FROM local_save_intent
 WHERE `+where+` ORDER BY id`, args...)
 	if err != nil {
@@ -130,11 +165,15 @@ WHERE `+where+` ORDER BY id`, args...)
 	var out []registry.LocalSaveIntent
 	for rows.Next() {
 		var intent registry.LocalSaveIntent
+		var seasons string
 		if err := rows.Scan(&intent.ID, &intent.TMDBID, &intent.MediaType, &intent.Scope,
 			&intent.Season, &intent.Episode, &intent.Mode, &intent.TargetQuality,
 			&intent.State, &intent.Revision, &intent.CreatedAt, &intent.UpdatedAt,
-			&intent.CanceledAt); err != nil {
+			&intent.CanceledAt, &intent.FavoriteGeneration, &seasons, &intent.MinQuality, &intent.EndReason); err != nil {
 			return nil, fmt.Errorf("list save intents: scan row: %w", err)
+		}
+		if err := json.Unmarshal([]byte(seasons), &intent.AllowedSeasons); err != nil {
+			return nil, fmt.Errorf("save intent %d: allowed seasons: %w", intent.ID, err)
 		}
 		out = append(out, intent)
 	}
@@ -163,11 +202,11 @@ func (s *Store) WithUnprotectedSaveCoordinate(ctx context.Context, tmdbID int64,
 
 func (s *Store) withUnprotectedSaveCoordinate(ctx context.Context, tmdbID int64, season, episode int, apply func(*sql.Tx) error) error {
 	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		intents, err := listTitleSaveIntents(ctx, tx, tmdbID)
+		protected, err := saveProtected(ctx, tx, tmdbID, season, episode)
 		if err != nil {
 			return err
 		}
-		if registry.SaveIntentsCover(intents, tmdbID, season, episode) {
+		if protected {
 			return ErrSaveIntentProtected
 		}
 		return apply(tx)
@@ -243,6 +282,11 @@ WHERE id = ? AND revision = ? AND state IN (?, ?)`,
 		}
 		if affected == 0 {
 			return fmt.Errorf("cancel save intent %d: %w", id, ErrVersionConflict)
+		}
+		if current.Mode == registry.SaveModeFollowFavorite && current.FavoriteGeneration != nil {
+			if err := markManual(ctx, tx, current.TMDBID, current.MediaType, current.FavoriteGeneration); err != nil {
+				return err
+			}
 		}
 		out, err = getSaveIntent(ctx, tx, id)
 		return err

@@ -25,8 +25,9 @@ import (
 
 // Store is a handle on one registry database.
 type Store struct {
-	db   *sql.DB
-	path string
+	db        *sql.DB
+	path      string
+	favorites favoriteSession
 }
 
 // pragmas are applied to the connection Open uses, one statement at a time.
@@ -189,6 +190,9 @@ func (s *Store) openSchema(ctx context.Context) error {
 		}
 		if _, err := tx.ExecContext(ctx, downloadV4); err != nil {
 			return fmt.Errorf("upgrade download bindings: %w", err)
+		}
+		if err := migrateFavorites(ctx, tx); err != nil {
+			return fmt.Errorf("upgrade favorites: %w", err)
 		}
 		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", registrySchemaVersion))
 		return err
