@@ -46,7 +46,7 @@ type TorrentBinding struct {
 	JobState                  registry.JobState
 	LedgerState               string
 	Current, Submitted        bool
-	Tag, Name                 string
+	Tag, Name, Quality        string
 	Bytes                     int64
 	Index                     *int
 	PayloadRef, PayloadSHA256 string
@@ -55,7 +55,7 @@ type TorrentBinding struct {
 func (s *Store) TorrentBindings(ctx context.Context, t registry.DownloadTorrent) ([]TorrentBinding, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT j.id,a.id,j.tmdb_id,e.season,e.episode,j.state,e.state,
  a.generation=j.attempt_no,a.submitted_at IS NOT NULL,COALESCE(a.tags,''),COALESCE(e.source_rel_path,''),COALESCE(e.bytes,0),e.source_file_index,
- COALESCE(a.payload_ref,''),COALESCE(a.payload_sha256,''),j.route,j.authorization
+ COALESCE(a.payload_ref,''),COALESCE(a.payload_sha256,''),j.route, j.authorization, COALESCE(json_extract(a.candidate_snapshot, '$.quality'),'')
  FROM download_attempt a
  JOIN download_job j ON j.id=a.job_id
  JOIN download_attempt_episode e ON e.attempt_id=a.id AND e.season=j.season AND e.episode=j.episode
@@ -68,7 +68,7 @@ func (s *Store) TorrentBindings(ctx context.Context, t registry.DownloadTorrent)
 	var out []TorrentBinding
 	for rows.Next() {
 		var b TorrentBinding
-		if err := rows.Scan(&b.JobID, &b.AttemptID, &b.TMDBID, &b.Season, &b.Episode, &b.JobState, &b.LedgerState, &b.Current, &b.Submitted, &b.Tag, &b.Name, &b.Bytes, &b.Index, &b.PayloadRef, &b.PayloadSHA256, &b.Route, &b.Authorization); err != nil {
+		if err := rows.Scan(&b.JobID, &b.AttemptID, &b.TMDBID, &b.Season, &b.Episode, &b.JobState, &b.LedgerState, &b.Current, &b.Submitted, &b.Tag, &b.Name, &b.Bytes, &b.Index, &b.PayloadRef, &b.PayloadSHA256, &b.Route, &b.Authorization, &b.Quality); err != nil {
 			return nil, err
 		}
 		out = append(out, b)
@@ -165,10 +165,10 @@ func rejectDownloadFile(ctx context.Context, tx *sql.Tx, job registry.DownloadJo
 		opts.ErrorClass == "" || opts.AttemptNo != nil {
 		return fmt.Errorf("invalid rejection for job %d: %w", job.ID, ErrInvalidTransition)
 	}
-	res, err := tx.ExecContext(ctx, `UPDATE download_attempt_episode SET state='rejected',error_class=?,measured_quality=?,updated_at=unixepoch()
+	res, err := tx.ExecContext(ctx, `UPDATE download_attempt_episode SET state='rejected',error_class=?,measured_quality=?,measured_width=?,measured_height=?,updated_at=unixepoch()
  WHERE attempt_id=? AND season=? AND episode=? AND state='planned' AND EXISTS (
  SELECT 1 FROM download_attempt WHERE id=? AND generation=? AND job_id=?)`,
-		opts.ErrorClass, opts.MeasuredQuality, opts.RejectedAttempt, job.Season, job.Episode, opts.RejectedAttempt, job.AttemptNo, job.ID)
+		opts.ErrorClass, opts.MeasuredQuality, opts.MeasuredWidth, opts.MeasuredHeight, opts.RejectedAttempt, job.Season, job.Episode, opts.RejectedAttempt, job.AttemptNo, job.ID)
 	if err != nil {
 		return err
 	}

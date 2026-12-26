@@ -812,7 +812,7 @@ func TestCandidatePolicyVersionedEpisodes(t *testing.T) {
 		{"Test Show S01E01v2Origins 1080p", "wrong_title"},
 	} {
 		candidate := Candidate{Title: tc.title, Size: 1 << 30, Seeders: 5, Quality: bt.ReleaseResolution(tc.title)}
-		reason := candidateFilterReason(candidate, []string{"Test Show"}, nil, 1, 1, "720p", "", rules.DownloadRules{})
+		reason := candidateFilterReason(candidate, []string{"Test Show"}, nil, 1, 1, rules.QualityPolicy{Minimum: "720p"}, rules.DownloadRules{})
 		if reason != tc.reason {
 			t.Errorf("candidateFilterReason(%q) = %q, want %q", tc.title, reason, tc.reason)
 		}

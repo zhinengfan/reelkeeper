@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
 )
 
 // JobFilter narrows ListJobs. The zero value means every row.
@@ -59,6 +60,18 @@ func (s *Store) CreateJob(ctx context.Context, job registry.DownloadJob) (regist
 		return registry.DownloadJob{}, fmt.Errorf("create download job tmdb=%d: new job version must be 1", job.TMDBID)
 	}
 	job.TargetQuality = strings.TrimSpace(job.TargetQuality)
+	job.MinQuality = strings.TrimSpace(job.MinQuality)
+	if job.MinQuality == "" {
+		job.MinQuality, job.LegacyQuality = job.TargetQuality, true
+	} else if err := rules.ValidateQuality(job.TargetQuality, job.MinQuality); err != nil {
+		return registry.DownloadJob{}, err
+	}
+	if job.QualityUpgrade == "" {
+		job.QualityUpgrade = string(rules.UpgradeManual)
+	}
+	if job.QualityUpgrade != string(rules.UpgradeManual) && job.QualityUpgrade != string(rules.UpgradeAuto) || job.MinWidth < 0 || job.MinHeight < 0 {
+		return registry.DownloadJob{}, errors.New("download job: invalid quality policy")
+	}
 	if strings.TrimSpace(job.IdemKey) == "" {
 		job.IdemKey = jobIdemKey(job)
 	}
@@ -83,13 +96,14 @@ INSERT INTO download_job (
   idem_key, media_type, tmdb_id, season, episode, target_quality, state, version,
   intent_id, intent_revision, attempt_no, next_attempt_at, resume_state,
   wait_reason, error_class, error_detail, created_at, updated_at, finished_at,
-  authorization, upgrade_from, route
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  authorization, upgrade_from, route, `+jobQualityColumns+`
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			job.IdemKey, job.MediaType, job.TMDBID, job.Season, job.Episode,
 			job.TargetQuality, string(job.State), job.Version, job.IntentID,
 			job.IntentRevision, job.AttemptNo, job.NextAttemptAt, job.ResumeState,
 			job.WaitReason, job.ErrorClass, job.ErrorDetail, job.CreatedAt,
-			job.UpdatedAt, job.FinishedAt, string(job.Authorization), job.UpgradeFrom, job.Route)
+			job.UpdatedAt, job.FinishedAt, string(job.Authorization), job.UpgradeFrom, job.Route,
+			job.MinQuality, job.QualityUpgrade, job.QualityRevision, job.MinWidth, job.MinHeight, job.LegacyQuality)
 		if err != nil {
 			if isConstraintViolation(err) {
 				return fmt.Errorf("create download job tmdb=%d: %w", job.TMDBID, ErrExists)
@@ -102,7 +116,8 @@ INSERT INTO download_job (
 		}
 		_, err = appendEventTx(ctx, tx, "download.job.requested", map[string]any{
 			"job_id": id, "tmdb_id": job.TMDBID, "season": job.Season,
-			"episode": job.Episode, "target_quality": job.TargetQuality,
+			"episode": job.Episode, "target_quality": job.TargetQuality, "min_quality": job.MinQuality,
+			"quality_upgrade": job.QualityUpgrade, "quality_revision": job.QualityRevision,
 			"intent_id": job.IntentID, "intent_revision": job.IntentRevision,
 			"authorization": job.Authorization, "upgrade_from": job.UpgradeFrom,
 		})
@@ -114,46 +129,46 @@ INSERT INTO download_job (
 	return s.GetJob(ctx, id)
 }
 
+const jobSelect = `SELECT id, idem_key, media_type, tmdb_id, season, episode, target_quality, state,
+       version, intent_id, intent_revision, attempt_no, next_attempt_at,
+       resume_state, wait_reason, error_class, error_detail, created_at,
+       updated_at, finished_at, authorization, upgrade_from, `
+
 // GetJob returns one job by id.
 func (s *Store) GetJob(ctx context.Context, id int64) (registry.DownloadJob, error) {
-	return getJob(ctx, s.db, id)
+	return readJob(ctx, s.db, id, s.jobColumns())
 }
 
 func getJob(ctx context.Context, q queryer, id int64) (registry.DownloadJob, error) {
-	row := q.QueryRowContext(ctx, `
-SELECT id, idem_key, media_type, tmdb_id, season, episode, target_quality, state,
-       version, intent_id, intent_revision, attempt_no, next_attempt_at,
-       resume_state, wait_reason, error_class, error_detail, created_at,
-       updated_at, finished_at, authorization, upgrade_from, route
-FROM download_job
-WHERE id = ?`, id)
-	var job registry.DownloadJob
-	var state, authorization string
-	err := row.Scan(&job.ID, &job.IdemKey, &job.MediaType, &job.TMDBID, &job.Season,
-		&job.Episode, &job.TargetQuality, &state, &job.Version, &job.IntentID,
-		&job.IntentRevision, &job.AttemptNo, &job.NextAttemptAt, &job.ResumeState,
-		&job.WaitReason, &job.ErrorClass, &job.ErrorDetail, &job.CreatedAt,
-		&job.UpdatedAt, &job.FinishedAt, &authorization, &job.UpgradeFrom, &job.Route)
+	return readJob(ctx, q, id, "route, "+jobQualityColumns)
+}
+
+func readJob(ctx context.Context, q queryer, id int64, quality string) (registry.DownloadJob, error) {
+	row := q.QueryRowContext(ctx, jobSelect+quality+" FROM download_job WHERE id = ?", id)
+	job, err := scanJob(row)
 	if errors.Is(err, sql.ErrNoRows) {
 		return registry.DownloadJob{}, fmt.Errorf("download job %d: %w", id, ErrNotFound)
 	}
 	if err != nil {
 		return registry.DownloadJob{}, fmt.Errorf("get download job %d: %w", id, err)
 	}
-	job.State = registry.JobState(state)
-	job.Authorization = registry.JobAuthorization(authorization)
 	return job, nil
+}
+
+func scanJob(row interface{ Scan(...any) error }) (registry.DownloadJob, error) {
+	var job registry.DownloadJob
+	err := row.Scan(&job.ID, &job.IdemKey, &job.MediaType, &job.TMDBID, &job.Season,
+		&job.Episode, &job.TargetQuality, &job.State, &job.Version, &job.IntentID,
+		&job.IntentRevision, &job.AttemptNo, &job.NextAttemptAt, &job.ResumeState,
+		&job.WaitReason, &job.ErrorClass, &job.ErrorDetail, &job.CreatedAt,
+		&job.UpdatedAt, &job.FinishedAt, &job.Authorization, &job.UpgradeFrom, &job.Route,
+		&job.MinQuality, &job.QualityUpgrade, &job.QualityRevision, &job.MinWidth, &job.MinHeight, &job.LegacyQuality)
+	return job, err
 }
 
 // ListJobs returns jobs oldest first, optionally filtered.
 func (s *Store) ListJobs(ctx context.Context, filter JobFilter) ([]registry.DownloadJob, error) {
-	query := `
-SELECT id, idem_key, media_type, tmdb_id, season, episode, target_quality, state,
-       version, intent_id, intent_revision, attempt_no, next_attempt_at,
-       resume_state, wait_reason, error_class, error_detail, created_at,
-       updated_at, finished_at, authorization, upgrade_from, route
-FROM download_job
-WHERE 1 = 1`
+	query := jobSelect + s.jobColumns() + " FROM download_job WHERE 1 = 1"
 	args := []any{}
 	if filter.TMDBID != 0 {
 		query += ` AND tmdb_id = ?`
@@ -183,17 +198,10 @@ LIMIT ?`
 
 	var out []registry.DownloadJob
 	for rows.Next() {
-		var job registry.DownloadJob
-		var state, authorization string
-		if err := rows.Scan(&job.ID, &job.IdemKey, &job.MediaType, &job.TMDBID, &job.Season,
-			&job.Episode, &job.TargetQuality, &state, &job.Version, &job.IntentID,
-			&job.IntentRevision, &job.AttemptNo, &job.NextAttemptAt, &job.ResumeState,
-			&job.WaitReason, &job.ErrorClass, &job.ErrorDetail, &job.CreatedAt,
-			&job.UpdatedAt, &job.FinishedAt, &authorization, &job.UpgradeFrom, &job.Route); err != nil {
+		job, err := scanJob(rows)
+		if err != nil {
 			return nil, fmt.Errorf("list download jobs: scan row: %w", err)
 		}
-		job.State = registry.JobState(state)
-		job.Authorization = registry.JobAuthorization(authorization)
 		out = append(out, job)
 	}
 	if err := rows.Err(); err != nil {
@@ -217,9 +225,9 @@ func (s *Store) TransitionJob(ctx context.Context, id, expectedVersion int64, ne
 				id, current.Version, expectedVersion, ErrVersionConflict)
 		}
 		renew := current.State == registry.JobWaiting && next == registry.JobWaiting &&
-			current.ResumeState != nil && *current.ResumeState == string(opts.ResumeState) &&
-			(opts.WaitReason == "external_conflict" || opts.ResumeState == registry.JobQueued && opts.WaitReason == "add_unknown") &&
-			opts.RejectedAttempt == 0 && opts.AttemptNo == nil
+			current.ResumeState != nil && *current.ResumeState == string(opts.ResumeState) && opts.RejectedAttempt == 0 && opts.AttemptNo == nil &&
+			(opts.WaitReason == "external_conflict" || opts.ResumeState == registry.JobQueued && opts.WaitReason == "add_unknown" ||
+				opts.WaitReason == "quality_policy_changed" || opts.WaitReason == "quality_unknown")
 		if !renew && !registry.ValidJobTransition(current.State, next) {
 			return fmt.Errorf("transition download job %d from %s to %s: %w",
 				id, current.State, next, ErrInvalidTransition)
@@ -386,18 +394,29 @@ INSERT INTO download_attempt (
 	return s.GetAttempt(ctx, id)
 }
 
-// GetAttempt returns one attempt by id.
-func (s *Store) GetAttempt(ctx context.Context, id int64) (registry.DownloadAttempt, error) {
-	return getAttempt(ctx, s.db, id)
-}
-
-func getAttempt(ctx context.Context, q queryer, id int64) (registry.DownloadAttempt, error) {
-	row := q.QueryRowContext(ctx, `
+const selectAttempt = `
 SELECT id, job_id, generation, candidate_snapshot, prowlarr_guid, payload_ref,
        payload_sha256, downloader_kind, downloader_instance_id, external_id,
        external_state, save_path, tags, category, submission_state, submitted_at,
-       submit_count, last_seen_at, stall_since, last_downloaded, failure_class, created_at, updated_at, rechecks
-FROM download_attempt
+       submit_count, last_seen_at, stall_since, last_downloaded, failure_class, created_at, updated_at, `
+
+func (s *Store) recheckColumn() string {
+	if s.legacyDownload {
+		return "0"
+	}
+	return "rechecks"
+}
+
+func (s *Store) GetAttempt(ctx context.Context, id int64) (registry.DownloadAttempt, error) {
+	return readAttempt(ctx, s.db, id, s.recheckColumn())
+}
+
+func getAttempt(ctx context.Context, q queryer, id int64) (registry.DownloadAttempt, error) {
+	return readAttempt(ctx, q, id, "rechecks")
+}
+
+func readAttempt(ctx context.Context, q queryer, id int64, rechecks string) (registry.DownloadAttempt, error) {
+	row := q.QueryRowContext(ctx, selectAttempt+rechecks+` FROM download_attempt
 WHERE id = ?`, id)
 	var attempt registry.DownloadAttempt
 	err := row.Scan(&attempt.ID, &attempt.JobID, &attempt.Generation,
@@ -546,8 +565,8 @@ func (s *Store) UpsertAttemptEpisode(ctx context.Context, episode registry.Downl
 	_, err := s.db.ExecContext(ctx, `
 INSERT INTO download_attempt_episode (
   attempt_id, season, episode, state, source_file_index, source_rel_path,
-  library_path, bytes, sha256, artifact_id, error_class, updated_at, measured_quality
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  library_path, bytes, sha256, artifact_id, error_class, updated_at, measured_quality, measured_width, measured_height
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
 ON CONFLICT(attempt_id, season, episode) DO UPDATE SET
   state = excluded.state,
   source_file_index = excluded.source_file_index,
@@ -556,13 +575,15 @@ ON CONFLICT(attempt_id, season, episode) DO UPDATE SET
   bytes = excluded.bytes,
   sha256 = excluded.sha256,
   measured_quality = excluded.measured_quality,
+  measured_width = excluded.measured_width,
+  measured_height = excluded.measured_height,
   artifact_id = excluded.artifact_id,
   error_class = excluded.error_class,
   updated_at = excluded.updated_at`,
 		episode.AttemptID, episode.Season, episode.Episode, episode.State,
 		episode.SourceFileIndex, episode.SourceRelPath, episode.LibraryPath,
 		episode.Bytes, episode.SHA256, episode.ArtifactID, episode.ErrorClass,
-		episode.UpdatedAt, episode.MeasuredQuality)
+		episode.UpdatedAt, episode.MeasuredQuality, episode.MeasuredWidth, episode.MeasuredHeight)
 	if err != nil {
 		return fmt.Errorf("upsert attempt episode %d S%02dE%02d: %w",
 			episode.AttemptID, episode.Season, episode.Episode, err)
@@ -574,7 +595,7 @@ ON CONFLICT(attempt_id, season, episode) DO UPDATE SET
 func (s *Store) ListAttemptEpisodes(ctx context.Context, attemptID int64) ([]registry.DownloadAttemptEpisode, error) {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT attempt_id, season, episode, state, source_file_index, source_rel_path,
-       library_path, bytes, sha256, artifact_id, error_class, updated_at, measured_quality
+       library_path, bytes, sha256, artifact_id, error_class, updated_at, measured_quality, `+s.measuredDimensions()+`
 FROM download_attempt_episode
 WHERE attempt_id = ?
 ORDER BY season, episode`, attemptID)
@@ -589,7 +610,7 @@ ORDER BY season, episode`, attemptID)
 		if err := rows.Scan(&episode.AttemptID, &episode.Season, &episode.Episode,
 			&episode.State, &episode.SourceFileIndex, &episode.SourceRelPath,
 			&episode.LibraryPath, &episode.Bytes, &episode.SHA256,
-			&episode.ArtifactID, &episode.ErrorClass, &episode.UpdatedAt, &episode.MeasuredQuality); err != nil {
+			&episode.ArtifactID, &episode.ErrorClass, &episode.UpdatedAt, &episode.MeasuredQuality, &episode.MeasuredWidth, &episode.MeasuredHeight); err != nil {
 			return nil, fmt.Errorf("list attempt episodes %d: scan row: %w", attemptID, err)
 		}
 		out = append(out, episode)

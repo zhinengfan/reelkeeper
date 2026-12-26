@@ -249,10 +249,15 @@ type VerifyPolicy struct {
 	MinHeight           int           `json:"min_height"`
 	ResolutionTolerance float64       `json:"resolution_tolerance"`
 	TargetQuality       string        `json:"target_quality"`
+	MinQuality          string        `json:"min_quality,omitempty"`
+	ExpectedBytes       int64         `json:"expected_bytes,omitempty"`
 	MinDuration         time.Duration `json:"min_duration"`
 	ExpectedDuration    time.Duration `json:"expected_duration,omitempty"`
 	DurationTolerance   float64       `json:"duration_tolerance"`
 	ExpectedSHA256      string        `json:"expected_sha256"`
+
+	// Resolved floors already include the original and current tolerances.
+	floorResolved bool
 }
 
 type Verification struct {
@@ -351,6 +356,7 @@ type PlanWait struct {
 
 type PlanSkip struct {
 	TargetQuality string `json:"target_quality,omitempty"`
+	MinQuality    string `json:"min_quality,omitempty"`
 	LocalQuality  string `json:"local_quality,omitempty"`
 	TMDBID        int64  `json:"tmdb_id"`
 	Season        int    `json:"season"`
@@ -405,16 +411,12 @@ func qualityTag(quality string) string {
 	}
 }
 
-func sortCandidates(candidates []Candidate) {
+func sortCandidates(candidates []Candidate, quality rules.QualityPolicy) {
 	sort.SliceStable(candidates, func(i, j int) bool {
 		left, right := candidates[i], candidates[j]
-		lr, lok := rules.QualityRank(left.Quality)
-		rr, rok := rules.QualityRank(right.Quality)
-		if lok && rok && lr != rr {
+		lr, rr := quality.Priority(left.Quality), quality.Priority(right.Quality)
+		if lr != rr {
 			return lr > rr
-		}
-		if lok != rok {
-			return lok
 		}
 		if left.Seeders != right.Seeders {
 			return left.Seeders > right.Seeders

@@ -4,15 +4,14 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"path"
 	"regexp"
 	"slices"
-	"strings"
 	"sync"
 
 	"github.com/zhinengfan/reelkeeper/internal/download/decision"
 	"github.com/zhinengfan/reelkeeper/internal/download/pack"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
-	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/source/bt"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
@@ -41,14 +40,10 @@ func (r *Runner) findSources(ctx context.Context, needs []searchNeed, titles []s
 	plan := searchPlan{round: decision.Round{TMDBID: job.TMDBID, Season: *job.Season}, picks: make(map[int]fileChoice)}
 	round := &plan.round
 	for _, n := range needs {
-		mode := string(n.auth.config.QualityUpgrade)
-		if n.job.Authorization == registry.JobAuthorizationManual {
-			mode = "manual"
-		}
 		round.Episodes = append(round.Episodes, decision.Episode{
 			Episode: *n.job.Episode, JobID: n.job.ID, Authorization: string(n.job.Authorization),
-			IntentID: n.job.IntentID, IntentRevision: n.job.IntentRevision, QualityUpgrade: mode, UpgradeAllowed: n.job.UpgradeFrom != nil,
-			TargetQuality: n.job.TargetQuality, LocalQuality: n.auth.localQuality, MinQuality: n.auth.decision.MinQuality,
+			IntentID: n.job.IntentID, IntentRevision: n.job.IntentRevision, QualityUpgrade: string(n.auth.quality.Upgrade), UpgradeAllowed: n.job.UpgradeFrom != nil,
+			TargetQuality: n.job.TargetQuality, LocalQuality: n.auth.localQuality, MinQuality: n.auth.quality.Minimum,
 			MaxEpisodeBytes: n.auth.config.MaxEpisodeBytes(), MaxPackBytes: n.auth.config.MaxPackBytes(), MinSeeders: bt.DefaultMinSeeders,
 			Outcome: "incomplete",
 		})
@@ -94,12 +89,17 @@ func (r *Runner) findSources(ctx context.Context, needs []searchNeed, titles []s
 	if err != nil {
 		return plan, err
 	}
-	sortCandidates(candidates)
+	for i := range candidates {
+		if first.auth.quality.Priority(candidates[i].Quality) == 0 && len(candidates[i].Title) <= 4096 {
+			candidates[i].Quality = bt.ReleaseResolution(candidates[i].Title)
+		}
+	}
+	sortCandidates(candidates, first.auth.quality)
 	eligible := plan.filterCandidates(needs, titles, candidates)
 	if err := r.assignFiles(ctx, &plan, needs, candidates, eligible, rejected); err != nil {
 		return plan, err
 	}
-	plan.conclude()
+	plan.conclude(needs)
 	return plan, nil
 }
 
@@ -148,6 +148,7 @@ func (p *searchPlan) filterCandidates(needs []searchNeed, titles []string, candi
 func (r *Runner) assignFiles(ctx context.Context, p *searchPlan, needs []searchNeed, candidates []Candidate, eligible []int, rejected []store.RejectedDownload) error {
 	var offers []pack.Offer
 	positions := map[string]int{}
+	manifests := map[string][]pack.File{}
 	selectionSupported := sync.OnceValue(func() bool {
 		driver, ok := r.cfg.Adapter.(FileSelector)
 		if !ok {
@@ -175,17 +176,35 @@ func (r *Runner) assignFiles(ctx context.Context, p *searchPlan, needs []searchN
 			d.Reason = "hash_unknown"
 			continue
 		}
-		if _, seen := positions[c.ExternalID]; seen {
-			d.Reason = "duplicate_resource"
+		files, err := bt.TorrentManifest(c.Payload)
+		if err != nil {
+			d.Reason = "invalid_manifest"
 			continue
 		}
-		offer, err := r.manifestOffer(ctx, needs, &c, d, rejected, selectionSupported)
+		hash, err := bt.InfoHashV1(c.Payload)
+		if err != nil || hash != c.ExternalID {
+			d.Reason = "hash_mismatch"
+			continue
+		}
+		if prior, seen := positions[hash]; seen {
+			if slices.Equal(manifests[hash], files) {
+				d.Reason = "duplicate_resource"
+			} else {
+				d.Reason = "manifest_conflict"
+				p.round.Candidates[prior].Reason = d.Reason
+				manifests[hash] = nil
+				offers = slices.DeleteFunc(offers, func(o pack.Offer) bool { return o.Key == hash })
+			}
+			continue
+		}
+		offer, err := r.manifestOffer(ctx, needs, &c, files, d, rejected, selectionSupported)
 		if err != nil {
 			return err
 		}
 		if len(offer.Files) > 0 {
 			retained += len(c.Payload)
 			positions[c.ExternalID] = i
+			manifests[c.ExternalID] = files
 			candidates[i] = c
 			offers = append(offers, offer)
 		}
@@ -194,21 +213,11 @@ func (r *Runner) assignFiles(ctx context.Context, p *searchPlan, needs []searchN
 	return nil
 }
 
-func (r *Runner) manifestOffer(ctx context.Context, needs []searchNeed, c *Candidate, d *decision.Candidate, rejected []store.RejectedDownload, selectionSupported func() bool) (pack.Offer, error) {
+func (r *Runner) manifestOffer(ctx context.Context, needs []searchNeed, c *Candidate, files []pack.File, d *decision.Candidate, rejected []store.RejectedDownload, selectionSupported func() bool) (pack.Offer, error) {
 	var offer pack.Offer
 	first := needs[0]
-	files, err := bt.TorrentManifest(c.Payload)
-	if err != nil {
-		d.Reason = "invalid_manifest"
-		return offer, nil
-	}
 	if len(files) != 1 && !first.packs() {
 		d.Reason = "not_single_episode"
-		return offer, nil
-	}
-	computed, err := bt.InfoHashV1(c.Payload)
-	if err != nil || computed != c.ExternalID {
-		d.Reason = "hash_mismatch"
 		return offer, nil
 	}
 	total, _ := bt.ValidateManifest(files)
@@ -228,7 +237,18 @@ func (r *Runner) manifestOffer(ctx context.Context, needs []searchNeed, c *Candi
 	}
 	slices.Sort(d.Confirmed)
 	c.Manifest, c.Selective = true, len(files) > 1
-	offer = pack.Offer{Key: c.ExternalID, Files: map[int]pack.File{}, TotalFiles: len(files), Seeders: c.Seeders}
+	offer = pack.Offer{Key: c.ExternalID, Files: map[int]pack.File{}, Priority: map[int]int{}, TotalFiles: len(files), Seeders: c.Seeders}
+	d.FileQualities = map[int]string{}
+	// Use the package label only when the manifest has no episode labels.
+	fallback := c.Quality
+	if c.Selective {
+		for _, file := range identified {
+			if bt.ReleaseResolution(path.Base(file.Name)) != "" {
+				fallback = ""
+				break
+			}
+		}
+	}
 	torrent, err := r.cfg.Store.GetDownloadTorrentByIdentity(ctx, r.cfg.AdapterKind, r.cfg.AdapterInstanceID, c.ExternalID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
 		return offer, err
@@ -246,6 +266,14 @@ func (r *Runner) manifestOffer(ctx context.Context, needs []searchNeed, c *Candi
 			continue
 		}
 		file, ok := identified[ep]
+		label := bt.ReleaseResolution(path.Base(file.Name))
+		if label == "" {
+			label = fallback
+		}
+		if ok {
+			d.FileQualities[ep] = label
+		}
+		reason := n.auth.quality.Rejection(label)
 		previous := previousRejection(rejected, n.job.ID, ep, c.ExternalID, file.Name)
 		switch {
 		case !ok && invalid[ep] != "":
@@ -254,14 +282,15 @@ func (r *Runner) manifestOffer(ctx context.Context, needs []searchNeed, c *Candi
 			d.Reasons[ep] = "episode_absent_from_manifest"
 		case file.Size > n.auth.config.MaxEpisodeBytes():
 			d.Reasons[ep] = "size_over_cap"
-		case !fileMeetsTarget(file.Name, n.job.TargetQuality):
-			d.Reasons[ep] = "below_target_quality"
+		case reason != "":
+			d.Reasons[ep] = reason
 		case previous != "":
 			d.Reasons[ep] = previous
 		case c.Selective && !selectionSupported():
 			d.Reasons[ep] = "file_selection_unavailable"
 		default:
 			offer.Files[ep] = file
+			offer.Priority[ep] = n.auth.quality.Priority(label)
 		}
 	}
 	return offer, nil
@@ -278,7 +307,9 @@ func (p *searchPlan) allocate(offers []pack.Offer, positions map[string]int, can
 		d := &p.round.Candidates[i]
 		for ep, file := range offer.Files {
 			if allocated[ep] == offer.Key {
-				p.picks[ep] = fileChoice{candidate: candidates[i], file: file}
+				candidate := candidates[i]
+				candidate.Quality = d.FileQualities[ep]
+				p.picks[ep] = fileChoice{candidate: candidate, file: file}
 				d.Selected = append(d.Selected, ep)
 			} else {
 				d.Reasons[ep] = "covered_by_other_candidate"
@@ -288,7 +319,7 @@ func (p *searchPlan) allocate(offers []pack.Offer, positions map[string]int, can
 	}
 }
 
-func (plan *searchPlan) conclude() {
+func (plan *searchPlan) conclude(needs []searchNeed) {
 	round := &plan.round
 	for i := range round.Episodes {
 		e := &round.Episodes[i]
@@ -308,7 +339,16 @@ func (plan *searchPlan) conclude() {
 		for _, d := range round.Candidates {
 			if d.Reason == "hash_unknown" && d.Reasons[e.Episode] == "" {
 				e.Reason = "hash_unknown"
-				break
+			}
+			if d.Reasons[e.Episode] == "below_min_quality" || d.Reasons[e.Episode] == "below_target_quality" {
+				label, ok := d.FileQualities[e.Episode]
+				if !ok {
+					label = d.Quality
+				}
+				if jobQuality(needs[i].job).Rejection(label) == "" {
+					e.Reason = "quality_policy_changed"
+					break
+				}
 			}
 		}
 	}
@@ -320,24 +360,23 @@ func releaseReason(c Candidate, titles []string, n searchNeed) string {
 		return "unauthorized_import"
 	}
 	if !n.packs() {
-		return candidateFilterReason(c, titles, a.title.Year, *j.Season, *j.Episode, a.decision.MinQuality, j.TargetQuality, a.config)
+		return candidateFilterReason(c, titles, a.title.Year, *j.Season, *j.Episode, a.quality, a.config)
 	}
 	if season, ok := bt.PackSeason(c.Title); !ok || (season != 0 && season != *j.Season) {
 		return "wrong_coordinates"
 	}
 	if !bt.MatchesSeasonReleaseTitle(c.Title, titles, *j.Season) {
-		return candidateFilterReason(c, titles, a.title.Year, *j.Season, *j.Episode, a.decision.MinQuality, j.TargetQuality, a.config)
+		return candidateFilterReason(c, titles, a.title.Year, *j.Season, *j.Episode, a.quality, a.config)
 	}
 	if reason := candidateYearReason(c, titles, a.title.Year); reason != "" {
 		return reason
 	}
-	return candidatePolicyReason(c, a.decision.MinQuality, j.TargetQuality, a.config.MaxPackBytes())
-}
-
-func fileMeetsTarget(name, target string) bool {
-	filename := name[strings.LastIndex(name, "/")+1:]
-	ok, _ := rules.MeetsQualityFloor(bt.ReleaseResolution(filename), target)
-	return ok
+	if _, episode, _ := bt.ReleaseCoordinates(c.Title); episode != 0 && bt.ReleaseEpisodeCount(c.Title) == 1 {
+		if reason := a.quality.Rejection(c.Quality); reason != "" {
+			return reason
+		}
+	}
+	return candidatePolicyReason(c, a.config.MaxPackBytes())
 }
 
 func previousRejection(rejected []store.RejectedDownload, jobID int64, ep int, hash, name string) string {

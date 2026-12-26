@@ -199,11 +199,12 @@ func (r *Runner) queueSearch(ctx context.Context, needs []searchNeed, plan searc
 			}
 			payloads[selected.ExternalID] = stored
 		}
-		if _, err := r.authorize(ctx, job); err != nil {
-			if !deniedGrant(err) {
-				return primary, "authorization", err
-			}
-			out, why, err := r.failStep(ctx, job, "authorization", err.Error())
+		auth, err := r.authorize(ctx, job)
+		if err == nil && auth.quality.Rejection(selected.Quality) != "" {
+			err = errQualityChanged
+		}
+		if err != nil {
+			out, why, err := r.authorizationFailure(ctx, job, err)
 			if err != nil {
 				return primary, why, err
 			}
@@ -285,6 +286,9 @@ func (r *Runner) waitForCandidateCapacity(ctx context.Context, job registry.Down
 }
 
 func (r *Runner) searchFailure(ctx context.Context, job registry.DownloadJob, class, detail string) (registry.DownloadJob, string, error) {
+	if class == "quality_policy_changed" {
+		return r.holdQuality(ctx, job, errQualityChanged)
+	}
 	nextAttempt := job.AttemptNo + 1
 	if nextAttempt >= r.policyConfig().MaxAttempts {
 		out, err := r.fail(ctx, job, class, detail)
@@ -301,11 +305,11 @@ func (r *Runner) searchFailure(ctx context.Context, job registry.DownloadJob, cl
 // candidateFilterReason is the single eligibility decision shared by the
 // automatic search step and the manual read-only dry-run. An empty reason means
 // the candidate is eligible; anything else names the gate that rejected it.
-func candidateFilterReason(candidate Candidate, titles []string, year *int, season, episode int, minQuality, targetQuality string, cfg rules.DownloadRules) string {
+func candidateFilterReason(candidate Candidate, titles []string, year *int, season, episode int, quality rules.QualityPolicy, cfg rules.DownloadRules) string {
 	if reason := candidateTitleFilterReason(candidate, titles, year); reason != "" {
 		return reason
 	}
-	if reason := candidatePolicyReason(candidate, minQuality, targetQuality, cfg.MaxEpisodeBytes()); reason != "" {
+	if reason := candidatePolicyReason(candidate, cfg.MaxEpisodeBytes()); reason != "" {
 		return reason
 	}
 	if bt.ReleaseEpisodeCount(candidate.Title) != 1 {
@@ -321,10 +325,10 @@ func candidateFilterReason(candidate Candidate, titles []string, year *int, seas
 			return "wrong_coordinates"
 		}
 	}
-	return ""
+	return quality.Rejection(candidate.Quality)
 }
 
-func candidatePolicyReason(candidate Candidate, minQuality, targetQuality string, capBytes int64) string {
+func candidatePolicyReason(candidate Candidate, capBytes int64) string {
 	if candidate.Size <= 0 {
 		return "missing_size"
 	}
@@ -336,14 +340,6 @@ func candidatePolicyReason(candidate Candidate, minQuality, targetQuality string
 	}
 	if candidate.MediaType != "" && !strings.EqualFold(candidate.MediaType, "tv") {
 		return "wrong_media_type"
-	}
-	if ok, _ := rules.MeetsQualityFloor(candidate.Quality, minQuality); !ok {
-		return "below_min_quality"
-	}
-	if targetQuality != "" {
-		if ok, _ := rules.MeetsQualityFloor(candidate.Quality, targetQuality); !ok {
-			return "below_target_quality"
-		}
 	}
 	return ""
 }
@@ -430,7 +426,7 @@ func (r *Runner) confirmObservedTorrent(ctx context.Context, job registry.Downlo
 		detail = "same infohash already exists without ReelKeeper ownership evidence"
 	}
 	if c.Manifest && attempt.SubmittedAt == nil {
-		return r.rejectFile(ctx, job, attempt, "", "external_conflict", true)
+		return r.rejectFile(ctx, job, attempt, registry.DownloadAttemptEpisode{}, "external_conflict", true)
 	}
 	if _, err := r.cfg.Store.MarkDownloadUnknown(ctx, attempt.ID, r.now().Unix(), "external_conflict"); err != nil {
 		return job, "external_conflict", err
@@ -489,13 +485,13 @@ func (r *Runner) authorizeAttempt(ctx context.Context, job registry.DownloadJob,
 	if err != nil {
 		return auth, Candidate{}, err
 	}
-	if candidate.Manifest && bt.MatchesSeasonReleaseTitle(candidate.Title, titles, *job.Season) && candidateYearReason(candidate, titles, auth.title.Year) == "" {
-		return auth, candidate, nil
+	seasonMatch := candidate.Manifest && bt.MatchesSeasonReleaseTitle(candidate.Title, titles, *job.Season) && candidateYearReason(candidate, titles, auth.title.Year) == ""
+	if !seasonMatch {
+		if reason := candidateTitleFilterReason(candidate, titles, auth.title.Year); reason != "" {
+			return auth, Candidate{}, fmt.Errorf("%w: candidate %s", ErrAuthorization, reason)
+		}
 	}
-	if reason := candidateTitleFilterReason(candidate, titles, auth.title.Year); reason != "" {
-		return auth, Candidate{}, fmt.Errorf("%w: candidate %s", ErrAuthorization, reason)
-	}
-	return auth, candidate, nil
+	return auth, candidate, r.checkAttemptQuality(ctx, job, attempt, candidate, auth.quality)
 }
 
 func (r *Runner) inspectQueuedOwnership(ctx context.Context, a registry.DownloadAttempt) (ExternalState, bool, error) {
@@ -575,7 +571,11 @@ func (r *Runner) advanceQueued(ctx context.Context, job registry.DownloadJob) (r
 		return r.confirmObservedTorrent(ctx, job, attempt, handle, state)
 	}
 	if !candidate.Manifest || candidate.PayloadKind != "torrent" {
-		return r.rejectFile(ctx, job, attempt, "", "manifest_unavailable", true)
+		if attempt.SubmittedAt != nil {
+			out, err := r.wait(ctx, job, "add_unknown", "previous submission has no verified manifest", r.now().Add(authorization.config.PollInterval))
+			return out, "add_unknown", err
+		}
+		return r.rejectFile(ctx, job, attempt, registry.DownloadAttemptEpisode{}, "manifest_unavailable", true)
 	}
 	if candidate.Selective {
 		t, err := r.loadTransfer(ctx, handle.ID)

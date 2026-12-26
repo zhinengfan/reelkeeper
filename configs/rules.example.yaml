@@ -19,7 +19,8 @@ routing:
   - when: { favorited: true }
     action: download
     prefer: [bt, pan]
-    target_quality: 2160p
+    preferred_quality: 2160p   # 优先 4K。旧版 target_quality 仍按原目标和容差执行
+    min_quality: 1080p         # 只有 1080p 也收。只收 4K 时改为 2160p
 
 # 手动下载只需放行 BT 和匹配路由。持续保存还要开 auto 和下载执行器，参见 docs/bt.md。
 download:

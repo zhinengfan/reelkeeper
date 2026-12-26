@@ -27,6 +27,7 @@ type jobAuthorization struct {
 	config       rules.DownloadRules
 	decision     rules.RouteDecision
 	localQuality string
+	quality      rules.QualityPolicy
 }
 
 func (r *Runner) route(ctx context.Context, policy rules.DownloadPolicy, title *registry.Title, grant AuthGrant) (jobAuthorization, error) {
@@ -45,17 +46,17 @@ func (r *Runner) route(ctx context.Context, policy rules.DownloadPolicy, title *
 }
 
 type gateInput struct {
-	coord           coordinate
-	target          string
-	expectedUpgrade *int64
-	now             time.Time
-	episode         *registry.Episode
-	intent          *registry.LocalSaveIntent
-	active          bool
+	coord   coordinate
+	job     *registry.DownloadJob
+	now     time.Time
+	episode *registry.Episode
+	intent  *registry.LocalSaveIntent
+	active  bool
 }
 
 type gateDecision struct {
-	quality, localQuality, skip, detail  string
+	quality                              rules.QualityPolicy
+	localQuality, skip, detail           string
 	blocked, upgradeAllowed, unsupported bool
 	upgrade                              *int64
 	missing                              *registry.Artifact
@@ -64,16 +65,12 @@ type gateDecision struct {
 func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gateInput) (gateDecision, error) {
 	grant, cfg, route := auth.grant, auth.config, auth.decision
 	manual := grant.Kind == registry.JobAuthorizationManual
-	planning := !in.now.IsZero()
-	q := strings.TrimSpace(in.target)
-	if planning && manual {
-		q = grant.ExplicitUpgrade
-	}
-	if planning && q == "" {
-		q = strings.TrimSpace(route.TargetQuality)
-	}
-	if planning && q == "" {
-		q = strings.TrimSpace(route.MinQuality)
+	planning := in.job == nil
+	var q rules.QualityPolicy
+	if planning {
+		q = auth.planQuality(in.intent)
+	} else {
+		q = auth.currentQuality(*in.job, in.intent)
 	}
 	result := gateDecision{quality: q, blocked: true}
 	deny := func(reason string) (gateDecision, error) { result.skip = reason; return result, nil }
@@ -87,10 +84,10 @@ func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gat
 		result.detail = route.Denial
 		return deny("route_permission")
 	}
-	if q == "" {
+	if q.Preferred == "" {
 		return deny("quality_unspecified")
 	}
-	if ok, _ := rules.MeetsQualityFloor(q, route.MinQuality); !ok {
+	if ok, _ := rules.MeetsQualityFloor(q.Preferred, q.Minimum); planning && !ok {
 		return deny("below_min_quality")
 	}
 	result.blocked = false
@@ -104,7 +101,7 @@ func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gat
 			return deny("intent_not_active_on")
 		}
 	}
-	result.upgradeAllowed = manual && grant.ExplicitUpgrade != "" || !manual && cfg.QualityUpgrade == rules.UpgradeAuto
+	result.upgradeAllowed = manual && grant.ExplicitUpgrade != "" || !manual && q.Upgrade == rules.UpgradeAuto && cfg.QualityUpgrade == rules.UpgradeAuto
 	coord := in.coord
 	if reason, err := r.blockedByRegistry(ctx, auth.title, coord); err != nil || reason != "" {
 		result.skip = reason
@@ -145,7 +142,7 @@ func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gat
 	if err != nil {
 		return result, err
 	}
-	upgrade := in.expectedUpgrade != nil
+	upgrade := !planning && in.job.UpgradeFrom != nil
 	if planning {
 		upgrade = result.upgradeAllowed && (manual || local)
 	}
@@ -153,11 +150,14 @@ func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gat
 		if !local {
 			return deny("local_missing")
 		}
-		if !manual && cfg.QualityUpgrade != rules.UpgradeAuto {
+		if !manual && !result.upgradeAllowed {
 			return deny("upgrade_disabled")
 		}
-		result.upgrade, result.localQuality, result.skip, err = r.upgradeSource(ctx, auth.title, coord, q)
-		if err == nil && result.skip == "" && (result.upgrade == nil || !planning && *result.upgrade != *in.expectedUpgrade) {
+		if planning {
+			result.quality.Require(q.Preferred)
+		}
+		result.upgrade, result.localQuality, result.skip, err = r.upgradeSource(ctx, auth.title, coord, q.Preferred)
+		if err == nil && result.skip == "" && (result.upgrade == nil || !planning && *result.upgrade != *in.job.UpgradeFrom) {
 			return deny("upgrade_source_changed")
 		}
 		return result, err
@@ -192,7 +192,7 @@ func (r *Runner) authorize(ctx context.Context, expected registry.DownloadJob) (
 	if job.Season == nil || job.Episode == nil {
 		return denied, ErrUnsupported
 	}
-	in := gateInput{coord: coordinate{*job.Season, *job.Episode}, target: job.TargetQuality, expectedUpgrade: job.UpgradeFrom}
+	in := gateInput{coord: coordinate{*job.Season, *job.Episode}, job: &job}
 	grant := AuthGrant{Kind: job.Authorization}
 	if job.Authorization == registry.JobAuthorizationIntent {
 		grant.IntentID, grant.IntentRevision = *job.IntentID, *job.IntentRevision
@@ -232,7 +232,7 @@ func (r *Runner) authorize(ctx context.Context, expected registry.DownloadJob) (
 		}
 		return denied, fmt.Errorf("%w: %s", cause, gate.skip)
 	}
-	auth.localQuality = gate.localQuality
+	auth.localQuality, auth.quality = gate.localQuality, gate.quality
 	caps := r.cfg.Adapter.Capabilities()
 	if !caps.Submit || !caps.Inspect || !caps.ListFiles {
 		return denied, fmt.Errorf("%w: adapter lacks required capabilities", ErrUnsupported)
@@ -245,6 +245,9 @@ func deniedGrant(err error) bool {
 }
 
 func (r *Runner) authorizationFailure(ctx context.Context, job registry.DownloadJob, err error) (registry.DownloadJob, string, error) {
+	if errors.Is(err, errQualityChanged) || errors.Is(err, errQualityUnknown) {
+		return r.holdQuality(ctx, job, err)
+	}
 	if !deniedGrant(err) {
 		return job, "authorization", err
 	}

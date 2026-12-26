@@ -101,7 +101,6 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 			report.Errors = append(report.Errors, err.Error())
 			continue
 		}
-		decision := auth.decision
 		if title.MediaType != "tv" {
 			report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Scope: intent.Scope, Reason: "unsupported_media_type", Detail: "BT plans require TV episodes"})
 			continue
@@ -118,9 +117,9 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 			if key.Season == 0 {
 				detail = "season_required"
 			}
-			if !cfg.Auto || !decision.Download {
+			if !cfg.Auto || !auth.decision.Download {
 				reason = "route_permission"
-				detail = decision.Denial
+				detail = auth.decision.Denial
 			}
 			report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Season: key.Season, Episode: key.Episode, Scope: intent.Scope, Reason: reason, Detail: detail})
 		}
@@ -140,18 +139,18 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 			}
 			key := jobCoordinateKey(candidate)
 			_, exists := active[key]
-			gate, err := r.evaluateGate(ctx, auth, gateInput{coord: coord, target: selected.TargetQuality, intent: &selected, episode: &episode, now: now, active: exists})
+			gate, err := r.evaluateGate(ctx, auth, gateInput{coord: coord, intent: &selected, episode: &episode, now: now, active: exists})
 			if err != nil {
 				report.Errors = append(report.Errors, err.Error())
 				continue
 			}
-			quality := gate.quality
+			quality := gate.quality.Preferred
 			group := seasonKey{title.TMDBID, coord.season}
 			evidence := trace.Episode{Episode: coord.episode, Authorization: "intent", IntentID: &selected.ID, IntentRevision: &selected.Revision,
-				TargetQuality: quality, MinQuality: decision.MinQuality, QualityUpgrade: string(cfg.QualityUpgrade),
+				TargetQuality: quality, MinQuality: gate.quality.Minimum, QualityUpgrade: string(gate.quality.Upgrade),
 				UpgradeAllowed: gate.upgradeAllowed}
 			skip := func(reason, detail string) {
-				report.Skipped = append(report.Skipped, PlanSkip{TMDBID: title.TMDBID, Season: coord.season, Episode: coord.episode, Scope: selected.Scope, Reason: reason, Detail: detail, TargetQuality: quality, LocalQuality: evidence.LocalQuality})
+				report.Skipped = append(report.Skipped, PlanSkip{TMDBID: title.TMDBID, Season: coord.season, Episode: coord.episode, Scope: selected.Scope, Reason: reason, Detail: detail, TargetQuality: quality, MinQuality: gate.quality.Minimum, LocalQuality: evidence.LocalQuality})
 				if reason != "active_job" {
 					evidence.Outcome, evidence.Reason = "not_searched", reason
 					plans[group] = append(plans[group], evidence)
@@ -175,7 +174,8 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 				continue
 			}
 			missing := gate.missing
-			candidate.TargetQuality, candidate.UpgradeFrom = quality, gate.upgrade
+			snapshotQuality(&candidate, gate.quality)
+			candidate.UpgradeFrom = gate.upgrade
 			capacity, err := r.cfg.Capacity.Check(ctx, r.cfg.MediaRoot, CapacityPolicy{RequiredFreeBytes: cfg.RequiredFreeBytes(0)})
 			if err != nil {
 				report.Errors = append(report.Errors, err.Error())
@@ -191,7 +191,7 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 				skip("intent_changed", "")
 				continue
 			}
-			candidate.Route = r.snapshot(decision)
+			candidate.Route = r.snapshot(auth.decision)
 			job, err := r.cfg.Store.CreateJob(ctx, candidate)
 			if errors.Is(err, store.ErrExists) {
 				skip("active_job", "")

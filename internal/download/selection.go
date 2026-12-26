@@ -266,7 +266,7 @@ func (r *Runner) confirmSelected(ctx context.Context, job registry.DownloadJob, 
 	}
 	reason := selectionReason(err)
 	if t != nil && errors.Is(err, unowned) && !t.submitted() {
-		return r.rejectFile(ctx, job, attempt, "", reason, true)
+		return r.rejectFile(ctx, job, attempt, registry.DownloadAttemptEpisode{}, reason, true)
 	}
 	// Only a proven stopped, never-started add can be abandoned. A lost
 	// start reply or a manual pause needs reconciliation, not a second add.
@@ -274,7 +274,7 @@ func (r *Runner) confirmSelected(ctx context.Context, job registry.DownloadJob, 
 		(errors.Is(err, invalidSelection) || errors.Is(err, changedSelection) || errors.Is(err, unconfirmed) || errors.Is(err, selectionError("file_selection_unavailable"))) {
 		observed, inspectErr := t.inspect(ctx)
 		if inspectErr == nil && torrentStopped(observed.State) {
-			return r.rejectFile(ctx, job, attempt, "", reason, true)
+			return r.rejectFile(ctx, job, attempt, registry.DownloadAttemptEpisode{}, reason, true)
 		}
 	}
 	out, waitErr := r.wait(ctx, job, reason, "file selection could not be confirmed", r.now().Add(r.policyConfig().PollInterval))
@@ -382,8 +382,11 @@ func (r *Runner) retrySelections(ctx context.Context) []string {
 	return failures
 }
 
-func (r *Runner) rejectFile(ctx context.Context, job registry.DownloadJob, a registry.DownloadAttempt, measured, reason string, retry bool) (registry.DownloadJob, string, error) {
-	transition := registry.JobTransition{RejectedAttempt: a.ID, MeasuredQuality: measured, ErrorClass: reason, ErrorDetail: "candidate file rejected"}
+func (r *Runner) rejectFile(ctx context.Context, job registry.DownloadJob, a registry.DownloadAttempt, ledger registry.DownloadAttemptEpisode, reason string, retry bool) (registry.DownloadJob, string, error) {
+	transition := registry.JobTransition{
+		RejectedAttempt: a.ID, MeasuredQuality: ledger.MeasuredQuality, MeasuredWidth: ledger.MeasuredWidth, MeasuredHeight: ledger.MeasuredHeight,
+		ErrorClass: reason, ErrorDetail: "candidate file rejected",
+	}
 	next := registry.JobFailed
 	if retry && job.AttemptNo < r.policyConfig().MaxAttempts {
 		next = registry.JobWaiting

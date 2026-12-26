@@ -66,14 +66,15 @@ func runRulesApply(cmd *cobra.Command, opts *rulesApplyOptions) error {
 	}
 
 	report := rulesApplyReport{
-		OK:      true,
-		DryRun:  !apply,
-		Applied: false,
-		File:    plan.File,
-		Dir:     plan.Dir,
-		Exists:  plan.Exists,
-		Changed: plan.Changed,
-		Diff:    plan.Diff,
+		OK:             true,
+		DryRun:         !apply,
+		Applied:        false,
+		File:           plan.File,
+		Dir:            plan.Dir,
+		Exists:         plan.Exists,
+		Changed:        plan.Changed,
+		Diff:           plan.Diff,
+		QualityChanges: plan.QualityChanges,
 
 		CurrentSHA256:   plan.CurrentSHA256,
 		CandidateSHA256: plan.CandidateSHA256,
@@ -162,21 +163,22 @@ func runRulesApply(cmd *cobra.Command, opts *rulesApplyOptions) error {
 
 // rulesApplyReport is the --json document of "rk rules apply".
 type rulesApplyReport struct {
-	OK          bool          `json:"ok"`
-	DryRun      bool          `json:"dry_run"`
-	Applied     bool          `json:"applied"`
-	File        string        `json:"file"`
-	Dir         string        `json:"dir"`
-	Exists      bool          `json:"exists"`
-	Changed     bool          `json:"changed"`
-	Errors      int           `json:"errors"`
-	Warnings    int           `json:"warnings"`
-	Issues      []rules.Issue `json:"issues,omitempty"`
-	Diff        string        `json:"diff,omitempty"`
-	Backup      string        `json:"backup,omitempty"`
-	PreviousSHA string        `json:"previous_sha256,omitempty"`
-	WrittenSHA  string        `json:"written_sha256,omitempty"`
-	History     string        `json:"history,omitempty"`
+	OK             bool                  `json:"ok"`
+	DryRun         bool                  `json:"dry_run"`
+	Applied        bool                  `json:"applied"`
+	File           string                `json:"file"`
+	Dir            string                `json:"dir"`
+	Exists         bool                  `json:"exists"`
+	Changed        bool                  `json:"changed"`
+	Errors         int                   `json:"errors"`
+	Warnings       int                   `json:"warnings"`
+	Issues         []rules.Issue         `json:"issues,omitempty"`
+	QualityChanges []rules.QualityChange `json:"quality_changes,omitempty"`
+	Diff           string                `json:"diff,omitempty"`
+	Backup         string                `json:"backup,omitempty"`
+	PreviousSHA    string                `json:"previous_sha256,omitempty"`
+	WrittenSHA     string                `json:"written_sha256,omitempty"`
+	History        string                `json:"history,omitempty"`
 	// CurrentSHA256/CandidateSHA256 let a caller detect a stale base without a
 	// second command; CommitPlan refuses when the base moved.
 	CurrentSHA256   string `json:"current_sha256,omitempty"`
@@ -191,6 +193,9 @@ func printApplyReport(cmd *cobra.Command, report rulesApplyReport) {
 	out := cmd.OutOrStdout()
 	if report.Diff != "" {
 		fmt.Fprint(out, report.Diff)
+	}
+	for _, example := range report.QualityChanges {
+		fmt.Fprintf(out, "routing[%d] %d x %d accepted %t -> %t\n", example.RuleIndex, example.Width, example.Height, example.Before, example.After)
 	}
 	for _, issue := range report.Issues {
 		fmt.Fprintln(cmd.ErrOrStderr(), issue.String())

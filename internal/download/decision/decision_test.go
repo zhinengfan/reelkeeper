@@ -165,14 +165,14 @@ func TestRedactBeforeAppendAndAgainOnRead(t *testing.T) {
 			QualityUpgrade: "magnet:" + canary, Outcome: "failed", Reason: "private error " + canary}},
 		Queries: []decision.Query{{Source: "https://" + canary + ".example", Text: "星河\n" + canary, Status: "token=" + canary}},
 		Candidates: []decision.Candidate{{ID: canary, Title: "magnet:?xt=urn:btih:" + canary, Indexer: `C:\` + canary,
-			Quality: canary, Reason: "APIkey " + canary, Reasons: map[int]string{12: "passkey=" + canary}}},
+			Quality: canary, FileQualities: map[int]string{12: canary, 55: canary}, Reason: "APIkey " + canary, Reasons: map[int]string{12: "passkey=" + canary}}},
 	}
 	record(t, s, round)
 	rows, err := s.EventsSince(ctx, 0, 0)
 	if err != nil || len(rows) != 1 || strings.Contains(*rows[0].Payload, canary) {
 		t.Fatalf("stored private data: %+v, %v", rows, err)
 	}
-	if !strings.Contains(round.Candidates[0].Reasons[12], canary) || round.Candidates[0].ID != canary {
+	if !strings.Contains(round.Candidates[0].Reasons[12], canary) || round.Candidates[0].ID != canary || round.Candidates[0].FileQualities[12] != canary || len(round.Candidates[0].FileQualities) != 2 {
 		t.Fatal("recording modified the runner's input")
 	}
 	if err := s.AppendEvent(ctx, *rows[0].Topic, map[string]any{

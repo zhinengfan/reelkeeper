@@ -158,13 +158,17 @@ func TestUpgradeRejectsLowerMeasuredQualityEvenWithoutFloor(t *testing.T) {
 	if f.policy.DownloadConfig().Verify.EnforceQualityFloor {
 		t.Fatal("test requires the ordinary quality gate disabled")
 	}
-	// The first download was advertised and named as 1080p, but measured
+	// The first download was advertised as 1080p, but measured
 	// 720p. A genuine improvement to 1080p still misses the new 2160p goal.
 	f.verifier.verification.Width, f.verifier.verification.Height = 1280, 720
 	f.plan(t)
 	f.runUntil(t, f.runner(t), registry.JobCompleted, 10)
-	if got := upgradeLedger(t, f, 1); got.MeasuredQuality != "720p" {
+	path := strings.Replace(f.finalPath, ".1080p.", ".720p.", 1)
+	if got := upgradeLedger(t, f, 1); got.MeasuredQuality != "720p" || got.LibraryPath == nil || *got.LibraryPath != path {
 		t.Fatalf("original ledger = %+v", got)
+	}
+	if _, err := os.Stat(f.finalPath); !os.IsNotExist(err) {
+		t.Fatal("published under the advertised label")
 	}
 	startManagedUpgrade(t, f)
 	f.verifier.verification.Width, f.verifier.verification.Height = 1920, 1080
@@ -172,7 +176,7 @@ func TestUpgradeRejectsLowerMeasuredQualityEvenWithoutFloor(t *testing.T) {
 	if got := upgradeLedger(t, f, 2); got.State != registry.AttemptEpisodeRejected || got.MeasuredQuality != "1080p" {
 		t.Fatalf("rejected upgrade = %+v", got)
 	}
-	if upgradeLedger(t, f, 1).State != registry.AttemptEpisodeRegistered || upgradeBytes(t, f.finalPath) != upgradeBytes(t, f.sourcePath) {
+	if upgradeLedger(t, f, 1).State != registry.AttemptEpisodeRegistered || upgradeBytes(t, path) != upgradeBytes(t, f.sourcePath) {
 		t.Fatal("verification failure disturbed the original")
 	}
 }

@@ -46,7 +46,11 @@ func (s *Store) UnresolvedSubmissions(ctx context.Context, closedOnly bool) ([]i
 	if closedOnly {
 		query += " AND j.state IN ('failed','canceled')"
 	}
-	rows, err := s.db.QueryContext(ctx, query+" ORDER BY a.rechecks, a.id")
+	order := " ORDER BY a.rechecks,a.id"
+	if s.legacyDownload {
+		order = " ORDER BY a.id"
+	}
+	rows, err := s.db.QueryContext(ctx, query+order)
 	if err != nil {
 		return nil, err
 	}

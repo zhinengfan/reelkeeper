@@ -712,11 +712,12 @@ type MatchWeights struct {
 
 // RoutingRule selects source order and quality for titles matching When.
 type RoutingRule struct {
-	When          RouteCondition `yaml:"when"`
-	Prefer        []string       `yaml:"prefer"`         // Source kinds in priority order: cms, pan, bt.
-	MinQuality    string         `yaml:"min_quality"`    // e.g. 1080p; empty = no floor.
-	Action        string         `yaml:"action"`         // e.g. "download"; empty = stream.
-	TargetQuality string         `yaml:"target_quality"` // Desired quality when Action is "download".
+	When             RouteCondition `yaml:"when"`
+	Prefer           []string       `yaml:"prefer"`            // Source kinds in priority order: cms, pan, bt.
+	MinQuality       string         `yaml:"min_quality"`       // e.g. 1080p; empty = no floor.
+	Action           string         `yaml:"action"`            // e.g. "download"; empty = stream.
+	TargetQuality    string         `yaml:"target_quality"`    // Legacy target with resolution tolerance.
+	PreferredQuality string         `yaml:"preferred_quality"` // Preference paired with min_quality.
 }
 
 // RouteCondition is the predicate of a RoutingRule. An absent field means

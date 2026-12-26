@@ -11,6 +11,7 @@ import (
 
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
+	"github.com/zhinengfan/reelkeeper/internal/mediaprobe"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/store"
@@ -74,6 +75,20 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 	if err != nil {
 		return r.failStep(ctx, job, "episode_metadata", err.Error())
 	}
+	if _, known := rules.QualityRank(candidate.Quality); !known {
+		capacity, err := r.checkCapacity(ctx, authorization.config, selected.Size)
+		if err != nil {
+			return job, "capacity", err
+		}
+		if !capacity.Sufficient {
+			return r.waitForCandidateCapacity(ctx, job, authorization.config, selected.Size, capacity)
+		}
+		if checker, ok := r.cfg.Verifier.(interface{ CheckTools(context.Context) error }); ok {
+			if err := checker.CheckTools(ctx); err != nil {
+				return r.waitForVerifier(ctx, job, authorization.config)
+			}
+		}
+	}
 	stageDir := filepath.Join(r.cfg.StagingDir, fmt.Sprintf("job-%d-attempt-%d", job.ID, attempt.ID))
 	if err := os.MkdirAll(stageDir, 0o700); err != nil {
 		return job, "staging", err
@@ -110,15 +125,33 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 	if err != nil {
 		return r.failStep(ctx, job, "staging", err.Error())
 	}
+	if ledger.SHA256 != nil && !strings.EqualFold(*ledger.SHA256, digest) {
+		return r.failStep(ctx, job, "staging", "retained staging file changed")
+	}
 	if err := r.hook(ctx, "staging", map[string]any{"job_id": job.ID, "attempt_id": attempt.ID, "path": stagePath, "dev": dev, "ino": ino, "sha256": digest}); err != nil {
 		return job, "staging", err
 	}
-	policy := verifyPolicy(authorization.config.Verify, job, episode, digest)
+	policy := verifyPolicy(authorization.config.Verify, authorization.quality, episode, selected.Size, digest)
 	verification, err := r.cfg.Verifier.Verify(ctx, stagePath, policy)
 	if err == nil {
 		err = ValidateVerification(verification, policy)
 	}
 	ledger.MeasuredQuality = measuredQuality(verification)
+	ledger.MeasuredWidth, ledger.MeasuredHeight = max(0, verification.Width), max(0, verification.Height)
+	if mediaprobe.ClassOf(err) == mediaprobe.ClassInvalidDimensions || errors.Is(err, errQualityUnknown) || err == nil && ledger.MeasuredQuality == "" {
+		err = errQualityUnknown
+	}
+	if errors.Is(err, errBelowQuality) && (!authorization.quality.Legacy || authorization.quality.Minimum != job.MinQuality) &&
+		verification.Width >= job.MinWidth && verification.Height >= job.MinHeight {
+		err = errQualityChanged
+	}
+	if errors.Is(err, errQualityUnknown) || errors.Is(err, errQualityChanged) {
+		ledger.SHA256 = stringPtr(digest)
+		if saveErr := r.cfg.Store.UpsertAttemptEpisode(ctx, ledger); saveErr != nil {
+			return job, "ledger", saveErr
+		}
+		return r.holdQuality(ctx, job, err)
+	}
 	if job.UpgradeFrom != nil && err == nil {
 		old, oldKnown := rules.QualityRank(authorization.localQuality)
 		measured, known := rules.QualityRank(ledger.MeasuredQuality)
@@ -131,12 +164,11 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 		if removeErr := removeExactFile(stagePath, dev, ino, selected.Size, digest); removeErr != nil {
 			return r.failStep(ctx, job, "staging_cleanup", removeErr.Error())
 		}
-		if reason := verificationRejection(verification, err, digest); reason != "" && (candidate.Manifest || job.UpgradeFrom != nil) {
-			return r.rejectFile(ctx, job, attempt, ledger.MeasuredQuality, reason, candidate.Manifest)
-		}
 		if toolUnavailable(err) {
-			out, err := r.wait(ctx, job, "verifier_unavailable", "ffmpeg or ffprobe unavailable", r.now().Add(authorization.config.PollInterval))
-			return out, "verifier_unavailable", err
+			return r.waitForVerifier(ctx, job, authorization.config)
+		}
+		if reason := verificationRejection(verification, err, digest); reason != "" && (candidate.Manifest || job.UpgradeFrom != nil) {
+			return r.rejectFile(ctx, job, attempt, ledger, reason, candidate.Manifest)
 		}
 		return r.failStep(ctx, job, "verification", err.Error())
 	}
@@ -149,15 +181,22 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 	return out, "ingesting", err
 }
 
-func verifyPolicy(cfg rules.DownloadVerifyRules, job registry.DownloadJob, episode registry.Episode, digest string) VerifyPolicy {
+func (r *Runner) waitForVerifier(ctx context.Context, job registry.DownloadJob, cfg rules.DownloadRules) (registry.DownloadJob, string, error) {
+	out, err := r.wait(ctx, job, "verifier_unavailable", "ffmpeg or ffprobe unavailable", r.now().Add(cfg.PollInterval))
+	return out, "verifier_unavailable", err
+}
+
+func verifyPolicy(cfg rules.DownloadVerifyRules, quality rules.QualityPolicy, episode registry.Episode, size int64, digest string) VerifyPolicy {
 	expected := time.Duration(0)
 	if episode.RuntimeMinutes != nil && *episode.RuntimeMinutes > 0 {
 		expected = time.Duration(*episode.RuntimeMinutes) * time.Minute
 	}
 	return VerifyPolicy{
-		Probe: cfg.Probe, Decode: cfg.Decode, Hash: cfg.Hash,
-		EnforceQualityFloor: cfg.EnforceQualityFloor, MinWidth: cfg.MinWidth, MinHeight: cfg.MinHeight,
-		ResolutionTolerance: cfg.ResolutionTolerance, TargetQuality: job.TargetQuality,
+		floorResolved: true,
+		Probe:         cfg.Probe, Decode: cfg.Decode, Hash: cfg.Hash,
+		EnforceQualityFloor: cfg.EnforceQualityFloor, MinWidth: quality.MinWidth, MinHeight: quality.MinHeight,
+		ResolutionTolerance: cfg.ResolutionTolerance, TargetQuality: quality.Preferred,
+		MinQuality: quality.Minimum, ExpectedBytes: size,
 		MinDuration: cfg.MinDuration, ExpectedDuration: expected,
 		DurationTolerance: cfg.TMDBDurationTolerance, ExpectedSHA256: digest,
 	}
@@ -230,7 +269,7 @@ func (r *Runner) prepareIngest(ctx context.Context, job registry.DownloadJob, at
 	if err := verifyFileEvidence(stagePath, dev, ino, *ledger.Bytes, *ledger.SHA256); err != nil {
 		return r.failStep(ctx, job, "staging", err.Error())
 	}
-	finalPath, err := r.cfg.Library.ExpectedPath(title, *job.Season, *job.Episode, job.TargetQuality, filepath.Ext(*ledger.SourceRelPath))
+	finalPath, err := r.cfg.Library.ExpectedPath(title, *job.Season, *job.Episode, ledger.MeasuredQuality, filepath.Ext(*ledger.SourceRelPath))
 	if err != nil {
 		return r.failStep(ctx, job, "final_path", err.Error())
 	}

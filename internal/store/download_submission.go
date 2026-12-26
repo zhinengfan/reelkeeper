@@ -302,12 +302,7 @@ WHERE id = ? AND submission_state = ? AND submit_count = ?`,
 
 // ListAttempts returns one job's attempt history newest generation first.
 func (s *Store) ListAttempts(ctx context.Context, jobID int64) ([]registry.DownloadAttempt, error) {
-	rows, err := s.db.QueryContext(ctx, `
-SELECT id, job_id, generation, candidate_snapshot, prowlarr_guid, payload_ref,
-       payload_sha256, downloader_kind, downloader_instance_id, external_id,
-       external_state, save_path, tags, category, submission_state, submitted_at,
-       submit_count, last_seen_at, stall_since, last_downloaded, failure_class, created_at, updated_at, rechecks
-FROM download_attempt WHERE job_id = ? ORDER BY generation DESC`, jobID)
+	rows, err := s.db.QueryContext(ctx, selectAttempt+s.recheckColumn()+` FROM download_attempt WHERE job_id = ? ORDER BY generation DESC`, jobID)
 	if err != nil {
 		return nil, fmt.Errorf("list attempts job=%d: %w", jobID, err)
 	}

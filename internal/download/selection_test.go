@@ -112,7 +112,7 @@ func packFixture(t *testing.T) (*fixture, *selectAdapter) {
 	return f, a
 }
 
-func (s *selectAdapter) addPack(t *testing.T, f *fixture, key string, first, last int) string {
+func (s *selectAdapter) addPack(t *testing.T, f *fixture, key string, first, last int, qualities ...string) string {
 	t.Helper()
 	root := "Test Show S01 " + key
 	if err := os.MkdirAll(filepath.Join(f.savePath, root), 0755); err != nil {
@@ -127,6 +127,9 @@ func (s *selectAdapter) addPack(t *testing.T, f *fixture, key string, first, las
 			t.Fatal(err)
 		}
 		name := fmt.Sprintf("Test Show S01E%02d.mkv", ep)
+		if n := ep - first; n < len(qualities) && qualities[n] != "" {
+			name = fmt.Sprintf("Test Show S01E%02d.%s.mkv", ep, qualities[n])
+		}
 		rel := root + "/" + name
 		data := []byte("synthetic-" + key + "-" + name)
 		if err := os.WriteFile(filepath.Join(f.savePath, rel), data, 0644); err != nil {

@@ -233,6 +233,7 @@ func (e *Engine) RouteFor(title *registry.Title, favorited bool, mode RouteMode)
 			decision.Action = ActionStream
 		}
 		decision.TargetQuality = rule.TargetQuality
+		decision.PreferredQuality = rule.PreferredQuality
 		decision.RuleIndex = i
 		if mode == RouteFavorite && rule.Grant != "follow_favorite" {
 			decision.Action = ActionStream
@@ -371,7 +372,7 @@ func loadState(dir string) (*engineState, []string, error) {
 
 	var warnings []string
 	for i, rule := range set.Routing {
-		if err := rule.validatePurpose(); err != nil {
+		if err := errors.Join(rule.validatePurpose(), rule.validateQuality()); err != nil {
 			return nil, nil, fmt.Errorf("routing[%d]: %w", i, err)
 		}
 		if unknown := rule.When.UnknownFields(); len(unknown) > 0 {

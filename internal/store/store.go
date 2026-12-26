@@ -25,9 +25,10 @@ import (
 
 // Store is a handle on one registry database.
 type Store struct {
-	db        *sql.DB
-	path      string
-	favorites favoriteSession
+	db             *sql.DB
+	path           string
+	favorites      favoriteSession
+	legacyDownload bool
 }
 
 // pragmas are applied to the connection Open uses, one statement at a time.
@@ -80,11 +81,12 @@ func OpenExisting(ctx context.Context, path string) (*Store, error) {
 	if err != nil {
 		return nil, err
 	}
-	if err := CheckSchema(ctx, db); err != nil {
+	version, err := checkedSchemaVersion(ctx, db)
+	if err != nil {
 		_ = db.Close()
 		return nil, fmt.Errorf("open existing registry %q: %w", path, err)
 	}
-	return &Store{db: db, path: path}, nil
+	return &Store{db: db, path: path, legacyDownload: version < 4}, nil
 }
 
 // Close closes the underlying database handle.
@@ -122,14 +124,19 @@ var downloadV2 = []string{
 
 // CheckSchema verifies the registry format on callers' auxiliary connections.
 func CheckSchema(ctx context.Context, db *sql.DB) error {
+	_, err := checkedSchemaVersion(ctx, db)
+	return err
+}
+
+func checkedSchemaVersion(ctx context.Context, db *sql.DB) (int, error) {
 	var version int
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return err
+		return 0, err
 	}
 	if version < 2 || version > registrySchemaVersion {
-		return ErrSchemaIncompatible
+		return 0, ErrSchemaIncompatible
 	}
-	return nil
+	return version, nil
 }
 
 func (s *Store) openSchema(ctx context.Context) error {
@@ -193,6 +200,9 @@ func (s *Store) openSchema(ctx context.Context) error {
 		}
 		if err := migrateFavorites(ctx, tx); err != nil {
 			return fmt.Errorf("upgrade favorites: %w", err)
+		}
+		if err := migrateQualityV4(ctx, tx); err != nil {
+			return fmt.Errorf("upgrade download quality: %w", err)
 		}
 		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", registrySchemaVersion))
 		return err

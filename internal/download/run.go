@@ -371,7 +371,7 @@ func (r *Runner) Cancel(ctx context.Context, jobID, expectedVersion int64) (regi
 	return job, nil
 }
 
-// Before PrepareIngest the verified episode ledger owns the staging evidence.
+// Before PrepareIngest the ledger owns verified and held staging evidence.
 // Clean it before recording cancellation so a restarted runner can retry the
 // operation without leaving a staged file attached to a terminal job.
 func (r *Runner) removeUnpreparedStaging(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt) error {
@@ -382,7 +382,7 @@ func (r *Runner) removeUnpreparedStaging(ctx context.Context, job registry.Downl
 	if err != nil {
 		return err
 	}
-	if ledger.State != registry.AttemptEpisodeVerified || ledger.SourceRelPath == nil || ledger.Bytes == nil || ledger.SHA256 == nil {
+	if (ledger.State != registry.AttemptEpisodeVerified && ledger.State != registry.AttemptEpisodePlanned) || ledger.SourceRelPath == nil || ledger.Bytes == nil || ledger.SHA256 == nil {
 		return nil
 	}
 	rel := filepath.Join(fmt.Sprintf("job-%d-attempt-%d", job.ID, attempt.ID), filepath.Base(*ledger.SourceRelPath))

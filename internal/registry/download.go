@@ -106,6 +106,8 @@ func ValidJobTransition(from, to JobState) bool {
 type JobTransition struct {
 	RejectedAttempt int64
 	MeasuredQuality string
+	MeasuredWidth   int
+	MeasuredHeight  int
 	ResumeState     JobState
 	WaitReason      string
 	NextAttemptAt   *int64
@@ -138,7 +140,8 @@ func (j DownloadJob) ValidGrant() bool {
 	return false
 }
 
-// DownloadJob is one bounded attempt to land one episode at one target quality.
+// DownloadJob records the quality policy chosen for one episode. TargetQuality
+// is the preference. MinWidth and MinHeight include the effective probe floor.
 // Historical terminal rows remain so a new generation is never mistaken for an
 // overwrite.
 type DownloadJob struct {
@@ -165,6 +168,13 @@ type DownloadJob struct {
 	CreatedAt      int64            `db:"created_at"`
 	UpdatedAt      int64            `db:"updated_at"`
 	FinishedAt     *int64           `db:"finished_at"`
+
+	MinQuality      string `db:"min_quality"`
+	QualityUpgrade  string `db:"quality_upgrade"`
+	QualityRevision string `db:"quality_revision"`
+	MinWidth        int    `db:"min_width"`
+	MinHeight       int    `db:"min_height"`
+	LegacyQuality   bool   `db:"legacy_quality"`
 }
 
 // ValidDownloadJob checks the coordinate shape and enumerated values before a
@@ -348,6 +358,8 @@ type DownloadAttemptEpisode struct {
 	Episode         int     `db:"episode"`
 	State           string  `db:"state"`
 	MeasuredQuality string  `db:"measured_quality"`
+	MeasuredWidth   int     `db:"measured_width"`
+	MeasuredHeight  int     `db:"measured_height"`
 	SourceFileIndex *int    `db:"source_file_index"`
 	SourceRelPath   *string `db:"source_rel_path"`
 	LibraryPath     *string `db:"library_path"`

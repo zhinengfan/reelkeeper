@@ -9,6 +9,7 @@ import (
 	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
 )
 
 // CreateSaveIntent accepts only a manual "on". Only the favorite sync
@@ -16,6 +17,11 @@ import (
 func (s *Store) CreateSaveIntent(ctx context.Context, intent registry.LocalSaveIntent) (registry.LocalSaveIntent, error) {
 	if !registry.SaveModeEnabled(intent.Mode) {
 		return registry.LocalSaveIntent{}, ErrSaveModeUnsupported
+	}
+	if intent.MinQuality != "" {
+		if err := rules.ValidateQuality(intent.TargetQuality, intent.MinQuality); err != nil {
+			return registry.LocalSaveIntent{}, err
+		}
 	}
 	return s.createManualDecision(ctx, intent)
 }

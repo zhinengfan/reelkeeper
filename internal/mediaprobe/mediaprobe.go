@@ -164,6 +164,15 @@ func New(opts Options) (*Verifier, error) {
 	}, nil
 }
 
+// CheckTools checks both executables before a caller stages an unlabelled file.
+func (v *Verifier) CheckTools(ctx context.Context) error {
+	if _, err := v.resolveTool(ctx, v.ffprobePath, ""); err != nil {
+		return err
+	}
+	_, err := v.resolveTool(ctx, v.ffmpegPath, "")
+	return err
+}
+
 // Verify inspects one local candidate.
 //
 // On success it returns a Complete Verification and nil error. On failure it

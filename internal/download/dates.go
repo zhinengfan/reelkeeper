@@ -35,7 +35,7 @@ func (r *Runner) planEpisodes(ctx context.Context, now time.Time, auth jobAuthor
 		if !ok || selected.ID != intent.ID {
 			continue
 		}
-		gate, err := r.evaluateGate(ctx, auth, gateInput{coord: coordinate{row.Season, row.Episode}, now: now, target: intent.TargetQuality, intent: &selected, episode: &row})
+		gate, err := r.evaluateGate(ctx, auth, gateInput{coord: coordinate{row.Season, row.Episode}, now: now, intent: &selected, episode: &row})
 		if err != nil {
 			return nil, err
 		}

@@ -22,6 +22,7 @@ type ManualEpisode struct {
 	Season        int               `json:"season"`
 	Episode       int               `json:"episode"`
 	TargetQuality string            `json:"target_quality"`
+	MinQuality    string            `json:"min_quality"`
 	Titles        []string          `json:"trusted_titles,omitempty"`
 	AliasSources  map[string]string `json:"alias_sources,omitempty"`
 }
@@ -145,23 +146,26 @@ func (r *Runner) planManual(ctx context.Context, now time.Time, req ManualReques
 		if err != nil {
 			return batch, err
 		}
-		quality := gate.quality
+		quality := gate.quality.Preferred
 		blocked = gate.blocked
-		item := ManualPlan{ManualEpisode: ManualEpisode{TMDBID: req.TMDBID, Season: req.Season, Episode: ep, TargetQuality: quality, Titles: titles, AliasSources: sources}, LocalQuality: gate.localQuality, SkipReason: gate.skip}
+		item := ManualPlan{ManualEpisode: ManualEpisode{TMDBID: req.TMDBID, Season: req.Season, Episode: ep, TargetQuality: quality, MinQuality: gate.quality.Minimum, Titles: titles, AliasSources: sources}, LocalQuality: gate.localQuality, SkipReason: gate.skip}
 		if item.SkipReason == "" {
 			job := registry.DownloadJob{
 				MediaType: "tv", TMDBID: req.TMDBID, Season: intPtr(req.Season), Episode: intPtr(ep),
-				TargetQuality: quality, UpgradeFrom: gate.upgrade, State: registry.JobRequested,
+				UpgradeFrom: gate.upgrade, State: registry.JobRequested,
 				Route: r.snapshot(route), Authorization: auth.grant.Kind, CreatedAt: now.Unix(), UpdatedAt: now.Unix(),
 			}
+			snapshotQuality(&job, gate.quality)
 			if err := r.manualEpisode(ctx, req, job, &item, active[ep]); err != nil {
 				return batch, err
 			}
 		}
 		if item.SkipReason != "" {
-			skipped = append(skipped, decision.Episode{Episode: ep, TargetQuality: quality, MinQuality: route.MinQuality, LocalQuality: item.LocalQuality, Authorization: "manual", QualityUpgrade: "manual", UpgradeAllowed: gate.upgradeAllowed, Outcome: "not_searched", Reason: item.SkipReason})
+			skipped = append(skipped, decision.Episode{Episode: ep, TargetQuality: quality, MinQuality: gate.quality.Minimum, LocalQuality: item.LocalQuality, Authorization: "manual", QualityUpgrade: "manual", UpgradeAllowed: gate.upgradeAllowed, Outcome: "not_searched", Reason: item.SkipReason})
 		} else if req.DryRun {
 			auth.localQuality = item.LocalQuality
+			auth.quality = auth.currentQuality(item.Job, nil)
+			item.MinQuality = auth.quality.Minimum
 			needs = append(needs, searchNeed{job: item.Job, auth: auth})
 			item.Job = registry.DownloadJob{}
 		}

@@ -47,16 +47,17 @@ type Query struct {
 }
 
 type Candidate struct {
-	ID        string         `json:"id"`
-	Title     string         `json:"title"`
-	Indexer   string         `json:"indexer,omitempty"`
-	Quality   string         `json:"quality,omitempty"`
-	Size      int64          `json:"size"`
-	Seeders   int            `json:"seeders"`
-	Confirmed []int          `json:"confirmed"` // null = manifest unknown
-	Selected  []int          `json:"selected"`
-	Reason    string         `json:"reason,omitempty"`
-	Reasons   map[int]string `json:"reasons,omitempty"`
+	ID            string         `json:"id"`
+	Title         string         `json:"title"`
+	Indexer       string         `json:"indexer,omitempty"`
+	Quality       string         `json:"quality,omitempty"`
+	Size          int64          `json:"size"`
+	Seeders       int            `json:"seeders"`
+	Confirmed     []int          `json:"confirmed"` // null = manifest unknown
+	Selected      []int          `json:"selected"`
+	Reason        string         `json:"reason,omitempty"`
+	Reasons       map[int]string `json:"reasons,omitempty"`
+	FileQualities map[int]string `json:"file_qualities,omitempty"` // empty label awaits a probe
 }
 
 // Queries that failed have no known result count, even if the input integer

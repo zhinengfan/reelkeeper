@@ -12,6 +12,12 @@ import (
 )
 
 func (r *Runner) ingestFailure(ctx context.Context, job registry.DownloadJob, ingest registry.LibraryIngest, err error) (registry.DownloadJob, string, error) {
+	if errors.Is(err, errQualityChanged) || errors.Is(err, errQualityUnknown) {
+		if ingest.State == registry.IngestPrepared {
+			return r.holdQuality(ctx, job, err)
+		}
+		return r.rollbackIngest(ctx, job, ingest)
+	}
 	if deniedGrant(err) || errors.Is(err, errUpgradeChanged) {
 		return r.rollbackIngest(ctx, job, ingest)
 	}

@@ -10,12 +10,14 @@ import (
 type Offer struct {
 	Key        string
 	Files      map[int]File
+	Priority   map[int]int
 	Managed    bool
 	Seeders    int
 	TotalFiles int
 }
 
-// Allocate greedily covers remaining needs. It never changes the caller's maps.
+// Allocate compares coverage only among each episode's best available files.
+// A package may win some episodes while a single wins another.
 func Allocate(needs []int, offers []Offer) map[int]string {
 	left := map[int]bool{}
 	for _, ep := range needs {
@@ -24,13 +26,19 @@ func Allocate(needs []int, offers []Offer) map[int]string {
 		}
 	}
 	unique := uniqueOffers(offers)
+	priority := make(map[int]int, len(left))
+	for _, o := range unique {
+		for ep := range o.Files {
+			priority[ep] = max(priority[ep], o.Priority[ep])
+		}
+	}
 	chosen := map[int]string{}
 	for len(left) > 0 {
 		var best choice
 		for _, offer := range unique {
 			c := choice{Offer: offer}
 			for ep := range left {
-				if f, ok := offer.Files[ep]; ok {
+				if f, ok := offer.Files[ep]; ok && offer.Priority[ep] == priority[ep] {
 					c.count++
 					c.bytes += f.Size
 				}
@@ -43,7 +51,7 @@ func Allocate(needs []int, offers []Offer) map[int]string {
 			break
 		}
 		for ep := range left {
-			if _, ok := best.Files[ep]; ok {
+			if _, ok := best.Files[ep]; ok && best.Priority[ep] == priority[ep] {
 				chosen[ep] = best.Key
 				delete(left, ep)
 			}

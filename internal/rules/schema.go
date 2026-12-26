@@ -212,13 +212,14 @@ func (r RuleSet) EffectiveWeights() MatchWeights {
 
 // RoutingRule selects source order and quality for titles matching When.
 type RoutingRule struct {
-	Purpose       string         `yaml:"purpose,omitempty"`
-	Grant         string         `yaml:"grant,omitempty"`
-	When          RouteCondition `yaml:"when"`
-	Prefer        []string       `yaml:"prefer"`
-	MinQuality    string         `yaml:"min_quality"`
-	Action        string         `yaml:"action"`
-	TargetQuality string         `yaml:"target_quality"`
+	Purpose          string         `yaml:"purpose,omitempty"`
+	Grant            string         `yaml:"grant,omitempty"`
+	When             RouteCondition `yaml:"when"`
+	Prefer           []string       `yaml:"prefer"`
+	MinQuality       string         `yaml:"min_quality"`
+	Action           string         `yaml:"action"`
+	TargetQuality    string         `yaml:"target_quality"`
+	PreferredQuality string         `yaml:"preferred_quality,omitempty"`
 }
 
 // RouteCondition is the predicate of a RoutingRule. Absent fields mean "don't
@@ -365,10 +366,11 @@ func (c Correction) EffectiveMediaType() string {
 // are deliberately separate: "wanted" and "allowed" are not the same fact, and
 // collapsing them is how a config typo becomes a real download.
 type RouteDecision struct {
-	Prefer        []string `json:"prefer"`
-	MinQuality    string   `json:"min_quality"`
-	Action        string   `json:"action"`
-	TargetQuality string   `json:"target_quality,omitempty"`
+	Prefer           []string `json:"prefer"`
+	MinQuality       string   `json:"min_quality"`
+	Action           string   `json:"action"`
+	TargetQuality    string   `json:"target_quality,omitempty"`
+	PreferredQuality string   `json:"preferred_quality,omitempty"`
 
 	// RuleIndex is the routing rule that decided this title; -1 means no rule
 	// matched (the default: stream only).

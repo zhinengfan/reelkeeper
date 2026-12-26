@@ -85,7 +85,8 @@ type Plan struct {
 	// Changed is false when the candidate is byte-identical to the current file.
 	Changed bool `json:"changed"`
 	// Diff is a unified diff (candidate relative to current); empty when unchanged.
-	Diff string `json:"diff,omitempty"`
+	Diff           string          `json:"diff,omitempty"`
+	QualityChanges []QualityChange `json:"quality_changes,omitempty"`
 	// CurrentSHA256 / CandidateSHA256 identify the two versions. CurrentSHA256 is
 	// the snapshot the caller validated; CommitPlan refuses to write if the file
 	// no longer hashes to it.
@@ -258,6 +259,9 @@ func PlanDocument(dir, candidatePath string) (*Plan, error) {
 	}
 	plan.Changed = true
 	plan.Diff = UnifiedDiff(name, current, candidate)
+	if name == RulesFile {
+		plan.QualityChanges = previewQuality(current, candidate)
+	}
 	return plan, nil
 }
 
@@ -315,6 +319,9 @@ func PlanRestore(dir, backupPath string) (*Plan, error) {
 	}
 	plan.Changed = true
 	plan.Diff = UnifiedDiff(file, current, body)
+	if file == RulesFile {
+		plan.QualityChanges = previewQuality(current, body)
+	}
 	return plan, nil
 }
 

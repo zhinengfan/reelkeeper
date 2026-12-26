@@ -213,7 +213,7 @@ func (t *transfer) wanted(ctx context.Context, files []ExternalFile) (map[string
 		if err != nil {
 			return nil, err
 		}
-		if !auth.config.AllowPack.Allows(job.Authorization == registry.JobAuthorizationManual) || f.Size > auth.config.MaxEpisodeBytes() {
+		if !auth.config.AllowPack.Allows(job.Authorization == registry.JobAuthorizationManual) || f.Size > auth.config.MaxEpisodeBytes() || auth.quality.Rejection(b.Quality) != "" {
 			continue
 		}
 		wanted[b.Name] = true

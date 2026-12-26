@@ -108,7 +108,8 @@ func OpenReadOnly(path string, requiredTables ...string) (*Store, error) {
 	}
 	db := sql.OpenDB(readOnlyRegistry{path: absolute})
 	db.SetMaxOpenConns(1)
-	if err := verifyReadSchema(db, requiredTables); err != nil {
+	s := &Store{db: db, path: path}
+	if err := s.verifyReadSchema(requiredTables); err != nil {
 		_ = db.Close()
 		if errors.Is(err, ErrSchemaIncompatible) {
 			return nil, fmt.Errorf("open read-only registry %q: %w"+
@@ -116,7 +117,7 @@ func OpenReadOnly(path string, requiredTables ...string) (*Store, error) {
 		}
 		return nil, fmt.Errorf("open read-only registry %q: %w", path, err)
 	}
-	return &Store{db: db, path: path}, nil
+	return s, nil
 }
 
 type readOnlyRegistry struct {
@@ -216,8 +217,9 @@ var extraReadColumns = map[string][]string{
 }
 
 // verifyReadSchema checks readSchema without changing anything.
-func verifyReadSchema(db *sql.DB, requiredTables []string) error {
+func (s *Store) verifyReadSchema(requiredTables []string) error {
 	ctx := context.Background()
+	db := s.db
 	tables, err := existingTables(ctx, db)
 	if err != nil {
 		return err
@@ -235,9 +237,11 @@ func verifyReadSchema(db *sql.DB, requiredTables []string) error {
 			return err
 		}
 	}
-	if err := CheckSchema(ctx, db); err != nil {
+	version, err := checkedSchemaVersion(ctx, db)
+	if err != nil {
 		return err
 	}
+	s.legacyDownload = version < 4
 	for _, table := range requiredTables {
 		if columns := extraReadColumns[table]; len(columns) > 0 {
 			if err := verifyReadColumns(ctx, db, table, columns); err != nil {

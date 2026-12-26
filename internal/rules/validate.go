@@ -110,7 +110,7 @@ func validateRulesFile(path string) []Issue {
 	}
 
 	for i, rule := range set.Routing {
-		if err := rule.validatePurpose(); err != nil {
+		if err := errors.Join(rule.validatePurpose(), rule.validateQuality()); err != nil {
 			issues = append(issues, indexIssue(file, i, SeverityError, err.Error()))
 		}
 		if unknown := rule.When.UnknownFields(); len(unknown) > 0 {

@@ -127,6 +127,15 @@ func (e *event) clean() {
 		used[c.ID] = true
 		c.Title, c.Indexer, c.Quality = e.label(c.Title, 120), e.label(c.Indexer, 48), e.quality(c.Quality)
 		c.Reason = e.code(c.Reason)
+		if len(c.FileQualities) > 0 {
+			labels := make(map[int]string)
+			for ep := range e.Episodes {
+				if label, ok := c.FileQualities[ep]; ok {
+					labels[ep] = e.quality(label)
+				}
+			}
+			c.FileQualities = labels
+		}
 		c.Confirmed = e.limitCoverageKeepingRequested(c.Confirmed)
 		c.Selected = e.limitCoverageKeepingRequested(c.Selected)
 		if c.Selected == nil {
