@@ -1,0 +1,221 @@
+package main
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/zhinengfan/reelkeeper/internal/config"
+	"github.com/zhinengfan/reelkeeper/internal/fntv"
+	"github.com/zhinengfan/reelkeeper/internal/panel"
+	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
+	"github.com/zhinengfan/reelkeeper/internal/setup"
+	"github.com/zhinengfan/reelkeeper/internal/store"
+)
+
+func fixtureSetup(t *testing.T) *setupApplication {
+	t.Helper()
+	for _, name := range []string{fntv.TokenEnv, fntv.AuthXAPIKeyEnv, fntv.AuthXSaltEnv, "FNTV_BASE", "TMDB_API_KEY"} {
+		t.Setenv(name, "")
+	}
+	c := newSaveController(&globalOptions{config: t.TempDir()}, &serveOptions{autoInterval: defaultAutoInterval})
+	a, err := newSetupApplication(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return a
+}
+
+func adminStatus(t *testing.T, a *setupApplication) setupStatus {
+	t.Helper()
+	raw, err := a.AdminStatus(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw.(setupStatus)
+}
+
+func changeSetup(t *testing.T, a *setupApplication, id string, d setup.Draft) panel.Change[setup.Draft] {
+	t.Helper()
+	return panel.Change[setup.Draft]{RequestID: id, BaseRevision: adminStatus(t, a).Revision, Draft: &d}
+}
+
+func applySetup(t *testing.T, a *setupApplication, c panel.Change[setup.Draft]) setupReport {
+	t.Helper()
+	raw, err := a.AdminApply(context.Background(), c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	report := raw.(setupReport)
+	if !report.Applied {
+		t.Fatalf("apply: %+v", report)
+	}
+	return report
+}
+
+func TestAdminSetupDoesNotWriteOnPreviewOrReturnSecrets(t *testing.T) {
+	ctx := context.Background()
+	a := fixtureSetup(t)
+	c := changeSetup(t, a, "initial", setup.Draft{MediaRoot: t.TempDir(), Metadata: &setup.Key{APIKey: "metadata-test-only"}, Schedule: &setup.Schedule{Enabled: true, TimeZone: "UTC"}})
+	preview, err := a.AdminPreview(ctx, c)
+	if err != nil || preview.(setupReport).Reason != "" {
+		t.Fatalf("preview=%+v err=%v", preview, err)
+	}
+	if files, _ := os.ReadDir(a.dir); len(files) != 0 {
+		t.Fatal("preview wrote files")
+	}
+	first := applySetup(t, a, c)
+	second := applySetup(t, a, c)
+	if !reflect.DeepEqual(first, second) || first.Revision == c.BaseRevision {
+		t.Fatal("replay or revision mismatch")
+	}
+	modified := c
+	modified.Draft = &setup.Draft{MediaRoot: t.TempDir()}
+	if _, err = a.AdminApply(ctx, modified); !errors.Is(err, panel.ErrConflict) {
+		t.Fatalf("reused id: %v", err)
+	}
+	modified.RequestID = "stale"
+	if _, err = a.AdminApply(ctx, modified); !errors.Is(err, panel.ErrConflict) {
+		t.Fatalf("stale revision: %v", err)
+	}
+	status := adminStatus(t, a)
+	raw, _ := json.Marshal([]any{status, preview, first})
+	if strings.Contains(string(raw), "metadata-test-only") || len(status.Configured) != 1 {
+		t.Fatal("private setup fields exposed or status missing")
+	}
+	if doc, err := config.LoadSources(filepath.Join(a.dir, rules.SourcesFile)); err != nil || tmdbKey(a.dir, doc, "") != "metadata-test-only" {
+		t.Fatal("private value was not preserved")
+	}
+	applySetup(t, a, changeSetup(t, a, "revoke", setup.Draft{Metadata: &setup.Key{Revoke: true}}))
+	if files, _ := os.ReadDir(filepath.Join(a.dir, "credentials")); len(files) > 0 {
+		t.Fatal("retired credential left behind")
+	}
+}
+
+func TestAdminSetupSerializesConcurrentChanges(t *testing.T) {
+	a := fixtureSetup(t)
+	base := adminStatus(t, a).Revision
+	var wg sync.WaitGroup
+	var applied, conflicts atomic.Int32
+	for _, id := range []string{"first", "second"} {
+		c := panel.Change[setup.Draft]{RequestID: id, BaseRevision: base, Draft: &setup.Draft{MediaRoot: t.TempDir()}}
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			v, err := a.AdminApply(context.Background(), c)
+			if errors.Is(err, panel.ErrConflict) {
+				conflicts.Add(1)
+			} else if err == nil && v.(setupReport).Applied {
+				applied.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if applied.Load() != 1 || conflicts.Load() != 1 {
+		t.Fatalf("applied %d conflicts %d", applied.Load(), conflicts.Load())
+	}
+}
+
+func TestAdminFavoriteBaselineTakeoverAndRevocation(t *testing.T) {
+	ctx, cancel := context.WithTimeout(context.Background(), 12*time.Second)
+	defer cancel()
+	var changed atomic.Bool
+	var reads atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if r.Header.Get("authorization") != "viewer-session" {
+			w.WriteHeader(http.StatusUnauthorized)
+			return
+		}
+		switch r.URL.Path {
+		case "/v/api/v1/favorite/list":
+			reads.Add(1)
+			if changed.Load() {
+				io.WriteString(w, `{"code":0,"data":{"server_id":"screen","subject_id":"viewer","total":2,"list":[{"guid":"a","trim_id":"tt123","type":"TV"},{"guid":"b","trim_id":"tt124","type":"TV"}]}}`)
+			} else {
+				io.WriteString(w, `{"code":0,"data":{"server_id":"screen","subject_id":"viewer","total":1,"list":[{"guid":"a","trim_id":"tt123","type":"TV"}]}}`)
+			}
+		case "/v/api/v1/mediadb/sum":
+			io.WriteString(w, `{"code":0,"data":{"favorite":1}}`)
+		case "/v/api/v1/play/list":
+			io.WriteString(w, `{"code":0,"data":[]}`)
+		default:
+			t.Error("unexpected endpoint")
+		}
+	}))
+	defer server.Close()
+	a := fixtureSetup(t)
+	st, err := store.Open(filepath.Join(a.dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	if err = st.CreateTitle(ctx, &registry.Title{TMDBID: 123, MediaType: "tv", State: registry.StateWatching}); err != nil {
+		t.Fatal(err)
+	}
+	if err = st.UpsertEpisode(ctx, &registry.Episode{TMDBID: 123, Season: 1, Episode: 1, State: episodeRowStatePtr(store.EpisodeStateDiscovered)}); err != nil {
+		t.Fatal(err)
+	}
+	c := changeSetup(t, a, "follow", setup.Draft{
+		Library:  &setup.Library{Base: server.URL, Sync: true, Token: "viewer-session", Salt: "test-salt", Key: setup.Key{APIKey: "test-key"}},
+		Saving:   &setup.Saving{Follow: true, Preferred: "2160p", Minimum: "1080p", Seasons: []int{1}, Kinds: []string{"bt"}},
+		Schedule: &setup.Schedule{Enabled: true, SyncSeconds: 3600},
+	})
+	if _, err = a.AdminPreview(ctx, c); err != nil || reads.Load() != 0 {
+		t.Fatal("preview performed external work")
+	}
+	applySetup(t, a, c)
+	if reads.Load() != 1 {
+		t.Fatal("did not verify account")
+	}
+	done := a.saves.start(ctx)
+	defer func() { cancel(); <-done }()
+	ready := func() setupStatus {
+		t.Helper()
+		for ctx.Err() == nil {
+			v := adminStatus(t, a)
+			if v.Favorites != nil && v.Favorites.Reason == "" && v.Favorites.Takeover != "" {
+				return v
+			}
+			time.Sleep(5 * time.Millisecond)
+		}
+		t.Fatalf("no baseline %+v", a.saves.snapshot())
+		return setupStatus{}
+	}
+	v := ready()
+	if v.Favorites.Ignored != 1 || len(v.Favorites.Plans) != 1 || len(v.Draft.Saving.Seasons) != 1 {
+		t.Fatalf("baseline %+v", v.Favorites)
+	}
+	if plans, err := st.ListSaveIntents(ctx, 123, true); err != nil || len(plans) != 0 {
+		t.Fatal("old favorite should be ignored")
+	}
+	before := reads.Load()
+	changed.Store(true)
+	raw, err := a.AdminApply(ctx, changeSetup(t, a, "changed", setup.Draft{Takeover: v.Favorites.Takeover}))
+	if err != nil || raw.(setupReport).Applied || reads.Load() <= before {
+		t.Fatalf("takeover did not reject a changed set: %+v %v", raw, err)
+	}
+	v = ready()
+	applySetup(t, a, changeSetup(t, a, "accepted", setup.Draft{Takeover: v.Favorites.Takeover}))
+	if plans, err := st.ListSaveIntents(ctx, 123, true); err != nil || len(plans) != 1 || plans[0].Mode != registry.SaveModeFollowFavorite {
+		t.Fatalf("plans %+v %v", plans, err)
+	}
+	applySetup(t, a, changeSetup(t, a, "off", setup.Draft{Saving: &setup.Saving{}}))
+	if state, err := st.FavoriteStatus(ctx); err != nil || state.Generation != 0 {
+		t.Fatal("follow still enabled")
+	}
+	if plans, err := st.ListSaveIntents(ctx, 123, true); err != nil || len(plans) != 1 || plans[0].State != "canceled" {
+		t.Fatal("follow history must contain a cancelled plan")
+	}
+}

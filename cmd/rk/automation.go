@@ -239,10 +239,13 @@ func (c *saveController) build() *saveCycle {
 	if err != nil || doc.Services.Validate() != nil {
 		return block("sources_invalid")
 	}
-	if state.Download.Interval == 0 && state.Sync.Interval == 0 {
+	dir := resolveDataDir(c.global)
+	if err := syncEnrollment(context.Background(), dir, doc); err != nil {
+		cycle.status.Sync.block("favorite_setup_pending")
+	}
+	if state.Download.Interval == 0 && cycle.status.Sync.Interval == 0 {
 		return cycle
 	}
-	dir := resolveDataDir(c.global)
 	policy, err := rules.Load(dir)
 	if err != nil {
 		return block("rules_invalid")
@@ -256,7 +259,7 @@ func (c *saveController) build() *saveCycle {
 		return block("registry_unavailable")
 	}
 	cycle.stack = &autoStack{store: st}
-	if state.Sync.Interval > 0 {
+	if cycle.status.Sync.Interval > 0 {
 		syncer := newRoundLibrarySync(path, func(format string, args ...any) { log.Printf("rk serve: "+format, args...) })
 		if syncer.skipReason != "" {
 			cycle.status.Sync.block("fntv_authorization_required")

@@ -47,6 +47,10 @@ func ReadView(base *rules.Snapshot) (View, error) {
 	}
 	v.LegacyBT = len(doc.BT)
 	vault := config.Credentials{DataDir: base.Dir}
+	if e, err := Enrollment(vault, doc.Automation.FavoriteRef); err == nil && e.Account.Valid() {
+		d.Saving.Seasons = e.Policy.Seasons
+		d.Saving.FutureSeasons = e.Policy.FutureSeasons
+	}
 	field := func(prefix, key, scope, ref, env string) {
 		name := prefix + "." + key
 		if Managed(env) {

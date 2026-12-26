@@ -21,6 +21,7 @@ type Services struct {
 }
 
 type Automation struct {
+	FavoriteRef      string        `yaml:"favorite_ref,omitempty" json:"-"`
 	TimeZone         string        `yaml:"time_zone,omitempty" json:"time_zone,omitempty"`
 	Enabled          bool          `yaml:"enabled" json:"enabled"`
 	SyncInterval     time.Duration `yaml:"sync_interval,omitempty" json:"sync_interval,omitempty"`

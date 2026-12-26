@@ -1,0 +1,332 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"path/filepath"
+	"reflect"
+	"slices"
+	"sync"
+	"time"
+
+	"github.com/zhinengfan/reelkeeper/internal/config"
+	"github.com/zhinengfan/reelkeeper/internal/fntv"
+	"github.com/zhinengfan/reelkeeper/internal/panel"
+	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
+	"github.com/zhinengfan/reelkeeper/internal/setup"
+	"github.com/zhinengfan/reelkeeper/internal/store"
+)
+
+type setupApplication struct {
+	write   sync.Mutex
+	saves   *saveController
+	dir     string
+	startup *rules.Snapshot
+}
+
+type setupReport struct {
+	Revision        string       `json:"revision"`
+	RunningRevision string       `json:"running_revision"`
+	RestartRequired bool         `json:"restart_required"`
+	Reason          string       `json:"reason,omitempty"`
+	Applied         bool         `json:"applied,omitempty"`
+	Changes         []string     `json:"changes,omitempty"`
+	ChangedRules    []int        `json:"changed_rules,omitempty"`
+	ProtectedRules  []int        `json:"protected_rules,omitempty"`
+	Checks          []setupCheck `json:"checks,omitempty"`
+	Stages          saveStatus   `json:"stages"`
+	Favorites       *followView  `json:"favorites,omitempty"`
+}
+
+type setupStatus struct {
+	setup.View
+	setupReport
+}
+
+func newSetupApplication(c *saveController) (*setupApplication, error) {
+	dir := resolveDataDir(c.global)
+	base, err := rules.ReadSnapshot(dir)
+	if err != nil {
+		return nil, err
+	}
+	return &setupApplication{dir: dir, saves: c, startup: base}, nil
+}
+
+func (a *setupApplication) report(base *rules.Snapshot) setupReport {
+	r := setupReport{Revision: base.Revision(), RunningRevision: a.saves.runningRevision(), Stages: a.saves.snapshot()}
+	if r.RunningRevision == "" {
+		r.RunningRevision = a.startup.Revision()
+	}
+	if filepath.Clean(resolveSourcesPath(a.saves.global, a.saves.opts.sources)) != filepath.Join(a.dir, rules.SourcesFile) {
+		r.Reason = "external_sources"
+	}
+	before, err1 := config.ParseSources(a.startup.Files[rules.SourcesFile])
+	now, err2 := config.ParseSources(base.Files[rules.SourcesFile])
+	if err1 != nil || err2 != nil || !reflect.DeepEqual(before.CMS, now.CMS) || !reflect.DeepEqual(before.Playback, now.Playback) ||
+		!reflect.DeepEqual(before.Discover, now.Discover) || before.FNTv.MediaRoot != now.FNTv.MediaRoot && (len(before.CMS) > 0 || len(now.CMS) > 0) ||
+		before.TMDBCredential != now.TMDBCredential && len(now.CMS) > 0 {
+		r.RestartRequired = true
+	}
+	for _, name := range rules.DocumentNames {
+		if name != rules.RulesFile && name != rules.SourcesFile && len(a.startup.Files[name]) > 0 && !bytes.Equal(a.startup.Files[name], base.Files[name]) {
+			r.RestartRequired = true
+		}
+	}
+	return r
+}
+
+func (a *setupApplication) AdminStatus(ctx context.Context) (any, error) {
+	base, err := rules.ReadSnapshot(a.dir)
+	if err != nil {
+		return nil, err
+	}
+	v, err := setup.ReadView(base)
+	if err != nil {
+		return nil, err
+	}
+	status := setupStatus{View: v, setupReport: a.report(base)}
+	status.Favorites = a.favoriteStatus(ctx)
+	return status, nil
+}
+
+func checkSetup(dir string) error {
+	if rules.HasErrors(validateRulesDir(dir)) {
+		return panel.ErrInvalid
+	}
+	return nil
+}
+
+func (a *setupApplication) prepare(base *rules.Snapshot, d setup.Draft) (*setup.Plan, error) {
+	var migrated *config.Services
+	if d.MigrateBT {
+		old, err := config.ParseSources(base.Files[rules.SourcesFile])
+		if err != nil || len(old.BT) == 0 {
+			return nil, setup.ErrLegacy
+		}
+		opt := a.saves.opts
+		for _, site := range old.BT {
+			if site.Key == "" {
+				return nil, setup.ErrLegacy
+			}
+		}
+		catalog, err := legacyBT(old.BT, config.Credentials{DataDir: base.Dir}, 5*time.Second, opt.downloadSavePath, opt.downloadCategory)
+		if err != nil {
+			return nil, setup.ErrLegacy
+		}
+		migrated = &catalog
+	}
+	if d.Library != nil && !d.Library.Revoke && fntv.BaseFromEnv() != "" && d.Library.Base != fntv.BaseFromEnv() {
+		return nil, setup.ErrManaged
+	}
+	plan, err := setup.Prepare(base, d, migrated)
+	if err != nil {
+		return nil, err
+	}
+	next, err := base.With(plan.Updates)
+	if err != nil {
+		return nil, err
+	}
+	if err = next.Validate(checkSetup); err != nil {
+		return nil, err
+	}
+	return plan, nil
+}
+
+func setupIssue(err error) string {
+	switch {
+	case errors.Is(err, setup.ErrIdentity):
+		return "new_service_id_required"
+	case errors.Is(err, setup.ErrManaged):
+		return "deployment_managed"
+	case errors.Is(err, setup.ErrLegacy):
+		return "migration_review_required"
+	case errors.Is(err, store.ErrFavoriteIdentity):
+		return "favorite_identity_unverified"
+	case errors.Is(err, store.ErrFavoriteIncomplete):
+		return "favorite_incomplete"
+	case errors.Is(err, store.ErrFavoriteUnavailable):
+		return "favorite_unavailable"
+	default:
+		return "invalid_setup"
+	}
+}
+
+func (a *setupApplication) AdminPreview(ctx context.Context, c panel.Change[setup.Draft]) (any, error) {
+	return a.admin(ctx, c, "preview")
+}
+
+func (a *setupApplication) AdminTest(ctx context.Context, c panel.Change[setup.Draft]) (any, error) {
+	return a.admin(ctx, c, "test")
+}
+
+func (a *setupApplication) AdminApply(ctx context.Context, c panel.Change[setup.Draft]) (any, error) {
+	return a.admin(ctx, c, "apply")
+}
+
+func lookupSetup[T any](dir, role, id string, body any) (*setup.Receipt, *T, error) {
+	rec, prior, err := setup.Lookup[T](dir, role, id, body)
+	if errors.Is(err, setup.ErrRequestConflict) || errors.Is(err, setup.ErrInterrupted) {
+		return nil, nil, panel.ErrConflict
+	}
+	return rec, prior, err
+}
+
+func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft], op string) (any, error) {
+	if c.Draft == nil || c.RequestID == "" || c.BaseRevision == "" {
+		return nil, panel.ErrInvalid
+	}
+	var rec *setup.Receipt
+	if op == "apply" {
+		a.write.Lock()
+		defer a.write.Unlock()
+		var previous *setupReport
+		var err error
+		rec, previous, err = lookupSetup[setupReport](a.dir, "admin", c.RequestID, c)
+		if err != nil {
+			return nil, err
+		}
+		if previous != nil {
+			return *previous, nil
+		}
+	}
+	base, err := rules.ReadSnapshot(a.dir)
+	if err != nil {
+		return nil, err
+	}
+	if c.BaseRevision != base.Revision() {
+		return nil, panel.ErrConflict
+	}
+	report := a.report(base)
+	if report.Reason != "" {
+		return report, nil
+	}
+	d := *c.Draft
+	if d.Takeover != "" {
+		if !reflect.DeepEqual(d, setup.Draft{Takeover: d.Takeover}) {
+			return nil, panel.ErrInvalid
+		}
+		return a.takeover(ctx, base, report, d.Takeover, rec)
+	}
+	p, err := a.prepare(base, d)
+	if err != nil {
+		report.Reason = setupIssue(err)
+		return report, nil
+	}
+	for _, name := range rules.DocumentNames {
+		if raw, ok := p.Updates[name]; ok && !bytes.Equal(base.Files[name], raw) {
+			report.Changes = append(report.Changes, name)
+		}
+	}
+	report.ChangedRules, report.ProtectedRules = p.ChangedRules, p.ProtectedRules
+	report.Stages = saveIntervals(p.Sources, a.saves.opts)
+	if op == "test" {
+		report.Checks = storageChecks(ctx, a.dir, p.Sources.FNTv.MediaRoot, p.Sources, d.TestPaths)
+		report.Checks = append(report.Checks, connectionChecks(ctx, p, d)...)
+		if d.Saving != nil && d.Saving.Follow {
+			snap, err := readAccount(ctx, p)
+			report.Checks = append(report.Checks, checkResult("favorites", "", setupIssue(err), err == nil))
+			if err == nil {
+				report.Favorites = &followView{Count: snap.Total}
+			}
+		}
+		return report, nil
+	}
+	if len(p.ChangedRules) > 0 && !d.ConfirmRoutes {
+		report.Reason = "review_routes"
+		return report, nil
+	}
+	if op == "preview" {
+		return report, nil
+	}
+	if err = a.bindFollow(ctx, p, base, d); err != nil {
+		report.Reason = setupIssue(err)
+		return report, nil
+	}
+	var verified []config.Downloader
+	for _, dev := range p.Sources.Downloaders {
+		if dev.Drain || !slices.ContainsFunc(d.Downloaders, func(row setup.Downloader) bool { return row.ID == dev.ID && !row.Revoke }) {
+			continue
+		}
+		rows, ok := probeDevice(ctx, dev, p.Vault)
+		report.Checks = append(report.Checks, rows...)
+		if ok {
+			verified = append(verified, dev)
+		}
+	}
+	if ctx.Err() != nil {
+		return nil, ctx.Err()
+	}
+	if err = rec.Start(); err != nil {
+		return nil, err
+	}
+	updated, err := a.publish(ctx, base, p, "admin")
+	if err != nil {
+		return nil, err
+	}
+	for _, dev := range verified {
+		if setup.MarkVerified(dev, p.Vault) != nil {
+			updated.Reason = "verification_record_failed"
+		}
+	}
+	updated.Checks = report.Checks
+	updated.Changes = report.Changes
+	return updated, rec.Finish(updated)
+}
+
+func (a *setupApplication) publish(ctx context.Context, base *rules.Snapshot, p *setup.Plan, by string) (setupReport, error) {
+	var report setupReport
+	resume, err := a.saves.pause(ctx)
+	if err != nil {
+		return report, err
+	}
+	defer resume()
+	if err = p.Vault.Persist(); err != nil {
+		return report, err
+	}
+	rev, err := rules.CommitDocuments(ctx, base, p.Updates, by, checkSetup)
+	if rev == "" {
+		if actual, e := rules.ReadSnapshot(base.Dir); e == nil && actual.Revision() == base.Revision() {
+			_ = p.Vault.Discard()
+		}
+		if errors.Is(err, rules.ErrStalePlan) {
+			err = panel.ErrConflict
+		}
+		return report, err
+	}
+	next, _ := base.With(p.Updates)
+	report = a.report(next)
+	report.Applied = true
+	if err != nil {
+		report.Reason = "config_audit_failed"
+	}
+	if p.Retire() != nil {
+		report.Reason = "credential_retirement_failed"
+	}
+	if err = syncEnrollment(ctx, a.dir, p.Sources); err != nil {
+		report.Reason = "favorite_setup_pending"
+	}
+	return report, nil
+}
+
+func (a *setupApplication) bindFollow(ctx context.Context, p *setup.Plan, base *rules.Snapshot, d setup.Draft) error {
+	if d.Library != nil && (d.Library.Revoke || !d.Library.Sync) {
+		if d.Saving != nil && d.Saving.Follow {
+			return setup.ErrInvalid
+		}
+		return p.BindFollow(base, registry.FavoriteAccount{}, setup.Saving{})
+	}
+	if d.Saving == nil {
+		return nil
+	}
+	var account registry.FavoriteAccount
+	if d.Saving.Follow {
+		snap, err := readAccount(ctx, p)
+		if err != nil {
+			return err
+		}
+		account = snap.Account
+	}
+	return p.BindFollow(base, account, *d.Saving)
+}

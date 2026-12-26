@@ -65,6 +65,9 @@ func Prepare(base *rules.Snapshot, draft Draft, migrated *config.Services) (*Pla
 	if err = p.Sources.Services.Validate(); err != nil {
 		return nil, err
 	}
+	if _, ok := base.Files[rules.HooksFile]; !ok {
+		p.Updates[rules.HooksFile] = []byte("hooks: {}\n")
+	}
 	if _, ok := base.Files[rules.CorrectionsFile]; !ok {
 		p.Updates[rules.CorrectionsFile] = []byte("corrections: []\n")
 	}
