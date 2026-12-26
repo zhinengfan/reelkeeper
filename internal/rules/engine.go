@@ -157,7 +157,50 @@ type RouteMode uint8
 const (
 	RouteAuto RouteMode = iota
 	RouteManual
+	RouteSave
+	RouteFavorite
 )
+
+func (r RoutingRule) appliesTo(mode RouteMode) bool {
+	switch r.Purpose {
+	case "play":
+		return mode == RouteAuto
+	case "save":
+		switch r.Grant {
+		case "manual":
+			return mode == RouteManual
+		case "intent":
+			return mode == RouteSave
+		case "follow_favorite":
+			return mode == RouteFavorite
+		default:
+			return mode != RouteAuto
+		}
+	default:
+		return true
+	}
+}
+
+func (r RoutingRule) validatePurpose() error {
+	switch r.Purpose {
+	case "", "play":
+		if r.Grant != "" {
+			return errors.New("grant requires purpose save")
+		}
+		if r.Purpose == "play" && strings.EqualFold(r.Action, ActionDownload) {
+			return errors.New("play rules cannot authorize downloads")
+		}
+	case "save":
+		switch r.Grant {
+		case "", "manual", "intent", "follow_favorite":
+		default:
+			return errors.New("grant must be manual, intent or follow_favorite")
+		}
+	default:
+		return errors.New("purpose must be play or save")
+	}
+	return nil
+}
 
 type DownloadPolicy interface {
 	DownloadConfig() DownloadRules
@@ -174,7 +217,7 @@ func (e *Engine) RouteFor(title *registry.Title, favorited bool, mode RouteMode)
 
 	decision := RouteDecision{Action: ActionStream, RuleIndex: -1}
 	for i, rule := range routing {
-		if len(rule.When.unknown) > 0 {
+		if !rule.appliesTo(mode) || len(rule.When.unknown) > 0 {
 			continue
 		}
 		if !routeMatches(rule.When, title, favorited) {
@@ -188,6 +231,9 @@ func (e *Engine) RouteFor(title *registry.Title, favorited bool, mode RouteMode)
 		}
 		decision.TargetQuality = rule.TargetQuality
 		decision.RuleIndex = i
+		if mode == RouteFavorite && rule.Grant != "follow_favorite" {
+			decision.Action = ActionStream
+		}
 		break
 	}
 	if mode == RouteManual {
@@ -313,6 +359,9 @@ func loadState(dir string) (*engineState, []string, error) {
 
 	var warnings []string
 	for i, rule := range set.Routing {
+		if err := rule.validatePurpose(); err != nil {
+			return nil, nil, fmt.Errorf("routing[%d]: %w", i, err)
+		}
 		if unknown := rule.When.UnknownFields(); len(unknown) > 0 {
 			warnings = append(warnings, fmt.Sprintf(
 				"routing[%d]: unknown when field %s. Skipping rule",

@@ -102,7 +102,7 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 			report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Scope: intent.Scope, Reason: "intent_title_type_mismatch"})
 			continue
 		}
-		grant := AuthGrant{Kind: registry.JobAuthorizationIntent, IntentID: intent.ID, IntentRevision: intent.Revision}
+		grant := AuthGrant{FollowFavorite: intent.Mode == registry.SaveModeFollowFavorite, Kind: registry.JobAuthorizationIntent, IntentID: intent.ID, IntentRevision: intent.Revision}
 		auth, err := r.route(ctx, policy, title, grant)
 		if err != nil {
 			report.Errors = append(report.Errors, err.Error())

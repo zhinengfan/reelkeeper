@@ -110,6 +110,9 @@ func validateRulesFile(path string) []Issue {
 	}
 
 	for i, rule := range set.Routing {
+		if err := rule.validatePurpose(); err != nil {
+			issues = append(issues, indexIssue(file, i, SeverityError, err.Error()))
+		}
 		if unknown := rule.When.UnknownFields(); len(unknown) > 0 {
 			issues = append(issues, indexIssue(file, i, SeverityWarning,
 				fmt.Sprintf("unknown when field %s. Skipping rule", quoteList(unknown))))

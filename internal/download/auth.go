@@ -15,6 +15,7 @@ import (
 )
 
 type AuthGrant struct {
+	FollowFavorite           bool
 	Kind                     registry.JobAuthorization
 	IntentID, IntentRevision int64
 	ExplicitUpgrade          string
@@ -29,7 +30,10 @@ type jobAuthorization struct {
 }
 
 func (r *Runner) route(ctx context.Context, policy rules.DownloadPolicy, title *registry.Title, grant AuthGrant) (jobAuthorization, error) {
-	mode := rules.RouteAuto
+	mode := rules.RouteSave
+	if grant.FollowFavorite {
+		mode = rules.RouteFavorite
+	}
 	if grant.Kind == registry.JobAuthorizationManual {
 		mode = rules.RouteManual
 	}
@@ -186,6 +190,7 @@ func (r *Runner) authorize(ctx context.Context, expected registry.DownloadJob) (
 		intent, ok := registry.ResolveSaveIntent(intents, job.MediaType, job.TMDBID, *job.Season, *job.Episode)
 		if ok {
 			in.intent = &intent
+			grant.FollowFavorite = intent.Mode == registry.SaveModeFollowFavorite
 		}
 	}
 	title, err := r.cfg.Store.GetTitle(ctx, job.TMDBID)

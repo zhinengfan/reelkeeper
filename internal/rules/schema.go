@@ -211,6 +211,8 @@ func (r RuleSet) EffectiveWeights() MatchWeights {
 
 // RoutingRule selects source order and quality for titles matching When.
 type RoutingRule struct {
+	Purpose       string         `yaml:"purpose,omitempty"`
+	Grant         string         `yaml:"grant,omitempty"`
 	When          RouteCondition `yaml:"when"`
 	Prefer        []string       `yaml:"prefer"`
 	MinQuality    string         `yaml:"min_quality"`
