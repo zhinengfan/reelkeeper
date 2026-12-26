@@ -319,7 +319,15 @@ func readConfigText(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", errors.New("empty config path")
 	}
+	dir := filepath.Dir(path)
+	generation, err := Generation(dir)
+	if err != nil {
+		return "", err
+	}
 	raw, err := os.ReadFile(path)
+	if check := CheckGeneration(dir, generation); check != nil {
+		return "", check
+	}
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", fmt.Errorf("%w: %s", ErrNotFound, path)

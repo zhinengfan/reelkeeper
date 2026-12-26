@@ -19,6 +19,8 @@ import (
 	"path/filepath"
 	"strings"
 	"time"
+
+	"github.com/zhinengfan/reelkeeper/internal/config"
 )
 
 // LockName is the lock file kept next to the documents. It is never removed, so
@@ -88,5 +90,8 @@ func withLock(dir string, fn func(lock *Lock) error) error {
 		return err
 	}
 	defer func() { _ = lock.Unlock() }()
+	if _, err := config.Generation(dir); err != nil {
+		return err
+	}
 	return fn(lock)
 }

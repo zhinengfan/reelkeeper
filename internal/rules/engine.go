@@ -12,6 +12,8 @@ import (
 	"sync"
 	"time"
 
+	"github.com/zhinengfan/reelkeeper/internal/config"
+
 	"gopkg.in/yaml.v3"
 
 	"github.com/zhinengfan/reelkeeper/internal/registry"
@@ -337,6 +339,10 @@ func (e *Engine) AppendCorrection(c Correction) error {
 
 // loadState reads and compiles both YAML documents.
 func loadState(dir string) (*engineState, []string, error) {
+	generation, err := config.Generation(dir)
+	if err != nil {
+		return nil, nil, err
+	}
 	rulesPath := filepath.Join(dir, RulesFile)
 	rawRules, err := os.ReadFile(rulesPath)
 	if err != nil {
@@ -400,6 +406,9 @@ func loadState(dir string) (*engineState, []string, error) {
 		return nil, nil, fmt.Errorf("%s: %w", correctionsPath, err)
 	}
 
+	if err := config.CheckGeneration(dir, generation); err != nil {
+		return nil, nil, err
+	}
 	return &engineState{
 		rules:       set,
 		corrections: compiled,

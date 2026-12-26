@@ -25,6 +25,7 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/pipeline"
 	"github.com/zhinengfan/reelkeeper/internal/play"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
 	selector "github.com/zhinengfan/reelkeeper/internal/select"
 	"github.com/zhinengfan/reelkeeper/internal/source/cms"
 	"github.com/zhinengfan/reelkeeper/internal/store"
@@ -101,6 +102,9 @@ func newServeCmd(global *globalOptions) *cobra.Command {
 
 // runServe starts the HTTP server and blocks until a signal arrives.
 func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) error {
+	if err := rules.RecoverDocuments(ctx, resolveDataDir(global)); err != nil {
+		return fmt.Errorf("serve: recover configuration: %w", err)
+	}
 	sites, siteList, playbackRules, err := loadPlaybackSetup(global, opts)
 	if err != nil {
 		return err
