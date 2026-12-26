@@ -9,6 +9,7 @@ import (
 
 	"github.com/zhinengfan/reelkeeper/internal/download/decision"
 	"github.com/zhinengfan/reelkeeper/internal/download/pack"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/source/bt"
 )
 
@@ -67,6 +68,7 @@ func (r *Runner) importTorrent(ctx context.Context, now time.Time, req ManualReq
 		return empty, err
 	}
 	preview := *r
+	preview.kinds = []string{rules.SourceKindBT}
 	preview.cfg.Indexer = torrentInput{bytes: req.Torrent}
 	check := req
 	check.DryRun = true
@@ -109,6 +111,7 @@ func (r *Runner) importTorrent(ctx context.Context, now time.Time, req ManualReq
 		return batch, err
 	}
 	confirmed := *r
+	confirmed.kinds = preview.kinds
 	confirmed.input = &stored
 	req.All, req.Episodes = false, episodes
 	return confirmed.planManual(ctx, now, req)

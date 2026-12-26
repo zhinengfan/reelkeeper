@@ -28,6 +28,9 @@ type ManualEpisode struct {
 }
 
 type ManualRequest struct {
+	Source               string
+	DriveID              string
+	File                 string `json:"-"`
 	LocalPreview         bool
 	Torrent              []byte `json:"-"`
 	AcceptUnknownSeeders bool
@@ -63,7 +66,24 @@ type ManualBatch struct {
 
 // All is a snapshot of registered episodes. It never creates a save intent.
 func (r *Runner) PlanEpisodes(ctx context.Context, now time.Time, req ManualRequest) (ManualBatch, error) {
+	if req.Source != "" && req.Source != rules.SourceKindBT && req.Source != rules.SourceKindPan {
+		return ManualBatch{}, ErrUnsupported
+	}
+	if req.Source != "" {
+		local := *r
+		local.kinds = []string{req.Source}
+		r = &local
+	}
+	if req.File != "" || req.DriveID != "" {
+		if req.Source == rules.SourceKindBT || req.Torrent != nil || req.AcceptUnknownSeeders {
+			return ManualBatch{}, ErrUnsupported
+		}
+		return r.planHandoff(ctx, now, req)
+	}
 	if req.Torrent != nil {
+		if req.Source == rules.SourceKindPan {
+			return ManualBatch{}, ErrUnsupported
+		}
 		return r.importTorrent(ctx, now, req)
 	}
 	if req.AcceptUnknownSeeders {
@@ -190,7 +210,7 @@ func (r *Runner) planManual(ctx context.Context, now time.Time, req ManualReques
 			return batch, fmt.Errorf("%w: %s", ErrAuthorization, reason)
 		}
 	}
-	if len(needs) > 0 && !req.LocalPreview {
+	if len(needs) > 0 && !req.LocalPreview && len(r.availableKinds(route.DownloadKinds)) > 0 && r.availableKinds(route.DownloadKinds)[0] == rules.SourceKindBT {
 		plan, err := r.findSources(ctx, needs, titles)
 		batch.Partial = plan.round.Partial || err != nil
 		for _, q := range plan.round.Queries {
@@ -221,7 +241,7 @@ func (r *Runner) manualEpisode(ctx context.Context, req ManualRequest, job regis
 	from := job.UpgradeFrom
 	if len(existing) == 1 {
 		active := existing[0]
-		if (req.Torrent != nil && !req.DryRun && active.Route != job.Route) || !active.ValidGrant() || active.Authorization != registry.JobAuthorizationManual || !strings.EqualFold(active.TargetQuality, item.TargetQuality) ||
+		if ((req.Torrent != nil || req.File != "" || req.Source != "") && !req.DryRun && active.Route != job.Route) || !active.ValidGrant() || active.Authorization != registry.JobAuthorizationManual || !strings.EqualFold(active.TargetQuality, item.TargetQuality) ||
 			(active.UpgradeFrom == nil) != (from == nil) || from != nil && *from != *active.UpgradeFrom {
 			item.SkipReason = "active_job"
 			return nil

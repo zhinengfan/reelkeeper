@@ -18,7 +18,15 @@ type Instance struct {
 	SavePath, Category, Identity string
 }
 
+type driveRef struct {
+	Root     string `json:"root"`
+	ID       string `json:"id"`
+	Identity string `json:"identity"`
+}
+
 type jobRoute struct {
+	Drives   []driveRef     `json:"drives,omitempty"`
+	Handoff  *StoredPayload `json:"handoff,omitempty"`
 	Torrent  *StoredPayload `json:"torrent,omitempty"`
 	Kinds    []string       `json:"kinds"`
 	Instance string         `json:"instance,omitempty"`
@@ -28,8 +36,13 @@ type jobRoute struct {
 }
 
 func (r *Runner) snapshot(decision rules.RouteDecision) string {
-	route := jobRoute{Kinds: decision.DownloadKinds, Torrent: r.input}
-	if decision.Allows(rules.SourceKindBT) {
+	route := jobRoute{Kinds: r.availableKinds(decision.DownloadKinds), Torrent: r.input, Handoff: r.handoff}
+	if slices.Contains(route.Kinds, rules.SourceKindPan) {
+		for _, d := range r.cfg.Drives {
+			route.Drives = append(route.Drives, driveRef{ID: d.ID, Identity: d.Identity, Root: d.Root})
+		}
+	}
+	if slices.Contains(route.Kinds, rules.SourceKindBT) {
 		route.Instance = r.cfg.AdapterInstanceID
 		route.Identity = r.cfg.Identity
 		route.SavePath = filepath.Clean(r.cfg.SavePath)
@@ -40,7 +53,7 @@ func (r *Runner) snapshot(decision rules.RouteDecision) string {
 }
 
 func (r *Runner) withInstance(id string) (*Runner, bool) {
-	if id == r.cfg.AdapterInstanceID {
+	if id != "" && id == r.cfg.AdapterInstanceID && r.cfg.Adapter != nil {
 		return r, true
 	}
 	instance, ok := r.cfg.Instances[id]
@@ -59,6 +72,12 @@ func (r *Runner) withInstance(id string) (*Runner, bool) {
 
 func (r *Runner) forJob(ctx context.Context, job registry.DownloadJob) (*Runner, error) {
 	if job.Route == "" {
+		if r.cfg.Adapter == nil {
+			return nil, errTarget
+		}
+		local := *r
+		local.kinds = []string{rules.SourceKindBT}
+		r = &local
 		if job.AttemptNo > 0 {
 			a, err := r.latestAttempt(ctx, job.ID)
 			if err != nil {
@@ -73,28 +92,101 @@ func (r *Runner) forJob(ctx context.Context, job registry.DownloadJob) (*Runner,
 		return nil, errTarget
 	}
 	var route jobRoute
-	if err := json.Unmarshal([]byte(job.Route), &route); err != nil || !slices.Contains(route.Kinds, rules.SourceKindBT) {
+	if err := json.Unmarshal([]byte(job.Route), &route); err != nil || len(route.Kinds) == 0 || len(route.Kinds) > 2 {
 		return nil, errTarget
 	}
-	bound, ok := r.withInstance(route.Instance)
-	if !ok || bound.cfg.Identity != route.Identity || route.SavePath != filepath.Clean(bound.cfg.SavePath) || route.Category != bound.cfg.Category {
-		return nil, errTarget
+	bound := *r
+	bound.kinds = route.Kinds
+	bound.cfg.Drives = nil
+	bound.cfg.Adapter = nil
+	if slices.Contains(route.Kinds, rules.SourceKindBT) {
+		target, ok := r.withInstance(route.Instance)
+		if ok && target.cfg.Identity == route.Identity && route.SavePath == filepath.Clean(target.cfg.SavePath) && route.Category == target.cfg.Category {
+			bound.cfg = target.cfg
+			bound.cfg.Drives = nil
+		}
 	}
-	if route.Torrent != nil {
-		if job.Authorization != registry.JobAuthorizationManual {
+	if slices.Contains(route.Kinds, rules.SourceKindPan) {
+		for _, ref := range route.Drives {
+			for _, d := range r.cfg.Drives {
+				if d.ID == ref.ID && d.Identity == ref.Identity && d.Root == ref.Root {
+					bound.cfg.Drives = append(bound.cfg.Drives, d)
+					break
+				}
+			}
+		}
+	}
+	if route.Torrent != nil || route.Handoff != nil {
+		if job.Authorization != registry.JobAuthorizationManual || len(route.Kinds) != 1 || route.Torrent != nil && route.Handoff != nil {
 			return nil, errTarget
 		}
-		local := *bound
-		local.input = route.Torrent
-		local.cfg.Indexer = torrentInput{payloads: r.cfg.Payloads, stored: route.Torrent}
-		return &local, nil
+		if route.Torrent != nil {
+			if bound.cfg.Adapter == nil {
+				return nil, errTarget
+			}
+			bound.input = route.Torrent
+			bound.cfg.Indexer = torrentInput{payloads: r.cfg.Payloads, stored: route.Torrent}
+		} else {
+			if len(bound.cfg.Drives) != 1 {
+				return nil, errTarget
+			}
+			bound.handoff = route.Handoff
+		}
 	}
-	return bound, nil
+	if job.AttemptNo > 0 {
+		attempts, err := r.cfg.Store.ListAttempts(ctx, job.ID)
+		if err != nil {
+			return nil, err
+		}
+		if len(attempts) > 0 && attempts[0].Generation == job.AttemptNo {
+			a := attempts[0]
+			if !slices.Contains(route.Kinds, a.DownloaderKind) {
+				return nil, errTarget
+			}
+			bound.kinds = []string{a.DownloaderKind}
+			if a.DownloaderKind == rules.SourceKindPan {
+				for i, d := range bound.cfg.Drives {
+					if d.ID == a.DownloaderInstanceID {
+						bound.delivery = &bound.cfg.Drives[i]
+						break
+					}
+				}
+			}
+			if !bound.matchesAttemptTarget(a) {
+				return nil, errTarget
+			}
+			return &bound, nil
+		}
+	}
+	if len(bound.cfg.Drives) != len(route.Drives) || len(bound.availableKinds(route.Kinds)) != len(route.Kinds) {
+		return nil, errTarget
+	}
+	return &bound, nil
+}
+
+func (r *Runner) availableKinds(kinds []string) []string {
+	order := r.kinds
+	if order == nil {
+		order = kinds
+	}
+	var out []string
+	for _, k := range order {
+		if !slices.Contains(kinds, k) {
+			continue
+		}
+		if k == rules.SourceKindBT && r.cfg.Adapter != nil || k == rules.SourceKindPan && len(r.cfg.Drives) > 0 {
+			out = append(out, k)
+		}
+	}
+	return out
 }
 
 var errTarget = errors.New("configured downloader no longer matches the recorded instance, path or category")
 
 func (r *Runner) recoverSelections(ctx context.Context) []string {
+	if r.cfg.Adapter == nil {
+		return nil
+	}
 	if len(r.cfg.Instances) == 0 {
 		return r.retrySelections(ctx)
 	}
@@ -142,6 +234,14 @@ func (r *Runner) reconcileClosed(ctx context.Context, report *RecoveryReport) {
 			continue
 		}
 		budget--
+		if a.DownloaderKind == rules.SourceKindPan {
+			if err := bound.reconcileDelivery(ctx, job, a); err != nil {
+				report.Errors = append(report.Errors, err.Error())
+			} else {
+				report.Reconciled++
+			}
+			continue
+		}
 		state, owned, err := bound.inspectQueuedOwnership(ctx, a)
 		if err != nil {
 			report.Errors = append(report.Errors, err.Error())

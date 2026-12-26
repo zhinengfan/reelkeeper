@@ -42,6 +42,12 @@ func (r *Runner) advanceSearching(ctx context.Context, job registry.DownloadJob,
 	if !capacity.Sufficient {
 		return r.waitForCandidateCapacity(ctx, job, cfg, 0, capacity)
 	}
+	order := authorization.decision.DownloadKinds
+	if order[0] == rules.SourceKindPan {
+		if out, reason, err := r.searchDelivery(ctx, job, authorization, len(order) > 1); reason != "" || err != nil {
+			return out, reason, err
+		}
+	}
 	titles, _, err := r.trustedTitles(ctx, title)
 	if err != nil {
 		return job, "title_metadata", err
@@ -49,7 +55,10 @@ func (r *Runner) advanceSearching(ctx context.Context, job registry.DownloadJob,
 	if len(titles) == 0 {
 		return r.searchFailure(ctx, job, "title_metadata", "title has no usable name")
 	}
-	needs, err := r.seasonNeeds(ctx, searchNeed{job: job, auth: authorization}, scope)
+	needs := []searchNeed{{job: job, auth: authorization}}
+	if len(order) == 1 {
+		needs, err = r.seasonNeeds(ctx, needs[0], scope)
+	}
 	if err != nil {
 		return job, "season", err
 	}
@@ -63,6 +72,9 @@ func (r *Runner) advanceSearching(ctx context.Context, job registry.DownloadJob,
 	}
 	if ctx.Err() != nil {
 		return job, "search", ctx.Err()
+	}
+	if _, ok := plan.picks[*job.Episode]; !ok && len(order) > 1 && order[1] == rules.SourceKindPan && (searchErr == nil && !plan.round.Partial || cfg.SkipFailedSources) {
+		return r.searchDelivery(ctx, job, authorization, false)
 	}
 	return r.queueSearch(ctx, needs, plan, searchErr)
 }
@@ -133,6 +145,9 @@ func (r *Runner) seasonNeeds(ctx context.Context, first searchNeed, scope []int6
 				continue
 			}
 			return nil, err
+		}
+		if len(auth.decision.DownloadKinds) != 1 || auth.decision.DownloadKinds[0] != rules.SourceKindBT {
+			continue
 		}
 		n := searchNeed{job: peer, auth: auth}
 		if n.packs() != first.packs() {
@@ -474,6 +489,17 @@ func (r *Runner) authorizeAttempt(ctx context.Context, job registry.DownloadJob,
 	candidate, err := attemptCandidate(attempt)
 	if err != nil {
 		return auth, Candidate{}, err
+	}
+	if attempt.DownloaderKind == rules.SourceKindPan {
+		if !auth.decision.Allows(rules.SourceKindPan) || !r.matchesAttemptTarget(attempt) || candidate.PayloadKind != "delivery" ||
+			attempt.PayloadSHA256 == nil || candidate.PayloadSHA256 != *attempt.PayloadSHA256 || attempt.ExternalID == nil || *attempt.ExternalID != candidate.ExternalID ||
+			candidate.Provider != r.delivery.Provider || candidate.Manifest || candidate.Selective || candidate.Imported {
+			return auth, Candidate{}, fmt.Errorf("%w: invalid delivery binding", ErrAuthorization)
+		}
+		return auth, candidate, r.checkAttemptQuality(ctx, job, attempt, candidate, auth.quality)
+	}
+	if !auth.decision.Allows(rules.SourceKindBT) {
+		return auth, Candidate{}, ErrAuthorization
 	}
 	if candidate.Imported && (job.Authorization != registry.JobAuthorizationManual || r.input == nil || attempt.PayloadSHA256 == nil || *attempt.PayloadSHA256 != r.input.SHA256) {
 		return auth, Candidate{}, fmt.Errorf("%w: imported payload is outside the original manual grant", ErrAuthorization)

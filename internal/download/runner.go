@@ -15,20 +15,22 @@ import (
 )
 
 type Runner struct {
-	input *StoredPayload
-	cfg   Config
+	input    *StoredPayload
+	handoff  *StoredPayload
+	kinds    []string
+	delivery *Drive
+	cfg      Config
 }
 
 func New(cfg Config) (*Runner, error) {
-	if cfg.Policy == nil || cfg.Store == nil || cfg.Adapter == nil {
-		return nil, errors.New("download: policy, store and downloader adapter are required")
+	if cfg.Policy == nil || cfg.Store == nil || cfg.Adapter == nil && len(cfg.Drives) == 0 {
+		return nil, errors.New("download: policy, store and a delivery channel are required")
 	}
 	for name, path := range map[string]string{
-		"media root":         cfg.MediaRoot,
-		"private directory":  cfg.PrivateDir,
-		"staging directory":  cfg.StagingDir,
-		"lock directory":     cfg.LockDir,
-		"download save path": cfg.SavePath,
+		"media root":        cfg.MediaRoot,
+		"private directory": cfg.PrivateDir,
+		"staging directory": cfg.StagingDir,
+		"lock directory":    cfg.LockDir,
 	} {
 		if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) {
 			return nil, fmt.Errorf("download: %s must be an absolute path", name)
@@ -37,23 +39,31 @@ func New(cfg Config) (*Runner, error) {
 	if libraryfile.WithinRoot(cfg.MediaRoot, cfg.StagingDir) || libraryfile.WithinRoot(cfg.MediaRoot, cfg.PrivateDir) {
 		return nil, errors.New("download: private payload/staging directories must be outside the media scan root")
 	}
-	if strings.TrimSpace(cfg.Category) == "" {
+	if cfg.Adapter != nil && !filepath.IsAbs(cfg.SavePath) {
+		return nil, errors.New("download: download save path must be an absolute path")
+	}
+	if cfg.Adapter != nil && strings.TrimSpace(cfg.Category) == "" {
 		return nil, errors.New("download: an explicit adapter category is required for exact reconciliation")
 	}
 	if err := rules.ValidateDownloadRules(cfg.Policy.DownloadConfig()); err != nil {
 		return nil, err
 	}
-	if cfg.AdapterKind == "" {
-		cfg.AdapterKind = cfg.Adapter.Kind()
+	if cfg.Adapter != nil {
+		if cfg.AdapterKind == "" {
+			cfg.AdapterKind = cfg.Adapter.Kind()
+		}
+		if cfg.AdapterInstanceID == "" {
+			cfg.AdapterInstanceID = cfg.Adapter.InstanceID()
+		}
+		if cfg.AdapterKind == "" || cfg.AdapterInstanceID == "" {
+			return nil, errors.New("download: adapter kind/instance are required")
+		}
+		if cfg.Indexer == nil {
+			cfg.Indexer, _ = cfg.Adapter.(BTIndexer)
+		}
 	}
-	if cfg.AdapterInstanceID == "" {
-		cfg.AdapterInstanceID = cfg.Adapter.InstanceID()
-	}
-	if cfg.AdapterKind == "" || cfg.AdapterInstanceID == "" {
-		return nil, errors.New("download: adapter kind/instance are required")
-	}
-	if cfg.Indexer == nil {
-		cfg.Indexer, _ = cfg.Adapter.(BTIndexer)
+	if err := validateDrives(&cfg); err != nil {
+		return nil, err
 	}
 	if len(cfg.Instances) != 0 {
 		instances := make(map[string]Instance, len(cfg.Instances))
@@ -112,7 +122,11 @@ func (r *Runner) adapterHandle(id string) ExternalHandle {
 }
 
 func (r *Runner) matchesAttemptTarget(attempt registry.DownloadAttempt) bool {
-	return attempt.DownloaderKind == r.cfg.AdapterKind && attempt.DownloaderInstanceID == r.cfg.AdapterInstanceID &&
+	if attempt.DownloaderKind == rules.SourceKindPan {
+		d := r.delivery
+		return d != nil && attempt.DownloaderInstanceID == d.ID && attempt.Category != nil && *attempt.Category == d.Identity && attempt.SavePath != nil && *attempt.SavePath == d.Root
+	}
+	return r.cfg.Adapter != nil && attempt.DownloaderKind == r.cfg.AdapterKind && attempt.DownloaderInstanceID == r.cfg.AdapterInstanceID &&
 		attempt.SavePath != nil && filepath.Clean(*attempt.SavePath) == filepath.Clean(r.cfg.SavePath) &&
 		attempt.Category != nil && *attempt.Category == r.cfg.Category
 }

@@ -81,6 +81,9 @@ func (s *FilePayloadStore) Read(ctx context.Context, ref, expectedSHA256 string)
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
+	if len(expectedSHA256) == sha256.Size*2 && ref == expectedSHA256+".payload" && filepath.Base(ref) == ref {
+		ref = filepath.Join(s.dir, ref)
+	}
 	if !filepath.IsAbs(ref) {
 		return nil, errors.New("download: payload ref must be absolute")
 	}

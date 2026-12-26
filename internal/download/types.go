@@ -311,6 +311,7 @@ type Config struct {
 	Policy        Policy
 	Store         Store
 	Adapter       BTDownloader
+	Drives        []Drive
 	Indexer       BTIndexer
 	Instances     map[string]Instance
 	Identity      string

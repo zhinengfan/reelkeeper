@@ -112,6 +112,8 @@ func (r *DownloadRules) unmarshalDownloadField(key string, node *yaml.Node) erro
 		return node.Decode(&r.Auto)
 	case "kinds":
 		return node.Decode(&r.Kinds)
+	case "skip_failed_sources":
+		return node.Decode(&r.SkipFailedSources)
 	case "auto_grants":
 		if node.Kind != yaml.SequenceNode || len(node.Content) == 0 {
 			return errors.New("download.auto_grants requires intent or follow_favorite")

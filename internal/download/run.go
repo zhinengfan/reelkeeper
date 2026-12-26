@@ -12,6 +12,7 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
@@ -138,7 +139,7 @@ func (r *Runner) resumeWaiting(ctx context.Context, job registry.DownloadJob) (r
 			return job, "attempt", err
 		}
 		if _, _, err := r.authorizeAttempt(ctx, job, attempt); err != nil {
-			if resume == registry.JobQueued {
+			if resume == registry.JobQueued && attempt.DownloaderKind != rules.SourceKindPan {
 				return r.queuedDenial(ctx, job, attempt, err)
 			}
 			return r.authorizationFailure(ctx, job, err)
@@ -180,8 +181,14 @@ func (r *Runner) advanceOne(ctx context.Context, job registry.DownloadJob, scope
 	case registry.JobSearching:
 		return r.advanceSearching(ctx, job, scope...)
 	case registry.JobQueued:
+		if r.delivery != nil {
+			return r.advanceDelivery(ctx, job)
+		}
 		return r.advanceQueued(ctx, job)
 	case registry.JobDownloading:
+		if r.delivery != nil {
+			return r.advanceDelivery(ctx, job)
+		}
 		return r.advanceDownloading(ctx, job)
 	case registry.JobVerifying:
 		return r.advanceVerifying(ctx, job)
@@ -259,10 +266,13 @@ func (r *Runner) Recover(ctx context.Context) (RecoveryReport, error) {
 		if job.State == registry.JobIngesting {
 			continue
 		}
-		if job.State == registry.JobQueued {
+		if job.State == registry.JobQueued || job.State == registry.JobDownloading {
 			a, err := r.latestAttempt(ctx, job.ID)
 			if err != nil {
 				report.Errors = append(report.Errors, err.Error())
+				continue
+			}
+			if a.DownloaderKind == rules.SourceKindPan {
 				continue
 			}
 			c, err := attemptCandidate(a)

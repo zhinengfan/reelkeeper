@@ -36,6 +36,13 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 	if ledger.SourceRelPath == nil || ledger.Bytes == nil {
 		return r.failStep(ctx, job, "ledger", "selected source evidence missing")
 	}
+	if attempt.DownloaderKind == rules.SourceKindPan {
+		spec, err := r.deliveryInput(ctx, job, attempt)
+		if err != nil || deliveryName(spec) != *ledger.SourceRelPath || spec.Bytes != *ledger.Bytes || ledger.SHA256 == nil {
+			return r.waitDelivery(ctx, job, "delivery_record", 1)
+		}
+		return r.verifySource(ctx, job, attempt, ledger, authorization, candidate, ExternalFile{Name: *ledger.SourceRelPath, Size: spec.Bytes}, "")
+	}
 	handle := r.adapterHandle(*attempt.ExternalID)
 	state, found, err := r.cfg.Adapter.Inspect(ctx, handle)
 	if err != nil || !found || !exactExternalState(state, handle, r.cfg.SavePath, r.cfg.Category) || (!candidate.Selective && (!state.Complete || state.Progress < 1)) {
@@ -64,6 +71,10 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 	if err != nil {
 		return r.sourceFailure(ctx, job, err)
 	}
+	return r.verifySource(ctx, job, attempt, ledger, authorization, candidate, selected, source)
+}
+
+func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, ledger registry.DownloadAttemptEpisode, authorization jobAuthorization, candidate Candidate, selected ExternalFile, source string) (registry.DownloadJob, string, error) {
 	episode, err := r.cfg.Store.GetEpisode(ctx, job.TMDBID, *job.Season, *job.Episode)
 	if ctx.Err() != nil {
 		return job, "episode_metadata", ctx.Err()
@@ -75,7 +86,7 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 	if err != nil {
 		return r.failStep(ctx, job, "episode_metadata", err.Error())
 	}
-	if _, known := rules.QualityRank(candidate.Quality); !known {
+	if _, known := rules.QualityRank(candidate.Quality); !known && attempt.DownloaderKind != rules.SourceKindPan {
 		capacity, err := r.checkCapacity(ctx, authorization.config, selected.Size)
 		if err != nil {
 			return job, "capacity", err
@@ -118,7 +129,25 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 		return r.failStep(ctx, job, "staging_filesystem", "private staging and destination media root are on different filesystems")
 	}
 	stagePath := filepath.Join(stageDir, filepath.Base(selected.Name))
-	_, dev, ino, digest, err := copyToStaging(ctx, source, stagePath, selected.Size)
+	var dev, ino uint64
+	var digest string
+	if attempt.DownloaderKind == rules.SourceKindPan {
+		step, err := r.cfg.Store.DeliveryStep(ctx, attempt.ID, registry.DeliveryFetch)
+		if err != nil {
+			return job, "delivery_receipt", err
+		}
+		receipt, err := r.stagedReceipt(ctx, step)
+		if err != nil {
+			return r.waitDelivery(ctx, job, "delivery_record", 1)
+		}
+		observed, err := stageEvidence(ctx, stagePath, selected.Size, *ledger.SHA256)
+		if err != nil || observed != receipt {
+			return r.waitDelivery(ctx, job, "staging_changed", 1)
+		}
+		dev, ino, digest = receipt.Dev, receipt.Ino, receipt.Digest
+	} else {
+		_, dev, ino, digest, err = copyToStaging(ctx, source, stagePath, selected.Size)
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return r.sourceFailure(ctx, job, err)
 	}
@@ -161,13 +190,16 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 		}
 	}
 	if err != nil {
+		if attempt.DownloaderKind == rules.SourceKindPan && toolUnavailable(err) {
+			return r.waitForVerifier(ctx, job, authorization.config)
+		}
 		if removeErr := removeExactFile(stagePath, dev, ino, selected.Size, digest); removeErr != nil {
 			return r.failStep(ctx, job, "staging_cleanup", removeErr.Error())
 		}
 		if toolUnavailable(err) {
 			return r.waitForVerifier(ctx, job, authorization.config)
 		}
-		if reason := verificationRejection(verification, err, digest); reason != "" && (candidate.Manifest || job.UpgradeFrom != nil) {
+		if reason := verificationRejection(verification, err, digest); reason != "" && attempt.DownloaderKind != rules.SourceKindPan && (candidate.Manifest || job.UpgradeFrom != nil) {
 			return r.rejectFile(ctx, job, attempt, ledger, reason, candidate.Manifest)
 		}
 		return r.failStep(ctx, job, "verification", err.Error())

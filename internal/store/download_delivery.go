@@ -38,6 +38,7 @@ func (s DownloadSubmission) validateDelivery(a registry.DownloadAttempt) error {
 	e := s.Episode
 	if a.DownloaderKind != rules.SourceKindPan || a.DownloaderInstanceID == "" || a.SavePath == nil || !filepath.IsAbs(*a.SavePath) ||
 		a.ExternalID == nil || !deliveryDigest(*a.ExternalID) || a.PayloadSHA256 == nil || !deliveryDigest(*a.PayloadSHA256) ||
+		a.PayloadRef == nil || *a.PayloadRef != *a.PayloadSHA256+".payload" ||
 		e.Bytes == nil || *e.Bytes <= 0 || e.SourceRelPath == nil || !filepath.IsLocal(*e.SourceRelPath) ||
 		e.SourceFileIndex != nil || s.Torrent != (registry.DownloadTorrent{}) {
 		return ErrInvalidTransition

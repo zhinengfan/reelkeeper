@@ -85,13 +85,14 @@ type Schedule struct {
 }
 
 type Saving struct {
-	Kinds         []string `json:"kinds"`
-	Preferred     string   `json:"preferred"`
-	Minimum       string   `json:"minimum"`
-	Packs         bool     `json:"packs"`
-	Manual        bool     `json:"manual"`
-	Intent        bool     `json:"intent"`
-	Follow        bool     `json:"follow"`
-	Seasons       []int    `json:"seasons,omitempty"`
-	FutureSeasons bool     `json:"future_seasons,omitempty"`
+	SkipFailedSources bool     `json:"skip_failed_sources"`
+	Kinds             []string `json:"kinds"`
+	Preferred         string   `json:"preferred"`
+	Minimum           string   `json:"minimum"`
+	Packs             bool     `json:"packs"`
+	Manual            bool     `json:"manual"`
+	Intent            bool     `json:"intent"`
+	Follow            bool     `json:"follow"`
+	Seasons           []int    `json:"seasons,omitempty"`
+	FutureSeasons     bool     `json:"future_seasons,omitempty"`
 }

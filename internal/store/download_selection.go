@@ -180,21 +180,21 @@ func rejectDownloadFile(ctx context.Context, tx *sql.Tx, job registry.DownloadJo
 	return nil
 }
 
-// DownloadReservations counts preallocation once per torrent and one private
-// copy per unverified episode. Pending unrelated jobs do not reserve space
-// until their transfer has been submitted.
+// Every instance shares private staging. Count the source preallocation once
+// per torrent on the requested downloader and each unverified copy once.
 func (s *Store) DownloadReservations(ctx context.Context, kind, instance, hash string) (download, staging int64, err error) {
 	err = s.db.QueryRowContext(ctx, `WITH active AS (
- SELECT a.external_id AS hash, CAST(json_extract(a.candidate_snapshot, '$.size') AS INTEGER) AS total,
+ SELECT a.downloader_kind AS kind,a.downloader_instance_id AS instance,
+        a.external_id AS hash, CAST(json_extract(a.candidate_snapshot, '$.size') AS INTEGER) AS total,
         e.bytes, a.last_downloaded, j.state, a.submitted_at IS NOT NULL OR a.submission_state='confirmed' AS started
  FROM download_attempt a JOIN download_job j ON j.id=a.job_id AND j.attempt_no=a.generation
  JOIN download_attempt_episode e ON e.attempt_id=a.id
- WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND e.state='planned'
- AND j.state NOT IN ('completed','failed','canceled')
+ WHERE e.state='planned' AND e.sha256 IS NULL AND j.state NOT IN ('completed','failed','canceled')
 ), reservations AS (
- SELECT CASE WHEN max(state!='verifying') THEN max(0,max(total)-sum(min(COALESCE(bytes,total),last_downloaded))) ELSE 0 END AS remaining,
+ SELECT CASE WHEN kind='bt' AND kind=?1 AND instance=?2 AND max(state!='verifying')
+    THEN max(0,max(total)-sum(min(COALESCE(bytes,total),last_downloaded))) ELSE 0 END AS remaining,
         sum(COALESCE(bytes,total)) AS copies
- FROM active GROUP BY hash HAVING hash=? OR max(started)
+ FROM active GROUP BY kind,instance,hash HAVING (kind=?1 AND instance=?2 AND hash=?3) OR max(started)
 )
 SELECT COALESCE(sum(remaining),0),COALESCE(sum(copies),0) FROM reservations`, kind, instance, hash).Scan(&download, &staging)
 	return

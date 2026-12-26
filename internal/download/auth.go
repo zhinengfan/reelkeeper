@@ -77,7 +77,7 @@ func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gat
 	} else {
 		q = auth.currentQuality(*in.job, in.intent)
 	}
-	result := gateDecision{quality: q, blocked: true, allowedKinds: route.DownloadKinds}
+	result := gateDecision{quality: q, blocked: true, allowedKinds: r.availableKinds(route.DownloadKinds)}
 	deny := func(reason string) (gateDecision, error) { result.skip = reason; return result, nil }
 
 	if reason := unsupportedPolicyReason(cfg); reason != "" {
@@ -85,7 +85,7 @@ func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gat
 		result.unsupported = true
 		return deny(reason)
 	}
-	if !manual && !cfg.Auto || !strings.EqualFold(route.Action, rules.ActionDownload) || !route.Download || !route.Allows(rules.SourceKindBT) {
+	if !manual && !cfg.Auto || !strings.EqualFold(route.Action, rules.ActionDownload) || !route.Download || len(result.allowedKinds) == 0 {
 		result.detail = route.Denial
 		return deny("route_permission")
 	}
@@ -123,7 +123,7 @@ func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gat
 		if decision.Favorite == nil || decision.Intent.ID != grant.IntentID || decision.Intent.Revision != grant.IntentRevision {
 			return deny("intent_stale")
 		}
-		result.allowedKinds = allowedKinds(route.DownloadKinds, decision)
+		result.allowedKinds = allowedKinds(result.allowedKinds, decision)
 		if len(result.allowedKinds) == 0 {
 			return deny("channel_not_allowed")
 		}
@@ -217,7 +217,14 @@ func (r *Runner) authorize(ctx context.Context, expected registry.DownloadJob) (
 	if job.Season == nil || job.Episode == nil {
 		return denied, ErrUnsupported
 	}
-	proof, err := r.cfg.Store.CheckJobSaveGrant(ctx, job, rules.SourceKindBT)
+	available := r.availableKinds([]string{rules.SourceKindBT, rules.SourceKindPan})
+	if len(available) == 0 {
+		return denied, errTarget
+	}
+	proof, err := r.cfg.Store.CheckJobSaveGrant(ctx, job, available[0])
+	if err == nil && proof.Reason == "channel_not_allowed" && len(available) > 1 {
+		proof, err = r.cfg.Store.CheckJobSaveGrant(ctx, job, available[1])
+	}
 	if err != nil {
 		return denied, err
 	}
@@ -266,10 +273,13 @@ func (r *Runner) authorize(ctx context.Context, expected registry.DownloadJob) (
 		}
 		return denied, fmt.Errorf("%w: %s", cause, gate.skip)
 	}
+	auth.decision.DownloadKinds = gate.allowedKinds
 	auth.localQuality, auth.quality = gate.localQuality, gate.quality
-	caps := r.cfg.Adapter.Capabilities()
-	if !caps.Submit || !caps.Inspect || !caps.ListFiles {
-		return denied, fmt.Errorf("%w: adapter lacks required capabilities", ErrUnsupported)
+	if auth.decision.Allows(rules.SourceKindBT) {
+		caps := r.cfg.Adapter.Capabilities()
+		if !caps.Submit || !caps.Inspect || !caps.ListFiles {
+			return denied, fmt.Errorf("%w: adapter lacks required capabilities", ErrUnsupported)
+		}
 	}
 	return auth, nil
 }

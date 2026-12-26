@@ -165,3 +165,25 @@ func episodes(base string) (first, last int, reason string) {
 	}
 	return
 }
+
+// DeliveryMatches allows a client manifest to supply a missing number, never
+// to override a conflicting episode, split file, extra or range.
+func DeliveryMatches(name string, season, episode int, explicit bool) bool {
+	if !bt.IsVideoPath(name) || bt.IsSamplePath(name) || extra.MatchString(name) || season <= 0 || episode <= 0 {
+		return false
+	}
+	s, ok := bt.PackSeason(name)
+	if !ok || s != 0 && s != season {
+		return false
+	}
+	base := strings.TrimSuffix(path.Base(name), path.Ext(name))
+	first, last, reason := episodes(base)
+	if reason != "" || first != last || first != 0 && first != episode {
+		return false
+	}
+	if explicit {
+		return true
+	}
+	own, ok := bt.PackSeason(base)
+	return ok && own == season && first == episode
+}

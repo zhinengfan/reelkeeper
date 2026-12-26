@@ -51,6 +51,7 @@ func (p *Plan) saveRules(raw []byte, v Saving) error {
 		v.Kinds = nil
 	}
 	doc.set(download, "kinds", v.Kinds)
+	doc.set(download, "skip_failed_sources", v.SkipFailedSources)
 	if v.Packs {
 		if v.Intent || v.Follow {
 			doc.set(download, "allow_pack", "auto")
@@ -141,7 +142,7 @@ func ReadSaving(raw []byte) (Saving, error) {
 	if err := yaml.Unmarshal(raw, &set); err != nil {
 		return Saving{}, ErrInvalid
 	}
-	s := Saving{Kinds: set.Download.Kinds, Packs: set.Download.AllowPack.Allows(true)}
+	s := Saving{SkipFailedSources: set.Download.SkipFailedSources, Kinds: set.Download.Kinds, Packs: set.Download.AllowPack.Allows(true)}
 	if set.Download.Auto {
 		s.Intent = len(set.Download.AutoGrants) == 0 || slices.Contains(set.Download.AutoGrants, "intent")
 	}
