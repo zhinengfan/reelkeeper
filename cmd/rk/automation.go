@@ -77,14 +77,19 @@ func saveIntervals(doc *config.Sources, opts *serveOptions) saveStatus {
 }
 
 type saveController struct {
-	opts    *serveOptions
-	global  *globalOptions
-	reports saveReports
-	mu      sync.Mutex
-	status  saveStatus
-	cancel  context.CancelFunc
-	reload  chan struct{}
-	check   chan struct{}
+	opts      *serveOptions
+	global    *globalOptions
+	reports   saveReports
+	switching sync.Mutex
+	activeMu  sync.RWMutex
+	active    *store.Store
+	mu        sync.Mutex
+	revision  string
+	quiet     chan struct{}
+	status    saveStatus
+	cancel    context.CancelFunc
+	reload    chan struct{}
+	check     chan struct{}
 }
 
 func newSaveController(global *globalOptions, opts *serveOptions) *saveController {
@@ -122,24 +127,78 @@ func (c *saveController) checkNow() {
 	}
 }
 
+// pause drains the previous cycle before publishing new credentials or grants.
+// The caller must resume, including when publication fails.
+func (c *saveController) pause(ctx context.Context) (func(), error) {
+	c.switching.Lock()
+	c.mu.Lock()
+	quiet := c.quiet
+	if c.cancel != nil {
+		c.cancel()
+	}
+	c.mu.Unlock()
+	resume := func() {
+		c.reloadConfig()
+		c.switching.Unlock()
+	}
+	if quiet != nil {
+		select {
+		case <-quiet:
+		case <-ctx.Done():
+			resume()
+			return nil, ctx.Err()
+		}
+	}
+	return resume, nil
+}
+
+func (c *saveController) runningRevision() string {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.revision
+}
+
 func (c *saveController) start(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
 		for ctx.Err() == nil {
+			c.switching.Lock()
 			child, cancel := context.WithCancel(ctx)
+			quiet := make(chan struct{})
 			c.mu.Lock()
 			select {
 			case <-c.reload:
 			default:
 			}
-			c.cancel = cancel
+			c.cancel, c.quiet = cancel, quiet
 			c.mu.Unlock()
+			c.switching.Unlock()
+			base, loadErr := rules.ReadSnapshot(resolveDataDir(c.global))
 			cycle := c.build()
-			c.publish(cycle.status)
+			rev := ""
+			if loadErr == nil {
+				rev = base.Revision()
+				if current, err := rules.ReadSnapshot(base.Dir); err != nil || current.Revision() != rev {
+					cancel()
+					c.reloadConfig()
+				}
+			}
+			c.activeMu.Lock()
+			if cycle.stack != nil {
+				c.active = cycle.stack.store
+			}
+			c.activeMu.Unlock()
+			c.mu.Lock()
+			c.status, c.revision = cycle.status, rev
+			c.mu.Unlock()
 			cycle.run(child, c.check, c.publish)
+			c.activeMu.Lock()
+			c.active = nil
 			cycle.stack.Close()
+			c.activeMu.Unlock()
 			cancel()
+			close(quiet)
 			select {
 			case <-ctx.Done():
 				return

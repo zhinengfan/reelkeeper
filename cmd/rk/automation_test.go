@@ -136,3 +136,34 @@ func TestSavedSettingsActivateWithoutPlaybackOrRestart(t *testing.T) {
 		t.Fatal("disabled executor touched a service")
 	}
 }
+
+func TestSaveControllerPausesUntilPublicationCompletes(t *testing.T) {
+	e := newWiringEnv(t)
+	e.sourcesYAML(t, e.goodBTEntries())
+	e.writeRules(t, "routing: []\n")
+	c := newSaveController(&globalOptions{config: e.dir}, &serveOptions{})
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	done := c.start(ctx)
+	defer func() { cancel(); <-done }()
+	for c.runningRevision() == "" && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	prev := c.runningRevision()
+	resume, err := c.pause(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	e.writeRules(t, "routing: []\n# updated\n")
+	c.reloadConfig()
+	before := c.runningRevision()
+	resume()
+	if before != prev {
+		t.Fatal("read draft while held")
+	}
+	for c.runningRevision() == prev && ctx.Err() == nil {
+		time.Sleep(time.Millisecond)
+	}
+	if ctx.Err() != nil {
+		t.Fatal("new configuration not loaded")
+	}
+}
