@@ -513,13 +513,8 @@ type Downloader interface {
 // DownloaderFunc adapts a function to Downloader.
 type DownloaderFunc func(ctx context.Context, req DownloadRequest) (*DownloadResult, error)
 
-// LandingPlanner is the strategy seam to the explicit-save planner (*download.Runner,
-// reusing the full Plan pass's rules/save-intent/withdrawal/local-file gates but
-// writing jobs for one tmdb_id only). It never executes a download: the engine must
-// never call RunDue or any blocking operation through this seam. A nil planner keeps
-// the legacy behaviour (BT channel_unsupported, pan synchronous downloader).
-type LandingPlanner interface {
-	PlanTitle(ctx context.Context, now time.Time, tmdbID int64) (download.PlanReport, error)
+type LandingReports interface {
+	ReportForTitle(tmdbID int64) (download.PlanReport, error)
 }
 
 // PrepareRequest asks a landing adapter to make a share identity readable under the
@@ -683,7 +678,7 @@ type Engine struct {
 	sources      SourceFinder
 	materializer Materializer
 	downloader   Downloader
-	landing      LandingPlanner
+	landing      LandingReports
 	preparer     TransferPreparer
 	staging      StagingAuditor
 
@@ -749,10 +744,7 @@ func WithStagingAuditor(a StagingAuditor) Option { return func(e *Engine) { e.st
 // media library and records the resulting files (kind=mp4).
 func WithDownloader(d Downloader) Option { return func(e *Engine) { e.downloader = d } }
 
-// WithLandingPlanner installs the explicit-save planning strategy. It is
-// optional: without it the BT branch stays channel_unsupported and
-// Available/Watching keep their existing user-state decisions.
-func WithLandingPlanner(p LandingPlanner) Option { return func(e *Engine) { e.landing = p } }
+func WithLandingReports(p LandingReports) Option { return func(e *Engine) { e.landing = p } }
 
 // WithEventSink installs the delivery side of the event stream.
 //
@@ -1386,12 +1378,8 @@ func (e *Engine) advanceSourced(ctx context.Context, title *registry.Title) *Ste
 	}
 
 	if rules.IsDownloadKind(sourceKind(usable[0])) {
-		// With a planner installed, BT is a planning decision rather than a
-		// synchronous download. The planner re-reads permissions, save intents,
-		// withdrawals/exclusions and local files for this title only; lifecycle
-		// never waits for qBittorrent and never calls the executor.
 		if sourceKind(usable[0]) == rules.SourceKindBT && e.landing != nil {
-			return e.advanceBTWithPlanner(ctx, title, usable, resolution.Decision)
+			return e.advanceBTFromReport(ctx, title, usable, resolution.Decision)
 		}
 		if withdrawals.activeFor(title.TMDBID) {
 			if step := e.checkLandingWithdrawal(ctx, title, usable[0]); step != nil {
@@ -1478,14 +1466,8 @@ func (e *Engine) advanceSourced(ctx context.Context, title *registry.Title) *Ste
 	return e.transition(ctx, title, registry.StateMaterialized, ActionMaterialize, detail)
 }
 
-// advanceBTWithPlanner is the BT branch when an explicit-save planner is wired.
-// The planner owns the authorization: it re-reads the routing rule, active save
-// intent, withdrawals/exclusions, existing jobs and local files for this title.
-// Lifecycle only interprets the report. A created job is a same-state outcome — a
-// queued torrent is not a materialized episode; the title moves only when local
-// files are registered and present on disk.
-func (e *Engine) advanceBTWithPlanner(ctx context.Context, title *registry.Title, sources []registry.Source, decision rules.RouteDecision) *Step {
-	report, err := e.landing.PlanTitle(ctx, e.now(), title.TMDBID)
+func (e *Engine) advanceBTFromReport(ctx context.Context, title *registry.Title, sources []registry.Source, decision rules.RouteDecision) *Step {
+	report, err := e.landing.ReportForTitle(title.TMDBID)
 	if err != nil {
 		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "plan bt landing",
 			fmt.Errorf("plan bt landing for title %d: %w", title.TMDBID, err))
@@ -1601,16 +1583,11 @@ func (e *Engine) btLandingComplete(ctx context.Context, title *registry.Title, s
 	return true, fmt.Sprintf("all %d expected episode(s) have a registered local file", len(expected))
 }
 
-// savePlanDecision runs the explicit-save planner after the user state has been
-// read but before Available/Watching decide a transition. A queued job returns a
-// same-state Step and short-circuits the move. The second return value is a
-// diagnostic note appended to whatever state decision the caller still makes: a
-// planning error never changes that decision, but is never swallowed.
 func (e *Engine) savePlanDecision(ctx context.Context, title *registry.Title) (*Step, string) {
 	if e == nil || e.landing == nil {
 		return nil, ""
 	}
-	report, err := e.landing.PlanTitle(ctx, e.now(), title.TMDBID)
+	report, err := e.landing.ReportForTitle(title.TMDBID)
 	if err != nil {
 		return nil, fmt.Sprintf("save plan error: %v", err)
 	}

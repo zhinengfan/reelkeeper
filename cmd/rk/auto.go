@@ -299,6 +299,7 @@ func reasonDistribution(reasons map[string]int) string {
 // autoBuildOptions is what the stack needs from configuration. Both `rk auto`
 // and the `rk serve` timer build the same stack from it.
 type autoBuildOptions struct {
+	reports          *saveReports
 	sourcesPath      string
 	mediaRoot        string // Empty = read fntv.media_root from sources.yaml.
 	serveURL         string
@@ -340,21 +341,18 @@ type autoBuildOptions struct {
 // autoStack is one fully wired round: store, lifecycle engine, discovery,
 // optional webhook bus.
 type autoStack struct {
-	store  *store.Store
-	aux    *lifecycle.RegistryStore
-	engine *lifecycle.Engine
-	bus    *events.Bus
+	syncController *saveController
+	store          *store.Store
+	aux            *lifecycle.RegistryStore
+	engine         *lifecycle.Engine
+	bus            *events.Bus
 
 	// panDownloader is non-nil exactly when lifecycle.WithDownloader received
 	// it. Keeping the pointer here makes the wiring observable in startup logs
 	// and tests without exporting anything from internal/lifecycle.
-	panDownloader *pan.Downloader
-	// downloadRunner is the optional download executor. It is non-nil only when
-	// --download was explicitly requested, the round is not --dry-run and BT
-	// wiring succeeded. Lifecycle receives it as the landing planner; the serve
-	// timer drives the same instance from a separate ticker. The interface (not
-	// *download.Runner) lets tests inject a counting fake.
+	panDownloader  *pan.Downloader
 	downloadRunner downloadOps
+	reports        *saveReports
 	// panHandoff is non-nil when `transfer.qas` is configured: it is the same
 	// downloader, wrapped with the share → mount handoff and the
 	// post-registration staging cleanup. The engine receives this one instead, so
@@ -547,6 +545,7 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 	}
 	stack := &autoStack{
 		store:         registryStore,
+		reports:       opts.reports,
 		maintainLimit: opts.maintainLimit,
 		warnf:         warnf,
 	}
@@ -793,11 +792,14 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 			return nil, fmt.Errorf("auto: enable BT downloads: %w", buildErr)
 		default:
 			stack.downloadRunner = runner
-			engineOpts = append(engineOpts, lifecycle.WithLandingPlanner(runner))
+			stack.reports = &saveReports{}
 			infof("%s. Explicit saves create requested jobs without calling qB here", wiring.Summary)
 		}
 	}
 
+	if stack.reports != nil {
+		engineOpts = append(engineOpts, lifecycle.WithLandingReports(stack.reports))
+	}
 	stack.engine = lifecycle.New(registryStore, ruleEngine, engineOpts...)
 	return stack, nil
 }
@@ -857,6 +859,14 @@ func (s *autoStack) releaseVerifierRoundState() {
 // process builds one stack and runs dozens of rounds, and a transient TMDB error
 // in round N must not make round N+1 skip the title.
 func (s *autoStack) Run(ctx context.Context, opts pipeline.Options) (*pipeline.RunReport, error) {
+	var planErrors []string
+	if s.downloadRunner != nil && !opts.DryRun {
+		report, err := s.reports.plan(ctx, s.downloadRunner, time.Now())
+		if err != nil {
+			return nil, fmt.Errorf("plan saves: %w", err)
+		}
+		planErrors = report.Errors
+	}
 	if s.matcher != nil {
 		s.matcher.beginRound()
 	}
@@ -880,7 +890,11 @@ func (s *autoStack) Run(ctx context.Context, opts pipeline.Options) (*pipeline.R
 		Maintain: newMaintainFunc(s, maintainOptions{limit: s.maintainLimit, dryRun: opts.DryRun}),
 		Now:      time.Now,
 	})
-	return runner.RunOnce(ctx, opts)
+	result, err := runner.RunOnce(ctx, opts)
+	if result != nil {
+		result.ErrorMessages = append(result.ErrorMessages, planErrors...)
+	}
+	return result, err
 }
 
 // Close releases the bus, the aux handle and the registry, in that order: the

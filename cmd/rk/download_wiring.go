@@ -1,7 +1,6 @@
 package main
 
 import (
-	"context"
 	"errors"
 	"fmt"
 	"path/filepath"
@@ -11,20 +10,14 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/download"
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
-	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/source/bt"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
-// downloadOps is the executor seam used by every command and by the auto
-// stack. *download.Runner satisfies it; tests inject a counting fake so no
-// Prowlarr/qB request ever leaves the process.
 type downloadOps interface {
-	RunDue(context.Context, int) (download.RunReport, error)
-	Recover(context.Context) (download.RecoveryReport, error)
-	Cancel(context.Context, int64, int64) (registry.DownloadJob, error)
-	PlanTitle(context.Context, time.Time, int64) (download.PlanReport, error)
+	download.Planner
+	download.Executor
 }
 
 // errNoBTSource is the one "degrade" case: sources.yaml carries no bt[] entry

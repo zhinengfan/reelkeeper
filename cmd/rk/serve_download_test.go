@@ -58,8 +58,8 @@ func (o *loopingOps) Cancel(context.Context, int64, int64) (registry.DownloadJob
 	return registry.DownloadJob{}, nil
 }
 
-func (o *loopingOps) PlanTitle(context.Context, time.Time, int64) (download.PlanReport, error) {
-	o.emit("PlanTitle")
+func (o *loopingOps) Plan(context.Context, time.Time) (download.PlanReport, error) {
+	o.emit("Plan")
 	return download.PlanReport{}, nil
 }
 
@@ -79,15 +79,10 @@ func waitForCall(t *testing.T, ops *loopingOps, want string) {
 	}
 }
 
-func TestStartDownloadLoopDisabledStartsNoGoroutine(t *testing.T) {
+func TestDisabledDownloadCycleDoesNotRun(t *testing.T) {
 	ops := newLoopingOps()
-	if done := startDownloadLoop(context.Background(), ops, 0); done != nil {
-		t.Fatal("interval 0 returned a done channel (a goroutine was started)")
-	}
-	if done := startDownloadLoop(context.Background(), nil, time.Millisecond); done != nil {
-		t.Fatal("nil executor returned a done channel")
-	}
-	time.Sleep(20 * time.Millisecond)
+	cycle := saveCycle{ops: ops}
+	cycle.run(context.Background(), nil, func(saveStatus) {})
 	if calls := ops.snapshot(); len(calls) != 0 {
 		t.Fatalf("disabled loop called executor: %v", calls)
 	}
@@ -97,10 +92,10 @@ func TestStartDownloadLoopRecoversOnceBeforeFirstRunDueAndStopsCleanly(t *testin
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	ops := newLoopingOps()
-	done := startDownloadLoop(ctx, ops, 5*time.Millisecond)
-	if done == nil {
-		t.Fatal("enabled interval returned nil done channel")
-	}
+	done := make(chan struct{})
+	cycle := saveCycle{ops: ops}
+	cycle.status.Download.every(5*time.Millisecond, 0)
+	go func() { defer close(done); cycle.run(ctx, nil, func(saveStatus) {}) }()
 	waitForCall(t, ops, "Recover")
 	waitForCall(t, ops, "RunDue(limit=0)")
 	waitForCall(t, ops, "RunDue(limit=0)") // second tick must not Recover again

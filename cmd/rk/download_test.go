@@ -67,8 +67,8 @@ func (f *fakeDownloadOps) Cancel(_ context.Context, jobID, version int64) (regis
 	return out, nil
 }
 
-func (f *fakeDownloadOps) PlanTitle(context.Context, time.Time, int64) (download.PlanReport, error) {
-	f.calls = append(f.calls, "PlanTitle")
+func (f *fakeDownloadOps) Plan(context.Context, time.Time) (download.PlanReport, error) {
+	f.calls = append(f.calls, "Plan")
 	return download.PlanReport{}, nil
 }
 
@@ -196,14 +196,25 @@ func TestRunDownloadRoundSharesOneRound(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
 	fake := &fakeDownloadOps{}
-	runDownloadRound(context.Background(), fake, true)
+	run := func(parent context.Context, ops downloadOps) {
+		ctx, cancel := context.WithCancel(parent)
+		defer cancel()
+		cycle := saveCycle{ops: ops}
+		cycle.status.Download.every(time.Minute, 0)
+		cycle.run(ctx, nil, func(state saveStatus) {
+			if state.Download.Last > 0 {
+				cancel()
+			}
+		})
+	}
+	run(context.Background(), fake)
 	if len(fake.rounds) != 2 || fake.rounds[0] == "" || fake.rounds[0] != fake.rounds[1] {
 		t.Fatalf("rounds = %v, want one shared non-empty round for recover then due", fake.rounds)
 	}
 
 	fake2 := &fakeDownloadOps{}
 	stamped := rklog.WithRound(context.Background(), "round-xyz")
-	runDownloadRound(stamped, fake2, true)
+	run(stamped, fake2)
 	if len(fake2.rounds) != 2 || fake2.rounds[0] != "round-xyz" || fake2.rounds[1] != "round-xyz" {
 		t.Fatalf("rounds = %v, want the caller's round on both passes", fake2.rounds)
 	}

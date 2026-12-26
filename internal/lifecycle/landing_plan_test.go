@@ -33,13 +33,13 @@ lifecycle:
     enabled: false
 `
 
-type fakeLandingPlanner struct {
+type fixtureReports struct {
 	reports map[int64]download.PlanReport
 	errs    map[int64]error
 	calls   []int64
 }
 
-func (p *fakeLandingPlanner) PlanTitle(_ context.Context, _ time.Time, tmdbID int64) (download.PlanReport, error) {
+func (p *fixtureReports) ReportForTitle(tmdbID int64) (download.PlanReport, error) {
 	p.calls = append(p.calls, tmdbID)
 	if err := p.errs[tmdbID]; err != nil {
 		return download.PlanReport{}, err
@@ -50,7 +50,7 @@ func (p *fakeLandingPlanner) PlanTitle(_ context.Context, _ time.Time, tmdbID in
 	return download.PlanReport{}, nil
 }
 
-func (p *fakeLandingPlanner) count(tmdbID int64) int {
+func (p *fixtureReports) count(tmdbID int64) int {
 	count := 0
 	for _, id := range p.calls {
 		if id == tmdbID {
@@ -78,7 +78,7 @@ type intentAwarePlanner struct {
 	calls   []int64
 }
 
-func (p *intentAwarePlanner) PlanTitle(_ context.Context, _ time.Time, tmdbID int64) (download.PlanReport, error) {
+func (p *intentAwarePlanner) ReportForTitle(tmdbID int64) (download.PlanReport, error) {
 	p.calls = append(p.calls, tmdbID)
 	if p.allowed[tmdbID] {
 		return queuedReport(tmdbID), nil
@@ -146,8 +146,8 @@ func TestBTSourcedWithPlannerQueuesAndStaysSourced(t *testing.T) {
 	env.seedTitle(t, 700, registry.StateSourced, "BT剧")
 	seedBTSource(t, env, 700, 1, 1)
 
-	planner := &fakeLandingPlanner{reports: map[int64]download.PlanReport{700: queuedReport(700)}}
-	engine := env.newEngine(WithLandingPlanner(planner))
+	planner := &fixtureReports{reports: map[int64]download.PlanReport{700: queuedReport(700)}}
+	engine := env.newEngine(WithLandingReports(planner))
 
 	step, err := engine.Advance(ctx, 700)
 	if err != nil {
@@ -212,8 +212,8 @@ func TestBTSourcedWithoutSaveIntentKeepsChannelUnsupported(t *testing.T) {
 	env.seedTitle(t, 702, registry.StateSourced, "无保存意图")
 	seedBTSource(t, env, 702, 1, 1)
 
-	planner := &fakeLandingPlanner{}
-	engine := env.newEngine(WithMaterializer(failMaterializer(t)), WithLandingPlanner(planner))
+	planner := &fixtureReports{}
+	engine := env.newEngine(WithMaterializer(failMaterializer(t)), WithLandingReports(planner))
 	step, err := engine.Advance(ctx, 702)
 	if err == nil || !errors.Is(err, ErrNoDownloader) {
 		t.Fatalf("Advance error = %v, want ErrNoDownloader", err)
@@ -234,8 +234,8 @@ func TestBTSourcedMaterializesWhenEveryEpisodeHasALocalFile(t *testing.T) {
 	path := filepath.Join(env.dir, "media", "已落地BT (2020)", "已落地BT S01E01.mkv")
 	writeRealArtifact(t, env, 703, 1, 1, path, "mp4")
 
-	planner := &fakeLandingPlanner{}
-	engine := env.newEngine(WithMaterializer(failMaterializer(t)), WithLandingPlanner(planner))
+	planner := &fixtureReports{}
+	engine := env.newEngine(WithMaterializer(failMaterializer(t)), WithLandingReports(planner))
 	step, err := engine.Advance(ctx, 703)
 	if err != nil {
 		t.Fatalf("Advance: %v", err)
@@ -258,8 +258,8 @@ func TestSavePlansQueuedJobsPreserveAvailableAndWatching(t *testing.T) {
 		env := newTestEnv(t, defaultRules)
 		env.seedTitle(t, 710, registry.StateAvailable, "可播剧")
 		env.putUserState(t, 710, boolPtr(true), intPtr(1), int64Ptr(time.Now().Unix()))
-		planner := &fakeLandingPlanner{reports: map[int64]download.PlanReport{710: queuedReport(710)}}
-		engine := env.newEngine(WithLandingPlanner(planner))
+		planner := &fixtureReports{reports: map[int64]download.PlanReport{710: queuedReport(710)}}
+		engine := env.newEngine(WithLandingReports(planner))
 
 		step, err := engine.Advance(ctx, 710)
 		if err != nil {
@@ -281,10 +281,10 @@ func TestSavePlansQueuedJobsPreserveAvailableAndWatching(t *testing.T) {
 		env := newTestEnv(t, defaultRules)
 		env.seedTitle(t, 711, registry.StateWatching, "观看剧")
 		env.putUserState(t, 711, boolPtr(true), intPtr(8), int64Ptr(time.Now().Unix()))
-		planner := &fakeLandingPlanner{reports: map[int64]download.PlanReport{711: queuedReport(711)}}
+		planner := &fixtureReports{reports: map[int64]download.PlanReport{711: queuedReport(711)}}
 		engine := env.newEngine(
 			WithEpisodeTotal(func(context.Context, *registry.Title) (int, error) { return 8, nil }),
-			WithLandingPlanner(planner),
+			WithLandingReports(planner),
 		)
 
 		step, err := engine.Advance(ctx, 711)
@@ -306,8 +306,8 @@ func TestSavePlanErrorsSurfaceWithoutChangingStateDecision(t *testing.T) {
 	env := newTestEnv(t, defaultRules)
 	env.seedTitle(t, 720, registry.StateAvailable, "规划出错")
 	env.putUserState(t, 720, boolPtr(true), intPtr(2), int64Ptr(time.Now().Unix()))
-	planner := &fakeLandingPlanner{errs: map[int64]error{720: errors.New("planner boom")}}
-	engine := env.newEngine(WithLandingPlanner(planner))
+	planner := &fixtureReports{errs: map[int64]error{720: errors.New("planner boom")}}
+	engine := env.newEngine(WithLandingReports(planner))
 
 	step, err := engine.Advance(ctx, 720)
 	if err != nil {
@@ -344,7 +344,7 @@ func TestSavePlansOnlyForExplicitOnIntent(t *testing.T) {
 		env := newTestEnv(t, defaultRules)
 		env.seedTitle(t, tc.tmdbID, registry.StateAvailable, "意图"+tc.label)
 		env.putUserState(t, tc.tmdbID, boolPtr(true), nil, nil)
-		engine := env.newEngine(WithLandingPlanner(planner))
+		engine := env.newEngine(WithLandingReports(planner))
 		step, err := engine.Advance(ctx, tc.tmdbID)
 		if err != nil {
 			t.Fatalf("%s Advance: %v", tc.label, err)

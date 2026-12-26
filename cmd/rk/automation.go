@@ -1,0 +1,312 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log"
+	"path/filepath"
+	"sync"
+	"time"
+
+	"github.com/zhinengfan/reelkeeper/internal/config"
+	"github.com/zhinengfan/reelkeeper/internal/download"
+	"github.com/zhinengfan/reelkeeper/internal/lifecycle"
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
+	"github.com/zhinengfan/reelkeeper/internal/store"
+)
+
+type stageStatus struct {
+	Interval time.Duration `json:"-"`
+	Seconds  int64         `json:"interval_seconds"`
+	Running  bool          `json:"running"`
+	Last     int64         `json:"last,omitempty"`
+	Next     int64         `json:"next,omitempty"`
+	Reason   string        `json:"reason,omitempty"`
+	Count    int           `json:"count"`
+}
+type saveStatus struct {
+	Sync       stageStatus `json:"sync"`
+	Plan       stageStatus `json:"plan"`
+	Download   stageStatus `json:"download"`
+	Configured bool        `json:"configured"`
+}
+
+func (s *stageStatus) block(reason string) {
+	s.Interval, s.Seconds, s.Reason, s.Next, s.Running = 0, 0, reason, 0, false
+}
+
+func (s *stageStatus) every(interval, fallback time.Duration) {
+	if interval == 0 {
+		interval = fallback
+	}
+	s.Interval, s.Seconds, s.Reason = interval, int64(interval/time.Second), ""
+}
+
+func saveIntervals(doc *config.Sources, opts *serveOptions) saveStatus {
+	conf := doc.Automation
+	var state saveStatus
+	state.Configured = conf.Enabled
+	state.Sync.block("disabled")
+	state.Plan.block("disabled")
+	state.Download.block("disabled")
+	if conf.Enabled {
+		state.Sync.every(conf.SyncInterval, defaultAutoInterval)
+		state.Plan.every(conf.PlanInterval, defaultAutoInterval)
+		state.Download.every(conf.DownloadInterval, time.Minute)
+		if !doc.SyncUserStateEnabled() {
+			state.Sync.block("sync_user_state_disabled")
+		}
+		if opts.autoExplicit && opts.autoInterval <= 0 {
+			state.Sync.block("auto_interval_zero")
+			state.Plan.block("auto_interval_zero")
+		}
+	}
+	if opts.downloadInterval > 0 {
+		state.Download.every(opts.downloadInterval, 0)
+		if !conf.Enabled && opts.autoInterval > 0 {
+			state.Plan.every(opts.autoInterval, 0)
+		}
+	} else if opts.downloadExplicit {
+		state.Download.block("download_interval_zero")
+		if state.Plan.Interval > 0 {
+			state.Plan.block("download_interval_zero")
+		}
+	}
+	return state
+}
+
+type saveController struct {
+	opts    *serveOptions
+	global  *globalOptions
+	reports saveReports
+	mu      sync.Mutex
+	status  saveStatus
+	cancel  context.CancelFunc
+	reload  chan struct{}
+	check   chan struct{}
+}
+
+func newSaveController(global *globalOptions, opts *serveOptions) *saveController {
+	return &saveController{global: global, opts: opts, reload: make(chan struct{}, 1), check: make(chan struct{}, 1)}
+}
+
+func (c *saveController) snapshot() saveStatus {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	return c.status
+}
+
+func (c *saveController) publish(s saveStatus) {
+	c.mu.Lock()
+	c.status = s
+	c.mu.Unlock()
+}
+
+func (c *saveController) reloadConfig() {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if c.cancel != nil {
+		c.cancel()
+	}
+	select {
+	case c.reload <- struct{}{}:
+	default:
+	}
+}
+
+func (c *saveController) checkNow() {
+	select {
+	case c.check <- struct{}{}:
+	default:
+	}
+}
+
+func (c *saveController) start(ctx context.Context) <-chan struct{} {
+	done := make(chan struct{})
+	go func() {
+		defer close(done)
+		for ctx.Err() == nil {
+			child, cancel := context.WithCancel(ctx)
+			c.mu.Lock()
+			select {
+			case <-c.reload:
+			default:
+			}
+			c.cancel = cancel
+			c.mu.Unlock()
+			cycle := c.build()
+			c.publish(cycle.status)
+			cycle.run(child, c.check, c.publish)
+			cycle.stack.Close()
+			cancel()
+			select {
+			case <-ctx.Done():
+				return
+			case <-c.reload:
+				c.reports.record(download.PlanReport{})
+			}
+		}
+	}()
+	return done
+}
+
+type saveCycle struct {
+	stack   *autoStack
+	ops     downloadOps
+	reports *saveReports
+	status  saveStatus
+	sync    func(context.Context) (int, string)
+}
+
+func (c *saveController) build() *saveCycle {
+	opts := c.opts
+	path := resolveSourcesPath(c.global, opts.sources)
+	doc, err := config.LoadSources(path)
+	if doc == nil {
+		doc = &config.Sources{}
+	}
+	state := saveIntervals(doc, opts)
+	cycle := &saveCycle{reports: &c.reports, status: state}
+	block := func(reason string) *saveCycle {
+		for _, stage := range []*stageStatus{&cycle.status.Sync, &cycle.status.Plan, &cycle.status.Download} {
+			if stage.Interval > 0 {
+				stage.block(reason)
+			}
+		}
+		log.Printf("rk serve: save scheduler unavailable (%s)", reason)
+		return cycle
+	}
+	if err != nil || doc.Services.Validate() != nil {
+		return block("sources_invalid")
+	}
+	if state.Download.Interval == 0 && state.Sync.Interval == 0 {
+		return cycle
+	}
+	dir := resolveDataDir(c.global)
+	policy, err := rules.Load(dir)
+	if err != nil {
+		return block("rules_invalid")
+	}
+	if !policy.DownloadConfig().Auto && state.Plan.Interval > 0 {
+		cycle.status.Plan.block("download_auto_disabled")
+	}
+	dbPath := filepath.Join(dir, "registry.db")
+	st, err := store.Open(dbPath)
+	if err != nil {
+		return block("registry_unavailable")
+	}
+	cycle.stack = &autoStack{store: st}
+	if state.Sync.Interval > 0 {
+		syncer := newRoundLibrarySync(path, func(format string, args ...any) { log.Printf("rk serve: "+format, args...) })
+		if syncer.skipReason != "" {
+			cycle.status.Sync.block("fntv_authorization_required")
+		} else if aux, err := lifecycle.OpenRegistry(dbPath); err != nil {
+			cycle.status.Sync.block("sync_registry_unavailable")
+		} else {
+			cycle.stack.aux = aux
+			cycle.stack.engine = lifecycle.New(st, policy, lifecycle.WithUserStates(aux))
+			cycle.sync = func(ctx context.Context) (int, string) { return syncer.run(ctx, cycle.stack) }
+		}
+	}
+	if state.Download.Interval == 0 {
+		return cycle
+	}
+	runner, _, err := buildDownloadRunner(downloadWiringDeps{
+		Policy: policy, Store: st, DataDir: dir, SourcesPath: path, MediaRoot: opts.autoMediaRoot,
+		SavePath: opts.downloadSavePath, Category: opts.downloadCategory,
+	})
+	if err != nil {
+		reason := "download_config_invalid"
+		if errors.Is(err, errNoBTSource) {
+			reason = "downloader_required"
+		}
+		cycle.status.Download.block(reason)
+		if cycle.status.Plan.Interval > 0 {
+			cycle.status.Plan.block(reason)
+		}
+		log.Printf("rk serve: save execution unavailable (%s)", reason)
+		return cycle
+	}
+	cycle.ops = runner
+	return cycle
+}
+
+func (s *saveCycle) run(ctx context.Context, check <-chan struct{}, publish func(saveStatus)) {
+	type stage struct {
+		state *stageStatus
+		next  time.Time
+		run   func(context.Context) (int, string)
+	}
+	stages := []stage{
+		{state: &s.status.Sync, run: s.sync},
+		{state: &s.status.Plan, run: func(ctx context.Context) (int, string) {
+			result, err := s.reports.plan(ctx, s.ops, time.Now())
+			if err != nil || len(result.Errors) > 0 {
+				return len(result.Created), "plan_failed"
+			}
+			return len(result.Created), ""
+		}},
+		{state: &s.status.Download, run: func(ctx context.Context) (int, string) {
+			result, err := s.ops.RunDue(ctx, 0)
+			if err != nil || len(result.Errors) > 0 {
+				return result.Advanced, "download_failed"
+			}
+			return result.Advanced, ""
+		}},
+	}
+	round, _ := rklog.EnsureRound(ctx)
+	if ctx.Err() == nil && s.status.Download.Interval > 0 {
+		result, err := s.ops.Recover(round)
+		if err != nil {
+			s.status.Download.block("recovery_failed")
+			s.status.Plan.block("recovery_failed")
+			publish(s.status)
+		} else {
+			log.Printf("rk serve: download recover ingests=%d reconciled=%d errors=%d", result.Ingests, result.Reconciled, len(result.Errors))
+		}
+	}
+	force := true
+	for ctx.Err() == nil {
+		var earliest time.Time
+		for i := range stages {
+			job := &stages[i]
+			state := job.state
+			if state.Interval <= 0 || job.run == nil || ctx.Err() != nil {
+				continue
+			}
+			if force || !time.Now().Before(job.next) {
+				state.Running = true
+				state.Next = 0
+				publish(s.status)
+				state.Count, state.Reason = job.run(round)
+				finished := time.Now()
+				state.Last, state.Running = finished.Unix(), false
+				job.next = finished.Add(state.Interval)
+				state.Next = job.next.Unix()
+				publish(s.status)
+				if state.Reason != "" {
+					log.Printf("rk serve: save round %s", state.Reason)
+				}
+			}
+			if earliest.IsZero() || job.next.Before(earliest) {
+				earliest = job.next
+			}
+		}
+		if earliest.IsZero() {
+			return
+		}
+		round, _ = rklog.EnsureRound(ctx)
+		force = false
+		timer := time.NewTimer(time.Until(earliest))
+		select {
+		case <-ctx.Done():
+			timer.Stop()
+			return
+		case <-check:
+			timer.Stop()
+			force = true
+		case <-timer.C:
+		}
+	}
+}
