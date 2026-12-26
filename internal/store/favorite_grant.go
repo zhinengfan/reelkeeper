@@ -34,21 +34,8 @@ func (s *Store) CheckJobSaveGrant(ctx context.Context, expected registry.Downloa
 		if !reflect.DeepEqual(job, expected) {
 			return ErrVersionConflict
 		}
-		if job.State.ClosesCoordinate() || !job.ValidGrant() || job.Season == nil || job.Episode == nil {
-			decision.Reason = "invalid_grant"
-			return nil
-		}
-		key := registry.EpisodeKey{MediaType: job.MediaType, TMDBID: job.TMDBID, Season: *job.Season, Episode: *job.Episode}
-		decision, err = s.episodeGrant(ctx, tx, key, job.Authorization == registry.JobAuthorizationManual)
-		if err != nil || decision.Reason != "" {
-			return err
-		}
-		if job.Authorization == registry.JobAuthorizationIntent && (*job.IntentID != decision.Intent.ID || *job.IntentRevision != decision.Intent.Revision) {
-			decision.Reason = "intent_stale"
-		} else if !decision.AllowsKind(kind) {
-			decision.Reason = "channel_not_allowed"
-		}
-		return nil
+		decision, err = s.jobGrant(ctx, tx, job, kind)
+		return err
 	})
 	return decision, err
 }
@@ -196,4 +183,21 @@ OR EXISTS(SELECT 1 FROM artifact a WHERE a.tmdb_id=?1
    WHERE j.id=a.task_id AND j.tmdb_id=a.tmdb_id AND e.state='registered'
      AND e.season=a.season AND e.episode=a.episode AND e.library_path=a.path))))`, id, season, episode, whole).Scan(&protected)
 	return protected, err
+}
+
+func (s *Store) jobGrant(ctx context.Context, tx *sql.Tx, job registry.DownloadJob, kind string) (registry.SaveDecision, error) {
+	if job.State.ClosesCoordinate() || !job.ValidGrant() || job.Season == nil || job.Episode == nil {
+		return registry.SaveDecision{Reason: "invalid_grant"}, nil
+	}
+	key := registry.EpisodeKey{MediaType: job.MediaType, TMDBID: job.TMDBID, Season: *job.Season, Episode: *job.Episode}
+	decision, err := s.episodeGrant(ctx, tx, key, job.Authorization == registry.JobAuthorizationManual)
+	if err != nil || decision.Reason != "" {
+		return decision, err
+	}
+	if job.Authorization == registry.JobAuthorizationIntent && (*job.IntentID != decision.Intent.ID || *job.IntentRevision != decision.Intent.Revision) {
+		decision.Reason = "intent_stale"
+	} else if !decision.AllowsKind(kind) {
+		decision.Reason = "channel_not_allowed"
+	}
+	return decision, nil
 }

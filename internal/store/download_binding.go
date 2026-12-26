@@ -15,7 +15,7 @@ ALTER TABLE download_attempt ADD COLUMN rechecks INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX ix_download_hash ON download_attempt(external_id, downloader_instance_id) WHERE downloader_kind='bt';
 CREATE TRIGGER download_route_immutable BEFORE UPDATE OF route ON download_job
 WHEN OLD.route <> '' AND OLD.route IS NOT NEW.route
-BEGIN SELECT RAISE(ABORT, 'immutable download route'); END;`
+BEGIN SELECT RAISE(ABORT, 'immutable download route'); END;` + deliverySchema
 
 const unsettledAttempt = `a.submission_state IN ('submitted','unknown')
  OR a.failure_class IN ('selection_pending','action_open')
@@ -84,9 +84,25 @@ func (s *Store) ResolveSubmission(ctx context.Context, id, jobVersion int64, out
 		if j.Version != jobVersion {
 			return ErrVersionConflict
 		}
-		if !j.State.ClosesCoordinate() || (a.SubmissionState != registry.SubmissionSubmitted &&
-			a.SubmissionState != registry.SubmissionUnknown && !(a.SubmissionState == registry.SubmissionConfirmed && outcome == "ended")) {
+		if j.State != registry.JobCanceled && j.State != registry.JobFailed {
 			return ErrInvalidTransition
+		}
+		var ingestOpen bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM library_ingest WHERE attempt_id=? AND state NOT IN ('rolled_back','committed'))`, a.ID).Scan(&ingestOpen); err != nil {
+			return err
+		}
+		if ingestOpen {
+			return ErrInvalidTransition
+		}
+		if a.SubmissionState != registry.SubmissionSubmitted &&
+			a.SubmissionState != registry.SubmissionUnknown && !(a.SubmissionState == registry.SubmissionConfirmed && outcome == "ended") {
+			return ErrInvalidTransition
+		}
+		if a.DownloaderKind == "pan" {
+			if _, err = tx.ExecContext(ctx, `UPDATE download_delivery SET state='failed',version=version+1,updated_at=unixepoch()
+WHERE attempt_id=? AND state IN ('submitted','unknown')`, a.ID); err != nil {
+				return err
+			}
 		}
 		_, err = tx.ExecContext(ctx, `UPDATE download_attempt SET submission_state='failed',
  failure_class=?, updated_at=unixepoch() WHERE id=?`, "operator_"+outcome, id)

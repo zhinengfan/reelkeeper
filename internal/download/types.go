@@ -45,6 +45,8 @@ type Policy interface {
 type Store interface {
 	IsFavorited(context.Context, int64) (bool, error)
 	DecideEpisodeSave(context.Context, registry.EpisodeKey) (registry.SaveDecision, error)
+	DeliveryStep(context.Context, int64, string) (registry.DeliveryStep, error)
+	AdvanceDelivery(context.Context, registry.DeliveryStep, int64, string, string, string) (registry.DeliveryStep, error)
 	CheckJobSaveGrant(context.Context, registry.DownloadJob, string) (registry.SaveDecision, error)
 	ListSaveIntents(context.Context, int64, bool) ([]registry.LocalSaveIntent, error)
 	GetSaveIntent(context.Context, int64) (registry.LocalSaveIntent, error)
