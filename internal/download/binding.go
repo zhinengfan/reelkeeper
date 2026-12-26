@@ -19,15 +19,16 @@ type Instance struct {
 }
 
 type jobRoute struct {
-	Kinds    []string `json:"kinds"`
-	Instance string   `json:"instance,omitempty"`
-	Identity string   `json:"identity,omitempty"`
-	SavePath string   `json:"save_path,omitempty"`
-	Category string   `json:"category,omitempty"`
+	Torrent  *StoredPayload `json:"torrent,omitempty"`
+	Kinds    []string       `json:"kinds"`
+	Instance string         `json:"instance,omitempty"`
+	Identity string         `json:"identity,omitempty"`
+	SavePath string         `json:"save_path,omitempty"`
+	Category string         `json:"category,omitempty"`
 }
 
 func (r *Runner) snapshot(decision rules.RouteDecision) string {
-	route := jobRoute{Kinds: decision.DownloadKinds}
+	route := jobRoute{Kinds: decision.DownloadKinds, Torrent: r.input}
 	if decision.Allows(rules.SourceKindBT) {
 		route.Instance = r.cfg.AdapterInstanceID
 		route.Identity = r.cfg.Identity
@@ -78,6 +79,15 @@ func (r *Runner) forJob(ctx context.Context, job registry.DownloadJob) (*Runner,
 	bound, ok := r.withInstance(route.Instance)
 	if !ok || bound.cfg.Identity != route.Identity || route.SavePath != filepath.Clean(bound.cfg.SavePath) || route.Category != bound.cfg.Category {
 		return nil, errTarget
+	}
+	if route.Torrent != nil {
+		if job.Authorization != registry.JobAuthorizationManual {
+			return nil, errTarget
+		}
+		local := *bound
+		local.input = route.Torrent
+		local.cfg.Indexer = torrentInput{payloads: r.cfg.Payloads, stored: route.Torrent}
+		return &local, nil
 	}
 	return bound, nil
 }

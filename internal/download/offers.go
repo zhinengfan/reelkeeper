@@ -305,6 +305,9 @@ func (plan *searchPlan) conclude() {
 
 func releaseReason(c Candidate, titles []string, n searchNeed) string {
 	j, a := n.job, n.auth
+	if c.Imported && j.Authorization != registry.JobAuthorizationManual {
+		return "unauthorized_import"
+	}
 	if !n.packs() {
 		return candidateFilterReason(c, titles, a.title.Year, *j.Season, *j.Episode, a.decision.MinQuality, j.TargetQuality, a.config)
 	}

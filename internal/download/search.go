@@ -326,7 +326,7 @@ func candidatePolicyReason(candidate Candidate, minQuality, targetQuality string
 	if candidate.Size > capBytes {
 		return "size_over_cap"
 	}
-	if candidate.Seeders < bt.DefaultMinSeeders {
+	if candidate.Seeders < bt.DefaultMinSeeders && !candidate.Imported {
 		return "seeders_below_floor"
 	}
 	if candidate.MediaType != "" && !strings.EqualFold(candidate.MediaType, "tv") {
@@ -473,6 +473,9 @@ func (r *Runner) authorizeAttempt(ctx context.Context, job registry.DownloadJob,
 	candidate, err := attemptCandidate(attempt)
 	if err != nil {
 		return auth, Candidate{}, err
+	}
+	if candidate.Imported && (job.Authorization != registry.JobAuthorizationManual || r.input == nil || attempt.PayloadSHA256 == nil || *attempt.PayloadSHA256 != r.input.SHA256) {
+		return auth, Candidate{}, fmt.Errorf("%w: imported payload is outside the original manual grant", ErrAuthorization)
 	}
 	if candidate.Selective && !auth.config.AllowPack.Allows(job.Authorization == registry.JobAuthorizationManual) {
 		return auth, Candidate{}, fmt.Errorf("%w: pack selection disabled", ErrAuthorization)

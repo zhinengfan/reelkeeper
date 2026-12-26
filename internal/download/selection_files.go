@@ -67,7 +67,7 @@ func (r *Runner) loadTransfer(ctx context.Context, hash string) (*transfer, erro
 		if b.Route == "" {
 			continue
 		}
-		bound, err := r.forJob(ctx, registry.DownloadJob{Route: b.Route})
+		bound, err := r.forJob(ctx, registry.DownloadJob{Route: b.Route, Authorization: b.Authorization})
 		if err != nil || bound.cfg.AdapterInstanceID != row.DownloaderInstanceID {
 			return nil, unowned
 		}

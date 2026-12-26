@@ -28,15 +28,17 @@ import (
 
 // episodeFetchOptions holds the flags of "rk episode fetch".
 type episodeFetchOptions struct {
-	site      string
-	title     string
-	season    int
-	seasonSet bool
-	episodes  string
-	upgrade   string
-	serveURL  string
-	sources   string
-	dryRun    bool
+	torrentFile          string
+	acceptUnknownSeeders bool
+	site                 string
+	title                string
+	season               int
+	seasonSet            bool
+	episodes             string
+	upgrade              string
+	serveURL             string
+	sources              string
+	dryRun               bool
 
 	// BT-only options. The CMS path rejects the ones that would silently
 	// change meaning (--wait, --media-root, --query).
@@ -123,6 +125,8 @@ func newEpisodeFetchCmd(global *globalOptions) *cobra.Command {
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Preview results and planned writes without saving")
 
 	cmd.Flags().StringVar(&opts.source, "source", "cms", "Source type: cms, bt or pan")
+	cmd.Flags().StringVar(&opts.torrentFile, "torrent", "", "Local .torrent file for this manual BT request, no indexer required")
+	cmd.Flags().BoolVar(&opts.acceptUnknownSeeders, "accept-unknown-seeders", false, "Accept unknown seeder count for this local torrent only")
 	cmd.Flags().StringVar(&opts.upgrade, "upgrade", "", "One-time BT upgrade for a verified managed episode, e.g. 2160p")
 	cmd.Flags().StringVar(&opts.query, "query", "", "Reserved, BT uses registered titles and aliases only")
 	cmd.Flags().StringSliceVar(&opts.aliases, "alias", nil, "Registered BT alias, incompatible with --tmdb-id")
@@ -143,6 +147,9 @@ func newEpisodeFetchCmd(global *globalOptions) *cobra.Command {
 
 // runEpisodeFetch executes the command and renders its result.
 func runEpisodeFetch(ctx context.Context, cmd *cobra.Command, global *globalOptions, opts *episodeFetchOptions) error {
+	if (opts.torrentFile != "" || opts.acceptUnknownSeeders) && (!strings.EqualFold(strings.TrimSpace(opts.source), "bt") || opts.torrentFile == "") {
+		return invalidArgument("use --source bt --torrent FILE for local torrent imports")
+	}
 	if opts.upgrade != "" || (cmd != nil && cmd.Flags().Changed("upgrade")) {
 		if !strings.EqualFold(strings.TrimSpace(opts.source), "bt") || strings.TrimSpace(opts.upgrade) == "" {
 			return invalidArgument("episode fetch: --upgrade requires --source bt and a target quality")
@@ -494,6 +501,7 @@ type btFetchJob struct {
 }
 
 type btFetchResult struct {
+	Files []download.ImportFile `json:"files,omitempty"`
 	btFetchJob
 	Episodes      []btFetchJob             `json:"episodes,omitempty"`
 	Partial       bool                     `json:"partial,omitempty"`
@@ -563,6 +571,9 @@ func printBTFetchResult(result *btFetchResult, asJSON bool) error {
 		if len(result.Queries) > 0 {
 			fmt.Printf("query  %s\n", strings.Join(result.Queries, " | "))
 		}
+		for _, file := range result.Files {
+			fmt.Printf("  selected=%t E%02d %s %s\n", file.Selected, file.Episode, humanBytes(file.Bytes), file.Name)
+		}
 		for _, candidate := range result.Candidates {
 			verdict := "accepted"
 			if !candidate.Eligible {
@@ -574,8 +585,12 @@ func printBTFetchResult(result *btFetchResult, asJSON bool) error {
 			if len(candidate.Reasons) > 0 {
 				verdict += fmt.Sprintf("  reasons=%v", candidate.Reasons)
 			}
-			fmt.Printf("  %8s  S=%-5d [%s] %s  %s\n",
-				humanBytes(candidate.Size), candidate.Seeders, candidate.Indexer,
+			seeds := fmt.Sprint(candidate.Seeders)
+			if candidate.Seeders < 0 {
+				seeds = "unknown"
+			}
+			fmt.Printf("  %8s  S=%-5s [%s] %s  %s\n",
+				humanBytes(candidate.Size), seeds, candidate.Indexer,
 				candidate.Title, verdict)
 		}
 		if result.Partial {

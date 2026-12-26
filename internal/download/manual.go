@@ -27,12 +27,14 @@ type ManualEpisode struct {
 }
 
 type ManualRequest struct {
-	TMDBID   int64
-	Season   int
-	Episodes []int
-	All      bool
-	Upgrade  string
-	DryRun   bool
+	Torrent              []byte `json:"-"`
+	AcceptUnknownSeeders bool
+	TMDBID               int64
+	Season               int
+	Episodes             []int
+	All                  bool
+	Upgrade              string
+	DryRun               bool
 }
 
 type ManualPlan struct {
@@ -49,6 +51,7 @@ type CandidateView struct {
 }
 
 type ManualBatch struct {
+	Files      []ImportFile
 	Plans      []ManualPlan
 	Candidates []CandidateView
 	Queries    []string
@@ -58,6 +61,16 @@ type ManualBatch struct {
 
 // All is a snapshot of registered episodes. It never creates a save intent.
 func (r *Runner) PlanEpisodes(ctx context.Context, now time.Time, req ManualRequest) (ManualBatch, error) {
+	if req.Torrent != nil {
+		return r.importTorrent(ctx, now, req)
+	}
+	if req.AcceptUnknownSeeders {
+		return ManualBatch{}, errors.New("download: unknown seeder consent only applies to one provided torrent")
+	}
+	return r.planManual(ctx, now, req)
+}
+
+func (r *Runner) planManual(ctx context.Context, now time.Time, req ManualRequest) (ManualBatch, error) {
 	var batch ManualBatch
 	if req.TMDBID <= 0 || req.Season <= 0 || (req.All == (len(req.Episodes) > 0)) {
 		return batch, fmt.Errorf("%w: require a title, season and explicit episode selection", ErrUnsupported)
@@ -203,7 +216,7 @@ func (r *Runner) manualEpisode(ctx context.Context, req ManualRequest, job regis
 	from := job.UpgradeFrom
 	if len(existing) == 1 {
 		active := existing[0]
-		if !active.ValidGrant() || active.Authorization != registry.JobAuthorizationManual || !strings.EqualFold(active.TargetQuality, item.TargetQuality) ||
+		if (req.Torrent != nil && !req.DryRun && active.Route != job.Route) || !active.ValidGrant() || active.Authorization != registry.JobAuthorizationManual || !strings.EqualFold(active.TargetQuality, item.TargetQuality) ||
 			(active.UpgradeFrom == nil) != (from == nil) || from != nil && *from != *active.UpgradeFrom {
 			item.SkipReason = "active_job"
 			return nil

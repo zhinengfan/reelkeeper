@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -69,7 +71,7 @@ func resolveManualBTRuntime(global *globalOptions, opts *episodeFetchOptions) (*
 	if err != nil {
 		rt.shutdown()
 		if errors.Is(err, errNoBTSource) {
-			return nil, invalidArgument("episode fetch: manual BT requires a bt[] source")
+			return nil, invalidArgument("episode fetch: manual BT requires a configured downloader")
 		}
 		return nil, fmt.Errorf("episode fetch: %w", err)
 	}
@@ -207,6 +209,13 @@ func runManualBTFetch(ctx context.Context, rt *manualBTRuntime, opts *episodeFet
 	}
 	spec := strings.TrimSpace(opts.episodes)
 	req := download.ManualRequest{TMDBID: tmdbID, Season: opts.season, All: strings.EqualFold(spec, "all"), Upgrade: opts.upgrade, DryRun: opts.dryRun}
+	if opts.torrentFile != "" {
+		req.Torrent, err = readTorrentFile(opts.torrentFile)
+		if err != nil {
+			return nil, err
+		}
+		req.AcceptUnknownSeeders = opts.acceptUnknownSeeders
+	}
 	if !req.All {
 		req.Episodes, err = parseEpisodeNumbers(spec, 999)
 		if err != nil {
@@ -236,6 +245,7 @@ func runManualBTFetch(ctx context.Context, rt *manualBTRuntime, opts *episodeFet
 	result.TargetQuality = batch.Plans[0].TargetQuality
 	result.AliasSources = batch.Plans[0].AliasSources
 	result.Candidates = batch.Candidates
+	result.Files = batch.Files
 	result.Queries = batch.Queries
 	result.Partial = batch.Partial
 	result.Warnings = batch.Warnings
@@ -404,4 +414,25 @@ func (rt *manualBTRuntime) refreshEvidence(ctx context.Context, result *btFetchR
 		result.Artifacts = append(result.Artifacts, item)
 		result.Dir = filepath.Dir(*artifact.Path)
 	}
+}
+
+func readTorrentFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || !strings.EqualFold(filepath.Ext(path), ".torrent") || info.Size() > download.MaxTorrentBytes {
+		return nil, invalidArgument("episode fetch: use a regular .torrent file up to 16 MiB; a magnet has no verified file list")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("episode fetch: cannot open the torrent")
+	}
+	defer f.Close()
+	current, err := f.Stat()
+	if err != nil || !os.SameFile(info, current) {
+		return nil, errors.New("episode fetch: torrent changed while opening")
+	}
+	body, err := io.ReadAll(io.LimitReader(f, download.MaxTorrentBytes+1))
+	if err != nil || len(body) == 0 || len(body) > download.MaxTorrentBytes {
+		return nil, errors.New("episode fetch: invalid torrent size or contents")
+	}
+	return body, nil
 }

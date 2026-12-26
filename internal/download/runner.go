@@ -15,7 +15,8 @@ import (
 )
 
 type Runner struct {
-	cfg Config
+	input *StoredPayload
+	cfg   Config
 }
 
 func New(cfg Config) (*Runner, error) {
