@@ -49,6 +49,7 @@ type sourceCheckOptions struct {
 // (indexer and downloader) so a half-broken setup is visible at a glance; a
 // pan source yields one search entry, plus one shared mount probe.
 type sourceCheckEntry struct {
+	Search    *searchSummary    `json:"search,omitempty"`
 	Sources   []bt.SourceStatus `json:"sources,omitempty"`
 	Selection bool              `json:"selection_supported,omitempty"`
 	Site      string            `json:"site"`
@@ -74,7 +75,7 @@ func newSourceCmd() *cobra.Command {
 		Use:   "source",
 		Short: "Check source availability",
 	}
-	cmd.AddCommand(newSourceCheckCmd())
+	cmd.AddCommand(newSourceCheckCmd(), newSourceCatalogCmd(), newSourceSearchCmd())
 	return cmd
 }
 
@@ -169,7 +170,7 @@ func collectSourceChecks(ctx context.Context, cmd *cobra.Command, opts *sourceCh
 	result := &sourceCheckResult{Checks: make([]sourceCheckEntry, 0, len(sources.CMS)+2*len(sources.BT)+len(panSites)+1)}
 	matched := false
 
-	if site == "pan" && len(panSites) == 0 {
+	if site == "pan" && len(panSites) == 0 && !sources.BuiltinSearch {
 		return nil, invalidArgument("source check: --site pan: sources.yaml %q has no pan entries", sourcesPath)
 	}
 
@@ -209,6 +210,10 @@ func collectSourceChecks(ctx context.Context, cmd *cobra.Command, opts *sourceCh
 	}
 	// site == "pan" is a kind selector (roughly like --source pan); any other
 	// value is a concrete pan[].key. --all matches every configured entry.
+	if sources.BuiltinSearch && (site == "" || site == "pan" || site == pan.BuiltinBase) {
+		matched = true
+		result.Checks = append(result.Checks, probeSearch(ctx, sources, opts.timeout))
+	}
 	matchedPanSites := make([]pan.Site, 0, len(panSites))
 	for _, panSite := range panSites {
 		if site != "" && site != "pan" && panSite.Key != site {

@@ -45,6 +45,7 @@ func ReadView(base *rules.Snapshot) (View, error) {
 		BuiltinSearch: &doc.BuiltinSearch, Saving: &saving,
 		Schedule: &Schedule{Enabled: s.Enabled, TimeZone: s.TimeZone, SyncSeconds: int64(s.SyncInterval / time.Second), PlanSeconds: int64(s.PlanInterval / time.Second), DownloadSeconds: int64(s.DownloadInterval / time.Second)},
 	}
+	d.SearchPermissions = &doc.SearchPermissions
 	v.LegacyBT = len(doc.BT)
 	vault := config.Credentials{DataDir: base.Dir}
 	if e, err := Enrollment(vault, doc.Automation.FavoriteRef); err == nil && e.Account.Valid() {

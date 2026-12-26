@@ -1,22 +1,25 @@
 package setup
 
+import "github.com/zhinengfan/reelkeeper/internal/config"
+
 type Draft struct {
-	MediaRoot           string       `json:"media_root,omitempty"`
-	ServeURL            string       `json:"serve_url,omitempty"`
-	CMS                 []CMS        `json:"cms,omitempty"`
-	Metadata            *Key         `json:"metadata,omitempty"`
-	Library             *Library     `json:"library,omitempty"`
-	Indexers            []Indexer    `json:"indexers,omitempty"`
-	Downloaders         []Downloader `json:"downloaders,omitempty"`
-	DefaultDownloaderID string       `json:"default_downloader_id,omitempty"`
-	Drives              []Drive      `json:"drives,omitempty"`
-	BuiltinSearch       *bool        `json:"builtin_search,omitempty"`
-	Schedule            *Schedule    `json:"schedule,omitempty"`
-	Saving              *Saving      `json:"saving,omitempty"`
-	TestPaths           bool         `json:"test_paths,omitempty"`
-	MigrateBT           bool         `json:"migrate_bt,omitempty"`
-	ConfirmRoutes       bool         `json:"confirm_routes,omitempty"`
-	Takeover            string       `json:"takeover,omitempty"`
+	SearchPermissions   *config.SearchPermissions `json:"search_permissions,omitempty"`
+	MediaRoot           string                    `json:"media_root,omitempty"`
+	ServeURL            string                    `json:"serve_url,omitempty"`
+	CMS                 []CMS                     `json:"cms,omitempty"`
+	Metadata            *Key                      `json:"metadata,omitempty"`
+	Library             *Library                  `json:"library,omitempty"`
+	Indexers            []Indexer                 `json:"indexers,omitempty"`
+	Downloaders         []Downloader              `json:"downloaders,omitempty"`
+	DefaultDownloaderID string                    `json:"default_downloader_id,omitempty"`
+	Drives              []Drive                   `json:"drives,omitempty"`
+	BuiltinSearch       *bool                     `json:"builtin_search,omitempty"`
+	Schedule            *Schedule                 `json:"schedule,omitempty"`
+	Saving              *Saving                   `json:"saving,omitempty"`
+	TestPaths           bool                      `json:"test_paths,omitempty"`
+	MigrateBT           bool                      `json:"migrate_bt,omitempty"`
+	ConfirmRoutes       bool                      `json:"confirm_routes,omitempty"`
+	Takeover            string                    `json:"takeover,omitempty"`
 }
 
 type CMS struct {

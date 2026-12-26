@@ -150,6 +150,14 @@ func connectionChecks(ctx context.Context, p *setup.Plan, draft setup.Draft) []s
 	defer cancel()
 	var checks []setupCheck
 	const timeout = 6 * time.Second
+	if p.Sources.BuiltinSearch {
+		probe := probeSearch(ctx, p.Sources, 12*time.Second)
+		check := checkResult("search", probe.Site, probe.Error, probe.OK)
+		if probe.OK && probe.Search.Partial {
+			check = pendingCheck("search", probe.Site, "search_partial")
+		}
+		checks = append(checks, check)
+	}
 	for _, d := range p.Sources.Downloaders {
 		rows, _ := probeDevice(ctx, d, p.Vault)
 		checks = append(checks, rows...)

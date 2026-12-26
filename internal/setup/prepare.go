@@ -130,6 +130,12 @@ func (p *Plan) edit(s *document, old *config.Sources, d Draft) error {
 	if err := p.instances(s, old, d); err != nil {
 		return err
 	}
+	if d.SearchPermissions != nil {
+		if err := d.SearchPermissions.Validate(); err != nil {
+			return ErrInvalid
+		}
+		s.set(s.root, "search_permissions", *d.SearchPermissions)
+	}
 	if d.BuiltinSearch != nil {
 		s.set(s.root, "builtin_search", *d.BuiltinSearch)
 	}

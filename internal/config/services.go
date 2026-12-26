@@ -8,16 +8,45 @@ import (
 	"regexp"
 	"strings"
 	"time"
+
+	"github.com/zhinengfan/reelkeeper/internal/source/pan/panwire"
 )
 
+type SearchPermissions struct {
+	Approved []string `yaml:"approved" json:"approved"`
+	Disabled []string `yaml:"disabled" json:"disabled"`
+}
+
+func (p SearchPermissions) Validate() error {
+	if len(p.Approved)+len(p.Disabled) == 0 {
+		return nil
+	}
+	_, rows := panwire.Catalog()
+	known := map[string]bool{}
+	for _, r := range rows {
+		known[r.ID] = r.Selectable()
+	}
+	for _, list := range [][]string{p.Approved, p.Disabled} {
+		seen := map[string]bool{}
+		for _, id := range list {
+			if !known[id] || seen[id] {
+				return fmt.Errorf("search_permissions: unknown, restricted or duplicate source")
+			}
+			seen[id] = true
+		}
+	}
+	return nil
+}
+
 type Services struct {
-	Indexers            []Indexer    `yaml:"indexers,omitempty" json:"indexers,omitempty"`
-	Downloaders         []Downloader `yaml:"downloaders,omitempty" json:"downloaders,omitempty"`
-	DefaultDownloaderID string       `yaml:"default_downloader_id,omitempty" json:"default_downloader_id,omitempty"`
-	Drives              []Drive      `yaml:"drives,omitempty" json:"drives,omitempty"`
-	BuiltinSearch       bool         `yaml:"builtin_search,omitempty" json:"builtin_search,omitempty"`
-	Automation          Automation   `yaml:"automation,omitempty" json:"automation,omitempty"`
-	TMDBCredential      string       `yaml:"tmdb_credential,omitempty" json:"-"`
+	SearchPermissions   SearchPermissions `yaml:"search_permissions,omitempty" json:"search_permissions"`
+	Indexers            []Indexer         `yaml:"indexers,omitempty" json:"indexers,omitempty"`
+	Downloaders         []Downloader      `yaml:"downloaders,omitempty" json:"downloaders,omitempty"`
+	DefaultDownloaderID string            `yaml:"default_downloader_id,omitempty" json:"default_downloader_id,omitempty"`
+	Drives              []Drive           `yaml:"drives,omitempty" json:"drives,omitempty"`
+	BuiltinSearch       bool              `yaml:"builtin_search,omitempty" json:"builtin_search,omitempty"`
+	Automation          Automation        `yaml:"automation,omitempty" json:"automation,omitempty"`
+	TMDBCredential      string            `yaml:"tmdb_credential,omitempty" json:"-"`
 }
 
 type Automation struct {
@@ -144,6 +173,9 @@ func validRoot(path string) bool {
 }
 
 func (s Services) Validate() error {
+	if err := s.SearchPermissions.Validate(); err != nil {
+		return err
+	}
 	if s.Automation.TimeZone != "" {
 		if _, err := time.LoadLocation(s.Automation.TimeZone); err != nil {
 			return fmt.Errorf("automation.time_zone: unknown time zone")

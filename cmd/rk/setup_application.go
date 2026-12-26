@@ -16,6 +16,7 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/setup"
+	"github.com/zhinengfan/reelkeeper/internal/source/pan"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
@@ -41,6 +42,7 @@ type setupReport struct {
 }
 
 type setupStatus struct {
+	SearchSources []pan.BuiltinSource `json:"search_sources"`
 	setup.View
 	setupReport
 }
@@ -86,7 +88,7 @@ func (a *setupApplication) AdminStatus(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	status := setupStatus{View: v, setupReport: a.report(base)}
+	status := setupStatus{SearchSources: pan.BuiltinSources(), View: v, setupReport: a.report(base)}
 	status.Favorites = a.favoriteStatus(ctx)
 	return status, nil
 }
