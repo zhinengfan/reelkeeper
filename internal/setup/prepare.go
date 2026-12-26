@@ -1,0 +1,253 @@
+package setup
+
+import (
+	"errors"
+	"os"
+	"path/filepath"
+	"slices"
+	"strings"
+	"time"
+
+	"gopkg.in/yaml.v3"
+
+	"github.com/zhinengfan/reelkeeper/internal/config"
+	"github.com/zhinengfan/reelkeeper/internal/fntv"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
+)
+
+type Plan struct {
+	Updates        map[string][]byte
+	Sources        *config.Sources
+	Vault          config.Credentials
+	ChangedRules   []int
+	ProtectedRules []int
+	retire         map[string]string
+}
+
+func Prepare(base *rules.Snapshot, draft Draft, migrated *config.Services) (*Plan, error) {
+	sources, err := parse(base.Files[rules.SourcesFile])
+	if err != nil {
+		return nil, err
+	}
+	p := &Plan{Updates: make(map[string][]byte), Vault: config.Credentials{DataDir: base.Dir}, retire: make(map[string]string)}
+	old, err := config.ParseSources(base.Files[rules.SourcesFile])
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	if len(old.BT) > 0 && (draft.MigrateBT || len(draft.Indexers)+len(draft.Downloaders) > 0 || draft.DefaultDownloaderID != "") {
+		if !draft.MigrateBT || migrated == nil || len(old.Indexers)+len(old.Downloaders) != 0 || len(migrated.Downloaders) != len(old.BT) || len(migrated.Indexers) != len(old.BT) || migrated.Validate() != nil {
+			return nil, ErrLegacy
+		}
+		sources.remove(sources.root, "bt")
+		sources.set(sources.root, "indexers", migrated.Indexers)
+		sources.set(sources.root, "downloaders", migrated.Downloaders)
+		sources.set(sources.root, "default_downloader_id", migrated.DefaultDownloaderID)
+		old.Indexers, old.Downloaders, old.DefaultDownloaderID = migrated.Indexers, migrated.Downloaders, migrated.DefaultDownloaderID
+	}
+	if err = p.edit(sources, old, draft); err != nil {
+		return nil, err
+	}
+	if sources.err != nil {
+		return nil, sources.err
+	}
+	raw := base.Files[rules.SourcesFile]
+	if sources.dirty || len(raw) == 0 {
+		raw, err = sources.bytes()
+		if err != nil {
+			return nil, err
+		}
+		p.Updates[rules.SourcesFile] = raw
+	}
+	p.Sources, err = config.ParseSources(raw)
+	if err != nil {
+		return nil, ErrInvalid
+	}
+	if err = p.Sources.Services.Validate(); err != nil {
+		return nil, err
+	}
+	if _, ok := base.Files[rules.CorrectionsFile]; !ok {
+		p.Updates[rules.CorrectionsFile] = []byte("corrections: []\n")
+	}
+	if _, ok := base.Files[rules.RulesFile]; !ok {
+		p.Updates[rules.RulesFile] = []byte("routing: []\n")
+	}
+	if draft.Saving != nil {
+		if err = p.saveRules(base.Files[rules.RulesFile], *draft.Saving); err != nil {
+			return nil, err
+		}
+	}
+	return p, nil
+}
+
+func (p *Plan) edit(s *document, old *config.Sources, d Draft) error {
+	if !safeText(d.MediaRoot, d.ServeURL, d.DefaultDownloaderID) {
+		return ErrInvalid
+	}
+	if d.MediaRoot != "" {
+		if !validRoot(d.MediaRoot) {
+			return ErrInvalid
+		}
+		s.set(s.section("fntv"), "media_root", d.MediaRoot)
+	}
+	if d.ServeURL != "" {
+		u, err := config.Endpoint(d.ServeURL)
+		if err != nil {
+			return ErrInvalid
+		}
+		s.set(s.section("playback"), "serve_url", u)
+	}
+	for _, c := range d.CMS {
+		if !config.ValidServiceID(c.ID) || !safeText(c.Name, c.URL, c.Referer) {
+			return ErrInvalid
+		}
+		if _, err := config.Endpoint(c.URL); err != nil {
+			return ErrInvalid
+		}
+		if c.Referer != "" {
+			if _, err := config.Endpoint(c.Referer); err != nil {
+				return ErrInvalid
+			}
+		}
+		row := s.instance("cms", "key", c.ID)
+		s.set(row, "api", c.URL)
+		s.set(row, "name", c.Name)
+		s.set(row, "referer", c.Referer)
+		s.set(row, "alive", !c.Disabled)
+	}
+	if k := d.Metadata; k != nil {
+		if err := p.bind(s, s.root, "tmdb_credential", "tmdb", old.TMDBCredential, k.Revoke, fieldInput{"api_key", k.APIKey, "TMDB_API_KEY"}); err != nil {
+			return err
+		}
+	}
+	if lib := d.Library; lib != nil {
+		if err := p.library(s, old.FNTv, *lib); err != nil {
+			return err
+		}
+	}
+	if err := p.instances(s, old, d); err != nil {
+		return err
+	}
+	if d.BuiltinSearch != nil {
+		s.set(s.root, "builtin_search", *d.BuiltinSearch)
+	}
+	if a := d.Schedule; a != nil {
+		row := s.section("automation")
+		if !safeText(a.TimeZone) {
+			return ErrInvalid
+		}
+		s.set(row, "enabled", a.Enabled)
+		if a.TimeZone != "" {
+			s.set(row, "time_zone", a.TimeZone)
+		}
+		for _, e := range []struct {
+			key string
+			sec int64
+		}{{"sync_interval", a.SyncSeconds}, {"plan_interval", a.PlanSeconds}, {"download_interval", a.DownloadSeconds}} {
+			if e.sec < 0 || e.sec > 86400 {
+				return ErrInvalid
+			}
+			if e.sec > 0 {
+				s.set(row, e.key, (time.Duration(e.sec) * time.Second).String())
+			}
+		}
+	}
+	return nil
+}
+
+func validRoot(path string) bool {
+	return safeText(path) && filepath.IsAbs(path) && filepath.Clean(path) == path && filepath.Dir(path) != path
+}
+
+func (p *Plan) library(s *document, prior config.FNTVConfig, lib Library) error {
+	row := s.section("fntv")
+	if !safeText(lib.Base) {
+		return ErrInvalid
+	}
+	base, err := config.Endpoint(lib.Base)
+	if err != nil && !(lib.Base == "" && lib.Revoke) {
+		return ErrInvalid
+	}
+	if lib.Revoke {
+		base = prior.Base
+		lib.Sync = false
+	}
+	ref := prior.Credential
+	if strings.TrimRight(prior.Base, "/") != base {
+		if LibraryManaged() {
+			return ErrManaged
+		}
+		if ref != "" {
+			p.retire[ref] = prior.Scope()
+		}
+		ref = ""
+		s.remove(row, "credential_ref")
+	}
+	s.set(row, "base", base)
+	s.set(row, "sync_user_state", lib.Sync)
+	return p.bind(s, row, "credential_ref", (config.FNTVConfig{Base: base}).Scope(), ref, lib.Revoke,
+		fieldInput{"token", lib.Token, fntv.TokenEnv}, fieldInput{"salt", lib.Salt, fntv.AuthXSaltEnv}, fieldInput{"api_key", lib.APIKey, fntv.AuthXAPIKeyEnv})
+}
+
+func LibraryManaged() bool {
+	return slices.ContainsFunc([]string{fntv.TokenEnv, fntv.AuthXSaltEnv, fntv.AuthXAPIKeyEnv}, Managed)
+}
+
+func Managed(env string) bool { return env != "" && strings.TrimSpace(os.Getenv(env)) != "" }
+
+type fieldInput struct{ key, value, env string }
+
+func (p *Plan) bind(s *document, row *yaml.Node, key, scope, old string, revoke bool, inputs ...fieldInput) error {
+	changed := false
+	for _, f := range inputs {
+		if Managed(f.env) && (revoke || f.value != "") {
+			return ErrManaged
+		}
+		if f.value != "" {
+			changed = true
+		}
+	}
+	if !changed && !revoke {
+		return nil
+	}
+	if old != "" {
+		p.retire[old] = scope
+	}
+	if revoke {
+		if changed {
+			return ErrInvalid
+		}
+		s.remove(row, key)
+		return nil
+	}
+	values := map[string]string{}
+	for _, f := range inputs {
+		if f.value != "" {
+			values[f.key] = f.value
+			continue
+		}
+		previous, err := p.Vault.Value(scope, old, f.key, "")
+		if err != nil {
+			return err
+		}
+		if previous != "" {
+			values[f.key] = previous
+		}
+	}
+	ref, err := p.Vault.Stage(scope, values)
+	if err != nil {
+		return err
+	}
+	s.set(row, key, ref)
+	return nil
+}
+
+func (p *Plan) Retire() error {
+	var err error
+	for ref, scope := range p.retire {
+		e := p.Vault.Forget(scope, ref)
+		if !errors.Is(e, os.ErrNotExist) {
+			err = errors.Join(err, e)
+		}
+	}
+	return err
+}

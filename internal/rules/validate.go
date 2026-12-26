@@ -204,6 +204,11 @@ func validateRulesFile(path string) []Issue {
 // `rk rules validate` (as an issue) and from the loader, so a document that
 // cannot mean what it says never reaches a running round.
 func ValidateDownloadRules(rules DownloadRules) error {
+	for _, grant := range rules.AutoGrants {
+		if grant != "intent" && grant != "follow_favorite" {
+			return errors.New("download.auto_grants accepts intent or follow_favorite")
+		}
+	}
 	if rules.Auto && len(rules.Kinds) == 0 {
 		return errors.New("download.auto is true but download.kinds is empty. Specify pan or bt, or set auto: false")
 	}

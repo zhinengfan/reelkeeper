@@ -44,6 +44,14 @@ func LoadSources(path string) (*Sources, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load sources %q: %w", path, err)
 	}
+	return parseSources(path, text)
+}
+
+func ParseSources(raw []byte) (*Sources, error) {
+	return parseSources("sources.yaml", ExpandEnv(string(raw)))
+}
+
+func parseSources(path, text string) (*Sources, error) {
 	if err := strictDiscoverFields(text); err != nil {
 		return nil, fmt.Errorf("load sources %q: %w", path, err)
 	}

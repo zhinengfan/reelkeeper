@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strings"
 	"sync"
 	"time"
@@ -238,8 +239,13 @@ func (e *Engine) RouteFor(title *registry.Title, favorited bool, mode RouteMode)
 		}
 		break
 	}
-	if mode == RouteManual {
+	switch mode {
+	case RouteManual:
 		download.Auto = true
+	case RouteSave:
+		download.Auto = download.Auto && (len(download.AutoGrants) == 0 || slices.Contains(download.AutoGrants, "intent"))
+	case RouteFavorite:
+		download.Auto = download.Auto && (len(download.AutoGrants) == 0 || slices.Contains(download.AutoGrants, "follow_favorite"))
 	}
 	decision.Download, decision.DownloadKinds, decision.Denial = resolveDownloadPermission(download, decision)
 	return decision

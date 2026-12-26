@@ -1,6 +1,7 @@
 package rules
 
 import (
+	"errors"
 	"fmt"
 	"math"
 	"strconv"
@@ -111,6 +112,11 @@ func (r *DownloadRules) unmarshalDownloadField(key string, node *yaml.Node) erro
 		return node.Decode(&r.Auto)
 	case "kinds":
 		return node.Decode(&r.Kinds)
+	case "auto_grants":
+		if node.Kind != yaml.SequenceNode || len(node.Content) == 0 {
+			return errors.New("download.auto_grants requires intent or follow_favorite")
+		}
+		return node.Decode(&r.AutoGrants)
 	case "poll_interval":
 		value, err := decodeDownloadDuration(node, "download.poll_interval")
 		r.PollInterval = value
@@ -276,6 +282,7 @@ func decodeDownloadPercent(node *yaml.Node, path string) (float64, error) {
 func (r DownloadRules) Effective() DownloadRules {
 	out := r
 	out.Kinds = append([]string(nil), r.Kinds...)
+	out.AutoGrants = append([]string(nil), r.AutoGrants...)
 	if out.AllowPack == "" {
 		out.AllowPack = PackOff
 	}

@@ -114,8 +114,9 @@ type RuleSet struct {
 // wish" and "I allowed a download", and it is why no config can turn real
 // downloads on by accident.
 type DownloadRules struct {
-	Auto  bool     `yaml:"auto"`
-	Kinds []string `yaml:"kinds"`
+	Auto       bool     `yaml:"auto"`
+	Kinds      []string `yaml:"kinds"`
+	AutoGrants []string `yaml:"auto_grants,omitempty"`
 
 	PollInterval          time.Duration `yaml:"poll_interval"`
 	StallAfter            time.Duration `yaml:"stall_after"`

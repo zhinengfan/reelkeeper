@@ -1,0 +1,214 @@
+package setup
+
+import (
+	"bytes"
+	"context"
+	"errors"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/zhinengfan/reelkeeper/internal/config"
+	"github.com/zhinengfan/reelkeeper/internal/fntv"
+	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
+)
+
+func emptyConfig(t *testing.T) *rules.Snapshot {
+	t.Helper()
+	for _, name := range []string{"TMDB_API_KEY", fntv.TokenEnv, fntv.AuthXSaltEnv, fntv.AuthXAPIKeyEnv} {
+		t.Setenv(name, "")
+	}
+	s, err := rules.ReadSnapshot(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	return s
+}
+
+func commitSetup(t *testing.T, base *rules.Snapshot, p *Plan) *rules.Snapshot {
+	t.Helper()
+	if err := p.Vault.Persist(); err != nil {
+		t.Fatal(err)
+	}
+	rev, err := rules.CommitDocuments(context.Background(), base, p.Updates, "human", func(dir string) error {
+		if issues := rules.ValidateDir(dir); rules.HasErrors(issues) {
+			t.Fatal(issues)
+		}
+		_, err := config.LoadSources(filepath.Join(dir, rules.SourcesFile))
+		return err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.Retire(); err != nil {
+		t.Fatal(err)
+	}
+	next, err := rules.ReadSnapshot(base.Dir)
+	if err != nil || rev != next.Revision() {
+		t.Fatalf("revision did not commit: %v", err)
+	}
+	return next
+}
+
+func TestCredentialLifecycle(t *testing.T) {
+	s := emptyConfig(t)
+	draft := Draft{
+		Metadata:            &Key{APIKey: "mock-meta"},
+		Library:             &Library{Base: "https://library.invalid", Token: "mock-user", Salt: "mock-salt", Key: Key{APIKey: "mock-signing"}},
+		Indexers:            []Indexer{{ID: "catalog", Driver: "torznab", URL: "https://catalog.invalid", Key: Key{APIKey: "mock-cat"}}},
+		Downloaders:         []Downloader{{ID: "device", Driver: "qbittorrent", URL: "http://device.invalid", Username: "mock-login", Password: "mock-pass", SavePath: "/incoming", Category: "fixture"}},
+		DefaultDownloaderID: "device",
+	}
+	p, err := Prepare(s, draft, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, v := range p.Updates {
+		if bytes.Contains(v, []byte("mock-")) {
+			t.Fatal("secret in configuration")
+		}
+	}
+	d := p.Sources.Downloaders[0]
+	if pass, err := p.Vault.Value(d.Scope(), d.Credential, "password", ""); err != nil || pass != "mock-pass" {
+		t.Fatal("trial credentials unavailable")
+	}
+	if _, err := os.Stat(filepath.Join(s.Dir, "credentials")); !os.IsNotExist(err) {
+		t.Fatalf("preview wrote credentials: %v", err)
+	}
+	next := commitSetup(t, s, p)
+	disk := config.Credentials{DataDir: s.Dir}
+	if _, err := disk.Value("other", d.Credential, "username", ""); err == nil {
+		t.Fatal("credential crossed scope")
+	}
+	draft = Draft{Downloaders: draft.Downloaders}
+	draft.Downloaders[0].Password = "mock-rotated"
+	draft.Downloaders[0].Username = ""
+	rotated, err := Prepare(next, draft, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	fresh := commitSetup(t, next, rotated)
+	if _, err := disk.Value(d.Scope(), d.Credential, "password", ""); err == nil {
+		t.Fatal("retired credential is readable")
+	}
+	renewed := rotated.Sources.Downloaders[0]
+	if user, err := disk.Value(d.Scope(), renewed.Credential, "username", ""); err != nil || user != "mock-login" {
+		t.Fatal("rotation lost the user")
+	}
+	draft.Downloaders[0].URL = "https://other.invalid"
+	if _, err := Prepare(fresh, draft, nil); !errors.Is(err, ErrIdentity) {
+		t.Fatal(err)
+	}
+	draft.Downloaders[0].URL = d.URL
+	draft.Downloaders[0].Revoke = true
+	draft.Downloaders[0].Password = ""
+	revoked, err := Prepare(fresh, draft, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitSetup(t, fresh, revoked)
+	if _, err := disk.Value(d.Scope(), renewed.Credential, "password", ""); err == nil {
+		t.Fatal("revocation left a usable secret")
+	}
+}
+
+func TestManagedAndUntrustedSettings(t *testing.T) {
+	s := emptyConfig(t)
+	t.Setenv("TMDB_API_KEY", "injected")
+	t.Setenv(fntv.TokenEnv, "injected")
+	for _, draft := range []Draft{
+		{Metadata: &Key{APIKey: "replacement"}},
+		{Metadata: &Key{Revoke: true}},
+		{Library: &Library{Base: "https://other.invalid", Sync: true}},
+	} {
+		if _, err := Prepare(s, draft, nil); !errors.Is(err, ErrManaged) {
+			t.Fatal(err)
+		}
+	}
+	for _, draft := range []Draft{
+		{MediaRoot: "/"},
+		{MediaRoot: "/${ENVIRONMENT}"},
+		{ServeURL: "https://portal.invalid/?x=y"},
+		{CMS: []CMS{{ID: "new", Name: "unknown", URL: "https://${ADDRESS}.invalid"}}},
+		{Schedule: &Schedule{PlanSeconds: -1}},
+		{Schedule: &Schedule{SyncSeconds: 1 << 60}},
+		{Saving: &Saving{Follow: true, Kinds: []string{"pan"}}},
+	} {
+		if _, err := Prepare(s, draft, nil); err == nil {
+			t.Fatal("unsafe draft accepted")
+		}
+	}
+}
+
+func TestFavoriteDoesNotEnableOtherGrants(t *testing.T) {
+	s := emptyConfig(t)
+	orig := map[string]string{
+		rules.SourcesFile: "# source note\ncustom: untouched\nplayback:\n  budget: 10s # preserved\n",
+		rules.RulesFile:   "routing:\n  - when: {origin: CN}\n    action: stream\n  - when: {origin: KR} # region\n    prefer: [cms, bt]\n  - action: download\n    prefer: [bt]\n",
+	}
+	for name, body := range orig {
+		if err := os.WriteFile(filepath.Join(s.Dir, name), []byte(body), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	s, err := rules.ReadSnapshot(s.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	d := Draft{MediaRoot: "/library", Schedule: &Schedule{Enabled: true, PlanSeconds: 90}, Saving: &Saving{Follow: true, Seasons: []int{2}, Kinds: []string{"bt"}, Preferred: "2160p", Minimum: "1080p", Packs: true}}
+	p, err := Prepare(s, d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(p.ChangedRules) != 2 || len(p.ProtectedRules) != 1 {
+		t.Fatalf("conflicts: %v %v", p.ChangedRules, p.ProtectedRules)
+	}
+	next := commitSetup(t, s, p)
+	for _, text := range []string{"# source note", "custom: untouched", "# preserved"} {
+		if !strings.Contains(string(next.Files[rules.SourcesFile]), text) {
+			t.Fatal("lost unedited data")
+		}
+	}
+	if !strings.Contains(string(next.Files[rules.RulesFile]), "# region") {
+		t.Fatal("lost rule comment")
+	}
+	engine, err := rules.Load(s.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	origin := "KR"
+	title := &registry.Title{Origin: &origin}
+	if engine.RouteFor(title, true, rules.RouteAuto).Download || engine.RouteFor(title, true, rules.RouteSave).Download || engine.RouteFor(title, true, rules.RouteManual).Download || !engine.RouteFor(title, true, rules.RouteFavorite).Download {
+		t.Fatal("save grant leaked or was shadowed by playback")
+	}
+	origin = "CN"
+	if engine.RouteFor(title, true, rules.RouteFavorite).Download {
+		t.Fatal("explicit prohibition bypassed")
+	}
+	again, err := Prepare(next, d, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	repeated, err := next.With(again.Updates)
+	if err != nil || repeated.Revision() != next.Revision() {
+		t.Fatalf("non-repeatable publication: %v", err)
+	}
+}
+
+func TestAutomationGrantFilter(t *testing.T) {
+	s := emptyConfig(t)
+	raw := []byte("download: {auto: true, kinds: [bt], auto_grants: [follow_favorite]}\nrouting: [{action: download, prefer: [bt]}]\n")
+	if err := os.WriteFile(filepath.Join(s.Dir, rules.RulesFile), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	engine, err := rules.Load(s.Dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	title := &registry.Title{}
+	if engine.RouteFor(title, true, rules.RouteSave).Download || !engine.RouteFor(title, true, rules.RouteManual).Download {
+		t.Fatal("legacy intent silently enabled")
+	}
+}

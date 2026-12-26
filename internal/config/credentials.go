@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"maps"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -15,6 +16,7 @@ import (
 
 type Credentials struct {
 	DataDir string
+	pending map[string]credentialRecord
 }
 
 type credentialRecord struct {
@@ -46,7 +48,7 @@ func (s Credentials) directory(create bool) (string, error) {
 	return dir, nil
 }
 
-func (s Credentials) Save(scope string, values map[string]string) (string, error) {
+func (s *Credentials) Stage(scope string, values map[string]string) (string, error) {
 	if scope == "" || len(values) == 0 {
 		return "", errors.New("empty credentials")
 	}
@@ -55,23 +57,77 @@ func (s Credentials) Save(scope string, values map[string]string) (string, error
 			return "", errors.New("invalid credential field")
 		}
 	}
-	dir, err := s.directory(true)
-	if err != nil {
-		return "", err
-	}
-	data, err := json.Marshal(credentialRecord{scope, values})
-	if err != nil || len(data) > maxCredentialBytes {
-		return "", errors.New("credential set is too large")
-	}
+
 	var nonce [16]byte
 	if _, err := rand.Read(nonce[:]); err != nil {
 		return "", err
 	}
 	ref := hex.EncodeToString(nonce[:])
+	record := credentialRecord{scope, maps.Clone(values)}
+	data, err := json.Marshal(record)
+	if err != nil || len(data) > maxCredentialBytes {
+		return "", errors.New("credential set is too large")
+	}
+	if s.pending == nil {
+		s.pending = make(map[string]credentialRecord)
+	}
+	s.pending[ref] = record
+	return ref, nil
+}
+
+func (s Credentials) Save(scope string, values map[string]string) (string, error) {
+	vault := Credentials{DataDir: s.DataDir}
+	ref, err := vault.Stage(scope, values)
+	if err != nil {
+		return "", err
+	}
+	if err = vault.Persist(); err != nil {
+		return "", err
+	}
+	return ref, nil
+}
+
+func (s Credentials) Persist() error {
+	if len(s.pending) == 0 {
+		return nil
+	}
+	dir, err := s.directory(true)
+	if err != nil {
+		return err
+	}
+	var saved []string
+	for ref, rec := range s.pending {
+		if err := saveCredential(dir, ref, rec); err != nil {
+			for _, r := range saved {
+				_ = os.Remove(filepath.Join(dir, r))
+			}
+			return err
+		}
+		saved = append(saved, ref)
+	}
+	return nil
+}
+
+func (s Credentials) Discard() error {
+	var result error
+	disk := Credentials{DataDir: s.DataDir}
+	for ref, rec := range s.pending {
+		if err := disk.Forget(rec.Scope, ref); err != nil && !errors.Is(err, os.ErrNotExist) {
+			result = errors.Join(result, err)
+		}
+	}
+	return result
+}
+
+func saveCredential(dir, ref string, record credentialRecord) error {
+	data, err := json.Marshal(record)
+	if err != nil {
+		return err
+	}
 	path := filepath.Join(dir, ref)
 	f, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0600)
 	if err != nil {
-		return "", err
+		return err
 	}
 	if _, err = f.Write(data); err == nil {
 		err = f.Sync()
@@ -85,9 +141,9 @@ func (s Credentials) Save(scope string, values map[string]string) (string, error
 	}
 	if err != nil {
 		_ = os.Remove(path)
-		return "", err
+		return err
 	}
-	return ref, nil
+	return nil
 }
 
 func (s Credentials) Value(scope, ref, field, env string) (string, error) {
@@ -101,6 +157,12 @@ func (s Credentials) Value(scope, ref, field, env string) (string, error) {
 	}
 	if ref == "" {
 		return "", nil
+	}
+	if record, ok := s.pending[ref]; ok {
+		if record.Scope != scope {
+			return "", errors.New("credential does not match this account or endpoint")
+		}
+		return record.Values[field], nil
 	}
 	if !credentialRef.MatchString(ref) {
 		return "", errors.New("invalid credential reference")

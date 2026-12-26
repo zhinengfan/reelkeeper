@@ -67,7 +67,7 @@ var environmentName = regexp.MustCompile(`^[a-zA-Z_][a-zA-Z0-9_]*$`)
 
 func ValidServiceID(id string) bool { return serviceID.MatchString(id) }
 
-func endpoint(address string) (string, error) {
+func Endpoint(address string) (string, error) {
 	u, err := url.Parse(address)
 	if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Hostname() == "" || u.User != nil || u.RawQuery != "" || u.Fragment != "" || u.ForceQuery {
 		return "", fmt.Errorf("expected an HTTP(S) address without embedded credentials, query or fragment")
@@ -77,14 +77,14 @@ func endpoint(address string) (string, error) {
 }
 
 func (d Downloader) Identity() string {
-	address, _ := endpoint(d.URL)
+	address, _ := Endpoint(d.URL)
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(d.Driver+"\x00"+address)))
 }
 
 func (d Downloader) Scope() string { return "downloader/" + d.ID + "/" + d.Identity() }
 
 func (i Indexer) Scope() string {
-	address, _ := endpoint(i.URL)
+	address, _ := Endpoint(i.URL)
 	return fmt.Sprintf("indexer/%s/%x", i.ID, sha256.Sum256([]byte(i.Driver+"\x00"+address)))
 }
 
@@ -102,7 +102,7 @@ func (d Downloader) Validate() error {
 		return fmt.Errorf("downloader %s: unsupported driver", d.ID)
 	}
 	if d.URL != "" || d.Driver != "fnos" {
-		if _, err := endpoint(d.URL); err != nil {
+		if _, err := Endpoint(d.URL); err != nil {
 			return fmt.Errorf("downloader %s: %w", d.ID, err)
 		}
 	}
@@ -124,7 +124,7 @@ func (i Indexer) Validate() error {
 	if !ValidServiceID(i.ID) || i.Driver != "prowlarr" && i.Driver != "torznab" {
 		return fmt.Errorf("invalid indexer id or driver")
 	}
-	if _, err := endpoint(i.URL); err != nil {
+	if _, err := Endpoint(i.URL); err != nil {
 		return fmt.Errorf("indexer %s: %w", i.ID, err)
 	}
 	if i.APIKeyEnv != "" && !environmentName.MatchString(i.APIKeyEnv) {
