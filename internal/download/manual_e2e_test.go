@@ -19,7 +19,7 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/source/bt"
 )
 
-// End-to-end checks through the real BTAdapter and real Prowlarr/qB HTTP
+// End-to-end checks through the real client and real Prowlarr/qB HTTP
 // clients. The Runner, SQLite registry, publish and ingest code are the same
 // ones automatic downloads use; only ffprobe is replaced by a deterministic
 // verifier because this machine does not ship ffmpeg/ffprobe.
@@ -134,7 +134,7 @@ func (e *e2eServers) counts() (int, int, int) {
 	return e.searches, e.adds, e.deletes
 }
 
-// attachE2EAdapter swaps the fixture's fake adapter for a real BTAdapter backed
+// attachE2EAdapter swaps the fixture's fake adapter for a real client backed
 // by the httptest servers, leaving every other Runner dependency unchanged.
 func attachE2EAdapter(t *testing.T, f *fixture, e *e2eServers, verifier Verifier) {
 	t.Helper()
@@ -146,7 +146,8 @@ func attachE2EAdapter(t *testing.T, f *fixture, e *e2eServers, verifier Verifier
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter, err := NewBTAdapter(BTAdapterConfig{Prowlarr: prowlarr, QB: qb, InstanceID: "e2e-bt"})
+	f.cfg.Indexer = ReleaseIndex{Client: prowlarr}
+	adapter, err := NewQBDownloader("e2e-bt", qb)
 	if err != nil {
 		t.Fatal(err)
 	}

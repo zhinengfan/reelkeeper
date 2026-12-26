@@ -264,6 +264,7 @@ func executeDownloadShow(cmd *cobra.Command, rt *downloadRuntime, global *global
 		fmt.Fprintf(out, "  attempt %d gen=%d submission=%s external=%s state=%s failure=%s\n",
 			attempt.ID, attempt.Generation, attempt.SubmissionState, valueOrDash(attempt.ExternalID),
 			valueOrDash(attempt.ExternalState), valueOrDash(attempt.FailureClass))
+		fmt.Fprintf(out, "    instance=%s submitted=%s checks=%d\n", attempt.Instance, formatUnixPtr(attempt.SubmittedAt), attempt.Rechecks)
 	}
 	for _, ingest := range view.Ingests {
 		fmt.Fprintf(out, "  ingest %d attempt=%d state=%s version=%d final=%s sha256=%s\n",

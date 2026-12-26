@@ -23,6 +23,8 @@
 *.p12
 *.pfx
 /secrets/
+credentials/
+*.sock
 
 # 数据、下载和备份
 *.db

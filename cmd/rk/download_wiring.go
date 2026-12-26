@@ -4,7 +4,6 @@ import (
 	"context"
 	"errors"
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"time"
@@ -59,10 +58,6 @@ type downloadWiringResult struct {
 	Summary    string
 }
 
-// buildDownloadRunner assembles the real BT adapter and executor from the
-// first usable bt[] entry. Secrets are read from the environment named by
-// apikey_env/username_env/password_env and are never logged or persisted by
-// this function (only the env var names appear in errors).
 func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWiringResult, error) {
 	var result downloadWiringResult
 	if deps.Policy == nil || deps.Store == nil {
@@ -73,7 +68,7 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 	if err != nil {
 		return nil, result, invalidArgument("download wiring: %s: %w", sourcesPath, err)
 	}
-	if len(sources.BT) == 0 {
+	if len(sources.BT) == 0 && len(sources.Downloaders) == 0 {
 		return nil, result, errNoBTSource
 	}
 
@@ -98,134 +93,173 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 	stagingDir := filepath.Join(dataDir, "downloads", "staging")
 	lockDir := filepath.Join(dataDir, "downloads", "locks")
 
-	var reasons []string
-	for _, site := range sources.BT {
-		runner, built, buildErr := buildRunnerFromSite(deps, site, mediaRoot, privateDir, stagingDir, lockDir, timeout)
-		if buildErr == nil {
-			return runner, built, nil
+	vault := config.Credentials{DataDir: dataDir}
+	catalog := sources.Services
+	legacy := len(sources.BT) > 0
+	if legacy {
+		if len(catalog.Downloaders) > 0 || len(catalog.Indexers) > 0 {
+			return nil, result, errors.New("download wiring: migrate bt[] before adding separate downloaders and indexers")
 		}
-		reasons = append(reasons, fmt.Sprintf("bt[%s]: %v", site.Key, buildErr))
+		catalog, err = legacyBT(sources.BT, vault, timeout, deps.SavePath, deps.Category)
+		if err != nil {
+			return nil, result, err
+		}
 	}
-	return nil, result, invalidArgument("downloads: %s has %d BT sources, none usable: %s",
-		sourcesPath, len(sources.BT), strings.Join(reasons, "; "))
+	if err := catalog.Validate(); err != nil {
+		return nil, result, err
+	}
+	var indexes download.Indexers
+	var warnings []string
+	for _, i := range catalog.Indexers {
+		if i.Disabled {
+			continue
+		}
+		client, err := buildIndex(i, vault, timeout)
+		if err != nil {
+			warnings = append(warnings, fmt.Sprintf("indexer %s unavailable: %v", i.ID, err))
+			continue
+		}
+		indexes = append(indexes, download.ReleaseIndex{ID: i.ID, Client: client})
+	}
+	instances := map[string]download.Instance{}
+	for _, d := range catalog.Downloaders {
+		if deps.SavePath != "" {
+			d.SavePath = filepath.Clean(deps.SavePath)
+		}
+		if deps.Category != "" {
+			d.Category = strings.TrimSpace(deps.Category)
+		}
+		driver, err := buildDriver(d, vault, timeout)
+		if err != nil {
+			if d.ID == catalog.DefaultDownloaderID {
+				return nil, result, fmt.Errorf("downloader %s: %w", d.ID, err)
+			}
+			warnings = append(warnings, fmt.Sprintf("downloader %s unavailable", d.ID))
+			continue
+		}
+		instances[d.ID] = download.Instance{Driver: driver, SavePath: d.SavePath, Category: d.Category, Identity: d.Identity()}
+	}
+	target, ok := instances[catalog.DefaultDownloaderID]
+	if !ok {
+		return nil, result, errNoBTSource
+	}
+	cfg := download.Config{
+		Policy: deps.Policy, Store: deps.Store, Adapter: target.Driver,
+		MediaRoot: mediaRoot, PrivateDir: privateDir, StagingDir: stagingDir, LockDir: lockDir,
+		SavePath: target.SavePath, Category: target.Category, Instances: instances,
+		LegacyDefault: legacy && len(catalog.Downloaders) == 1, FFprobePath: "ffprobe", FFMpegPath: "ffmpeg", Logger: rklog.Default(),
+	}
+	if len(indexes) > 0 {
+		cfg.Indexer = indexes
+	}
+	runner, err := download.New(cfg)
+	if err != nil {
+		return nil, result, err
+	}
+	result = downloadWiringResult{InstanceID: target.Driver.InstanceID(), Kind: target.Driver.Kind(), SavePath: target.SavePath, Category: target.Category}
+	result.Summary = fmt.Sprintf("BT executor ready: instance=%s category=%s downloaders=%d indexers=%d", result.InstanceID, result.Category, len(instances), len(indexes))
+	if len(warnings) > 0 {
+		result.Summary += ". " + strings.Join(warnings, ". ")
+	}
+	return runner, result, nil
 }
 
-func buildRunnerFromSite(deps downloadWiringDeps, site config.BTSource, mediaRoot, privateDir, stagingDir, lockDir string, timeout time.Duration) (*download.Runner, downloadWiringResult, error) {
-	var built downloadWiringResult
-	label := site.Key
-	if label == "" {
-		label = "(unnamed)"
+func legacyBT(sites []config.BTSource, vault config.Credentials, timeout time.Duration, savePath, category string) (config.Services, error) {
+	var catalog config.Services
+	var reasons []string
+	seen := map[string]bool{}
+	for _, site := range sites {
+		id := strings.TrimSpace(site.Key)
+		if id == "" {
+			id = "bt"
+		}
+		if seen[id] {
+			return catalog, fmt.Errorf("bt[] repeats downloader id %q; reconcile the old instances first", id)
+		}
+		seen[id] = true
+		i := config.Indexer{ID: id, Driver: "prowlarr", URL: site.URL, APIKeyEnv: site.APIKeyEnv}
+		if i.APIKeyEnv == "" {
+			i.APIKeyEnv = defaultProwlarrKeyEnv
+		}
+		legacy := site.Downloader
+		d := config.Downloader{ID: id, Driver: strings.ToLower(strings.TrimSpace(legacy.Kind)), URL: legacy.URL,
+			UsernameEnv: legacy.UsernameEnv, PasswordEnv: legacy.PasswordEnv, SavePath: legacy.SavePath, Category: legacy.Category}
+		if d.UsernameEnv == "" {
+			d.UsernameEnv = defaultQBUserEnv
+		}
+		if d.PasswordEnv == "" {
+			d.PasswordEnv = defaultQBPassEnv
+		}
+		if savePath != "" {
+			d.SavePath = filepath.Clean(savePath)
+		}
+		if category != "" {
+			d.Category = category
+		}
+		if d.Driver != "qbittorrent" {
+			reasons = append(reasons, "bt[].downloader.kind must be qbittorrent")
+			continue
+		}
+		if _, err := buildIndex(i, vault, timeout); err != nil {
+			reasons = append(reasons, err.Error())
+			continue
+		}
+		if _, err := buildDriver(d, vault, timeout); err != nil {
+			reasons = append(reasons, err.Error())
+			continue
+		}
+		if catalog.DefaultDownloaderID == "" {
+			catalog.DefaultDownloaderID = d.ID
+		}
+		catalog.Indexers = append(catalog.Indexers, i)
+		catalog.Downloaders = append(catalog.Downloaders, d)
 	}
-
-	apiKeyEnv := strings.TrimSpace(site.APIKeyEnv)
-	if apiKeyEnv == "" {
-		apiKeyEnv = defaultProwlarrKeyEnv
+	if len(catalog.Downloaders) == 0 {
+		return catalog, invalidArgument("downloads: no usable BT source: %s", strings.Join(reasons, ". "))
 	}
-	apiKey := os.Getenv(apiKeyEnv)
-	if apiKey == "" {
-		return nil, built, fmt.Errorf("set %s to the Prowlarr API key", apiKeyEnv)
-	}
-	if strings.TrimSpace(site.URL) == "" {
-		return nil, built, errors.New("missing bt[].url")
-	}
-	prowlarr, err := bt.NewProwlarr(bt.ProwlarrConfig{URL: site.URL, APIKey: apiKey, Timeout: timeout})
-	if err != nil {
-		return nil, built, fmt.Errorf("Prowlarr client: %w", err)
-	}
-
-	kind := strings.ToLower(strings.TrimSpace(site.Downloader.Kind))
-	if kind == "" {
-		return nil, built, fmt.Errorf("%s: set bt[].downloader.kind to qbittorrent", label)
-	}
-	if kind != "qbittorrent" {
-		return nil, built, fmt.Errorf("%s: unsupported downloader %q (expected qbittorrent)", label, site.Downloader.Kind)
-	}
-	if strings.TrimSpace(site.Downloader.URL) == "" {
-		return nil, built, fmt.Errorf("%s: missing bt[].downloader.url", label)
-	}
-	userEnv := strings.TrimSpace(site.Downloader.UsernameEnv)
-	if userEnv == "" {
-		userEnv = defaultQBUserEnv
-	}
-	passEnv := strings.TrimSpace(site.Downloader.PasswordEnv)
-	if passEnv == "" {
-		passEnv = defaultQBPassEnv
-	}
-	username := os.Getenv(userEnv)
-	password := os.Getenv(passEnv)
-	if username == "" || password == "" {
-		return nil, built, fmt.Errorf("%s: set both %s and %s even if qBittorrent allows anonymous access", label, userEnv, passEnv)
-	}
-	qb, err := bt.NewQB(bt.QBConfig{
-		URL:      site.Downloader.URL,
-		Username: username,
-		Password: password,
-		Timeout:  timeout,
-	})
-	if err != nil {
-		return nil, built, fmt.Errorf("%s: qBittorrent client: %w", label, err)
-	}
-
-	savePath := effectiveSavePath(site, deps.SavePath)
-	if savePath == "" || !filepath.IsAbs(savePath) {
-		return nil, built, fmt.Errorf("%s: bt[].downloader.save_path or --download-save-path must be absolute", label)
-	}
-	category := effectiveCategory(site, deps.Category)
-	if category == "" {
-		return nil, built, fmt.Errorf("%s: set bt[].downloader.category or --download-category for reconciliation", label)
-	}
-	adapter, err := download.NewBTAdapter(download.BTAdapterConfig{
-		Prowlarr: prowlarr, QB: qb, InstanceID: btInstanceID(site),
-	})
-	if err != nil {
-		return nil, built, fmt.Errorf("%s: BT adapter: %w", label, err)
-	}
-
-	runner, err := download.New(download.Config{
-		Policy:            deps.Policy,
-		Store:             deps.Store,
-		Adapter:           adapter,
-		MediaRoot:         mediaRoot,
-		PrivateDir:        privateDir,
-		StagingDir:        stagingDir,
-		LockDir:           lockDir,
-		SavePath:          savePath,
-		Category:          category,
-		AdapterKind:       adapter.Kind(),
-		AdapterInstanceID: adapter.InstanceID(),
-		FFprobePath:       "ffprobe",
-		FFMpegPath:        "ffmpeg",
-		Logger:            rklog.Default(),
-	})
-	if err != nil {
-		return nil, built, fmt.Errorf("%s: download.New: %w", label, err)
-	}
-	built = downloadWiringResult{InstanceID: adapter.InstanceID(), Kind: adapter.Kind(), SavePath: savePath, Category: category}
-	built.Summary = fmt.Sprintf("BT executor ready: source=%s instance=%s kind=bt save_path=%s category=%s media_root=%s private=%s",
-		site.Key, built.InstanceID, savePath, category, mediaRoot, privateDir)
-	return runner, built, nil
+	return catalog, catalog.Validate()
 }
 
-func btInstanceID(site config.BTSource) string {
-	if key := strings.TrimSpace(site.Key); key != "" {
-		return key
+func buildIndex(i config.Indexer, vault config.Credentials, timeout time.Duration) (download.ReleaseClient, error) {
+	if err := i.Validate(); err != nil {
+		return nil, err
 	}
-	return "bt"
+	key, err := vault.Value(i.Scope(), i.Credential, "api_key", i.APIKeyEnv)
+	if err != nil {
+		return nil, err
+	}
+	if i.Driver != "prowlarr" {
+		return nil, errors.New("unsupported indexer")
+	}
+	if key == "" {
+		return nil, fmt.Errorf("set %s or authorize Prowlarr", i.APIKeyEnv)
+	}
+	return bt.NewProwlarr(bt.ProwlarrConfig{URL: i.URL, APIKey: key, Timeout: timeout})
 }
 
-func effectiveSavePath(site config.BTSource, override string) string {
-	if value := strings.TrimSpace(override); value != "" {
-		return filepath.Clean(value)
+func buildDriver(d config.Downloader, vault config.Credentials, timeout time.Duration) (download.BTDownloader, error) {
+	if err := d.Validate(); err != nil {
+		return nil, err
 	}
-	if value := strings.TrimSpace(site.Downloader.SavePath); value != "" {
-		return filepath.Clean(value)
+	user, err := vault.Value(d.Scope(), d.Credential, "username", d.UsernameEnv)
+	if err != nil {
+		return nil, err
 	}
-	return ""
-}
-
-func effectiveCategory(site config.BTSource, override string) string {
-	if value := strings.TrimSpace(override); value != "" {
-		return value
+	pass, err := vault.Value(d.Scope(), d.Credential, "password", d.PasswordEnv)
+	if err != nil {
+		return nil, err
 	}
-	return strings.TrimSpace(site.Downloader.Category)
+	switch d.Driver {
+	case "qbittorrent":
+		if user == "" || pass == "" {
+			return nil, errors.New("configure qBittorrent username and password")
+		}
+		qb, err := bt.NewQB(bt.QBConfig{URL: d.URL, Username: user, Password: pass, Timeout: timeout})
+		if err != nil {
+			return nil, err
+		}
+		return download.NewQBDownloader(d.ID, qb)
+	default:
+		return nil, fmt.Errorf("unsupported downloader %s", d.Driver)
+	}
 }

@@ -8,6 +8,7 @@ import (
 	"slices"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/download/decision"
 	"github.com/zhinengfan/reelkeeper/internal/download/pack"
@@ -56,6 +57,8 @@ func (r *Runner) findSources(ctx context.Context, needs []searchNeed, titles []s
 	if r.cfg.Indexer == nil {
 		return plan, errors.New("no BT indexer configured; import a torrent or enable an indexer")
 	}
+	ctx, cancel := context.WithTimeout(ctx, 20*time.Second)
+	defer cancel()
 	candidates, err := r.cfg.Indexer.Search(ctx, SearchQuery{Titles: titles, Attempt: job.AttemptNo, MediaType: job.MediaType, Season: *job.Season, Episode: *job.Episode, TargetQuality: job.TargetQuality, BySeason: first.packs() || len(needs) > 1,
 		Observe: func(text string, count int, failure error) {
 			status := "ok"

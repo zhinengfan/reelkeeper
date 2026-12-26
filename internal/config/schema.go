@@ -15,9 +15,10 @@ import (
 
 // Sources is the sources.yaml document: the pluggable content sources.
 type Sources struct {
-	CMS []CMSSource `yaml:"cms"`
-	Pan []PanSource `yaml:"pan"`
-	BT  []BTSource  `yaml:"bt"`
+	Services `yaml:",inline"`
+	CMS      []CMSSource `yaml:"cms"`
+	Pan      []PanSource `yaml:"pan"`
+	BT       []BTSource  `yaml:"bt"`
 	// Discover is the automatic discovery plan used by `rk auto --discover` and
 	// the `rk serve` timer. Absent/empty = keep the built-in order.
 	Discover []DiscoverSource `yaml:"discover"`
@@ -250,6 +251,7 @@ type BTDownloader struct {
 
 // FNTVConfig points at 飞牛影视, the only front end.
 type FNTVConfig struct {
+	Credential       string `yaml:"credential_ref,omitempty" json:"-"`
 	Base             string `yaml:"base"`            // 飞牛 API base URL.
 	TVLibraryGUID    string `yaml:"tv_library_guid"` // Accepted for configuration compatibility only.
 	StrmZeroModeRoot string `yaml:"strm_zero_mode_root"`

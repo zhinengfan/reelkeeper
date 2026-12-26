@@ -398,17 +398,13 @@ func TestEnabledWiringRunsDueOnceAgainstHttptestServices(t *testing.T) {
 
 func TestBTAdapterCancelDoesNotDeleteOrTouchExternalState(t *testing.T) {
 	e := newWiringEnv(t)
-	prowlarr, err := bt.NewProwlarr(bt.ProwlarrConfig{URL: e.prowlarr.URL, APIKey: wiringProwlarrKey, Timeout: time.Second})
-	if err != nil {
-		t.Fatalf("NewProwlarr: %v", err)
-	}
 	qb, err := bt.NewQB(bt.QBConfig{URL: e.qb.URL, Username: wiringQBUser, Password: wiringQBPass, Timeout: time.Second})
 	if err != nil {
 		t.Fatalf("NewQB: %v", err)
 	}
-	adapter, err := download.NewBTAdapter(download.BTAdapterConfig{Prowlarr: prowlarr, QB: qb, InstanceID: "test-instance"})
+	adapter, err := download.NewQBDownloader("test-instance", qb)
 	if err != nil {
-		t.Fatalf("NewBTAdapter: %v", err)
+		t.Fatalf("NewQBDownloader: %v", err)
 	}
 	if adapter.Capabilities().Delete {
 		t.Fatal("BT adapter advertises Delete; qB tasks/data must be retained")
@@ -500,5 +496,27 @@ func TestAutoDownloadAcceptsRelativeConfigDir(t *testing.T) {
 	defer stack.Close()
 	if stack.downloadRunner == nil {
 		t.Fatal("no download runner")
+	}
+}
+
+func TestDownloaderCanRunWithoutSearchService(t *testing.T) {
+	e := newWiringEnv(t)
+	e.sourcesYAML(t, fmt.Sprintf(`downloaders:
+  - id: selected
+    driver: qbittorrent
+    url: %s
+    username_env: WIRING_QB_USER
+    password_env: WIRING_QB_PASS
+    save_path: %s
+    category: rk-tv
+default_downloader_id: selected
+`, e.qb.URL, e.savePath))
+	e.writeRules(t, "download:\n  kinds: [bt]\n")
+	_, result, err := buildDownloadRunner(e.deps(t))
+	if err != nil || result.InstanceID != "selected" || !strings.Contains(result.Summary, "indexers=0") {
+		t.Fatal(result, err)
+	}
+	if calls, requests := e.counts(); calls != 0 || len(requests) > 0 {
+		t.Fatal("setup started a network operation")
 	}
 }

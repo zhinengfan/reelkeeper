@@ -145,6 +145,7 @@ type SearchQuery struct {
 }
 
 type Candidate struct {
+	Provider      string            `json:"provider,omitempty"`
 	Manifest      bool              `json:"manifest,omitempty"`
 	Selective     bool              `json:"selective,omitempty"`
 	Title         string            `json:"title"`

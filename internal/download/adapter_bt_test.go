@@ -56,16 +56,17 @@ func TestBTAdapterUsesExistingClientsAndNeutralFacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter, err := NewBTAdapter(BTAdapterConfig{Prowlarr: prowlarrClient, QB: qbClient, InstanceID: "qb-main"})
+	index := ReleaseIndex{Client: prowlarrClient}
+	adapter, err := NewQBDownloader("qb-main", qbClient)
 	if err != nil {
 		t.Fatal(err)
 	}
-	candidates, err := adapter.Search(context.Background(), SearchQuery{Titles: []string{"Show"}, MediaType: "tv", Season: 1, Episode: 1})
+	candidates, err := index.Search(context.Background(), SearchQuery{Titles: []string{"Show"}, MediaType: "tv", Season: 1, Episode: 1})
 	if err != nil || len(candidates) != 1 {
 		t.Fatalf("candidates=%+v err=%v", candidates, err)
 	}
 	candidate := candidates[0]
-	if err := adapter.Hydrate(context.Background(), &candidate); err != nil {
+	if err := index.Hydrate(context.Background(), &candidate); err != nil {
 		t.Fatal(err)
 	}
 	if candidate.ExternalID != hash || candidate.PayloadSHA256 == "" {
@@ -113,20 +114,20 @@ func TestBTAdapterHydratesTorrentBytesAndRejectsUnknownHash(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	adapter := &BTAdapter{prowlarr: client, instanceID: "qb-main"}
-	candidates, err := adapter.Search(context.Background(), SearchQuery{Titles: []string{"Show"}, MediaType: "tv", Season: 1, Episode: 1})
+	index := ReleaseIndex{Client: client}
+	candidates, err := index.Search(context.Background(), SearchQuery{Titles: []string{"Show"}, MediaType: "tv", Season: 1, Episode: 1})
 	if err != nil || len(candidates) != 1 {
 		t.Fatalf("candidates=%+v err=%v", candidates, err)
 	}
 	candidate := candidates[0]
-	if err := adapter.Hydrate(context.Background(), &candidate); err != nil {
+	if err := index.Hydrate(context.Background(), &candidate); err != nil {
 		t.Fatal(err)
 	}
 	if candidate.ExternalID != expected || string(candidate.Payload) != string(torrent) {
 		t.Fatalf("candidate=%+v", candidate)
 	}
 	candidate = Candidate{Title: "unknown", PayloadKind: "torrent", Attributes: map[string]string{}}
-	if err := adapter.Hydrate(context.Background(), &candidate); !errors.Is(err, ErrUnknownHash) {
+	if err := index.Hydrate(context.Background(), &candidate); !errors.Is(err, ErrUnknownHash) {
 		t.Fatalf("unknown hash error=%v", err)
 	}
 }
@@ -165,7 +166,7 @@ func TestBTAdapterRetriesGapsUsingRotatedAliasAndExactCoordinate(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	a := BTAdapter{prowlarr: client}
+	a := ReleaseIndex{Client: client}
 	for attempt, required := range []string{"Name S01,Name,别名 S01,别名", "别名 S01,别名,别名 S01E12,Alias S01"} {
 		var seen []string
 		_, err := a.Search(context.Background(), SearchQuery{Titles: []string{"Name", "别名", "Alias"}, Season: 1, Episode: 12, BySeason: true, Attempt: attempt, Observe: func(q string, _ int, _ error) { seen = append(seen, q) }})
