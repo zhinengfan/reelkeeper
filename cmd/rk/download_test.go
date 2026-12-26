@@ -294,7 +294,14 @@ func TestDownloadRetryLeavesMalformedLegacyJobFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	if _, err := raw.Exec(`DROP TRIGGER download_job_grant; DROP TRIGGER download_job_grant_immutable; PRAGMA user_version=2; UPDATE download_job SET authorization = 'manual', intent_id = 7, intent_revision = 1 WHERE id = ?`, failed.ID); err != nil {
+	var trigger string
+	if err := raw.QueryRow("SELECT sql FROM sqlite_schema WHERE name='download_job_grant_immutable'").Scan(&trigger); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`DROP TRIGGER download_job_grant_immutable; UPDATE download_job SET authorization = 'manual', intent_id = 7, intent_revision = 1 WHERE id = ?`, failed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(trigger); err != nil {
 		t.Fatal(err)
 	}
 

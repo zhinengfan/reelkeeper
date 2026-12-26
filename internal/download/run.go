@@ -2,6 +2,7 @@ package download
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -36,7 +37,7 @@ func (r *Runner) RunDue(ctx context.Context, limit int) (RunReport, error) {
 	if limit > cfg.MaxTasksPerRound {
 		limit = cfg.MaxTasksPerRound
 	}
-	report.Errors = append(report.Errors, r.retrySelections(ctx)...)
+	report.Errors = append(report.Errors, r.recoverSelections(ctx)...)
 	now := r.now()
 	jobs, err := r.cfg.Store.ListJobs(ctx, store.JobFilter{ActiveOnly: true})
 	if err != nil {
@@ -139,11 +140,25 @@ func (r *Runner) resumeWaiting(ctx context.Context, job registry.DownloadJob) (r
 }
 
 func (r *Runner) advanceOne(ctx context.Context, job registry.DownloadJob, scope ...int64) (registry.DownloadJob, string, error) {
+	if job.State.ClosesCoordinate() {
+		return job, "terminal", nil
+	}
+	if job.State == registry.JobWaiting && job.NextAttemptAt != nil && time.Unix(*job.NextAttemptAt, 0).After(r.now()) {
+		return job, "waiting", nil
+	}
+	bound, err := r.forJob(ctx, job)
+	if err != nil {
+		if !errors.Is(err, errTarget) {
+			return job, "binding", err
+		}
+		if _, denial := r.authorize(ctx, job); deniedGrant(denial) {
+			return r.authorizationFailure(ctx, job, denial)
+		}
+		return r.waitForAttemptTarget(ctx, job)
+	}
+	r = bound
 	switch job.State {
 	case registry.JobWaiting:
-		if job.NextAttemptAt != nil && time.Unix(*job.NextAttemptAt, 0).After(r.now()) {
-			return job, "waiting", nil
-		}
 		return r.resumeWaiting(ctx, job)
 	case registry.JobRequested:
 		if _, err := r.authorize(ctx, job); err != nil {
@@ -176,7 +191,8 @@ func (r *Runner) Recover(ctx context.Context) (RecoveryReport, error) {
 		return report, err
 	}
 	defer unlock()
-	report.Errors = append(report.Errors, r.retrySelections(ctx)...)
+	r.reconcileClosed(ctx, &report)
+	report.Errors = append(report.Errors, r.recoverSelections(ctx)...)
 	ingests, err := r.cfg.Store.ListIngests(ctx, store.IngestFilter{States: []registry.IngestState{
 		registry.IngestPrepared, registry.IngestPublished, registry.IngestRollingBack, registry.IngestCommitted,
 	}})
@@ -197,7 +213,15 @@ func (r *Runner) Recover(ctx context.Context) (RecoveryReport, error) {
 			report.Errors = append(report.Errors, err.Error())
 			continue
 		}
-		if _, _, err := r.recoverIngest(ctx, job, attempt, ingest); err != nil {
+		bound, bindErr := r.forJob(ctx, job)
+		if bindErr != nil {
+			if ingest.State != registry.IngestCommitted {
+				report.Errors = append(report.Errors, bindErr.Error())
+				continue
+			}
+			bound = r
+		}
+		if _, _, err := bound.recoverIngest(ctx, job, attempt, ingest); err != nil {
 			report.Errors = append(report.Errors, err.Error())
 		} else {
 			report.Ingests++
@@ -288,6 +312,10 @@ func (r *Runner) Cancel(ctx context.Context, jobID, expectedVersion int64) (regi
 	if err != nil {
 		return job, err
 	}
+	bound, bindErr := r.forJob(ctx, job)
+	if bindErr == nil {
+		r = bound
+	}
 	alreadyCanceled := job.State == registry.JobCanceled
 	var ingests []registry.LibraryIngest
 	if len(attempts) > 0 {
@@ -324,7 +352,7 @@ func (r *Runner) Cancel(ctx context.Context, jobID, expectedVersion int64) (regi
 		}
 		c, _ := attemptCandidate(a)
 		if c.Selective {
-			if !r.matchesAttemptTarget(a) {
+			if bindErr != nil || !r.matchesAttemptTarget(a) {
 				return job, ErrSelectionPending
 			}
 			if err := r.releaseSelection(ctx, *a.ExternalID); err != nil {

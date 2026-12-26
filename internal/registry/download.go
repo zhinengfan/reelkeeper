@@ -142,6 +142,7 @@ func (j DownloadJob) ValidGrant() bool {
 // Historical terminal rows remain so a new generation is never mistaken for an
 // overwrite.
 type DownloadJob struct {
+	Route          string           `db:"route" json:"-"`
 	ID             int64            `db:"id"`
 	IdemKey        string           `db:"idem_key"`
 	MediaType      string           `db:"media_type"`
@@ -224,6 +225,7 @@ var submissionStates = map[string]struct{}{
 // DownloadAttempt is one candidate/one submission. Downloader-specific facts
 // live here; the job state machine never branches on them.
 type DownloadAttempt struct {
+	Rechecks             int     `db:"rechecks"`
 	ID                   int64   `db:"id"`
 	JobID                int64   `db:"job_id"`
 	Generation           int     `db:"generation"`

@@ -72,6 +72,7 @@ func newDownloadCmdWithResolver(global *globalOptions, resolver downloadResolver
 		newDownloadListCmdWithResolver(global, opts, resolver),
 		newDownloadShowCmdWithResolver(global, opts, resolver),
 		newDownloadWhyCmd(global),
+		newDownloadResolveCmd(global),
 		newDownloadRetryCmdWithResolver(global, opts, resolver),
 		newDownloadCancelCmdWithResolver(global, opts, resolver),
 		newDownloadRunCmdWithResolver(global, opts, resolver),
@@ -502,6 +503,9 @@ func renderRunReport(cmd *cobra.Command, global *globalOptions, report download.
 }
 
 type downloadAttemptView struct {
+	Instance        string  `json:"instance"`
+	Rechecks        int     `json:"rechecks"`
+	SubmittedAt     *int64  `json:"submitted_at,omitempty"`
 	ID              int64   `json:"id"`
 	JobID           int64   `json:"job_id"`
 	Generation      int     `json:"generation"`
@@ -568,6 +572,7 @@ func buildJobView(ctx context.Context, rt *downloadRuntime, job registry.Downloa
 	}
 	for _, attempt := range attempts {
 		view.Attempts = append(view.Attempts, downloadAttemptView{
+			Instance: attempt.DownloaderInstanceID, Rechecks: attempt.Rechecks, SubmittedAt: attempt.SubmittedAt,
 			ID: attempt.ID, JobID: attempt.JobID, Generation: attempt.Generation,
 			SubmissionState: attempt.SubmissionState, ExternalID: attempt.ExternalID,
 			ExternalState: attempt.ExternalState, SavePath: attempt.SavePath,

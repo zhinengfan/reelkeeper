@@ -179,6 +179,7 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 				skip("intent_changed", "")
 				continue
 			}
+			candidate.Route = r.snapshot(decision)
 			job, err := r.cfg.Store.CreateJob(ctx, candidate)
 			if errors.Is(err, store.ErrExists) {
 				skip("active_job", "")

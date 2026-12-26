@@ -26,9 +26,10 @@ func requireFreeEpisode(ctx context.Context, tx *sql.Tx, job registry.DownloadJo
 		return nil
 	}
 	var other int64
-	err := tx.QueryRowContext(ctx, `SELECT id FROM download_job
-WHERE tmdb_id=? AND season=? AND episode=? AND media_type='tv'
-AND id != ? AND state NOT IN ('completed', 'failed', 'canceled') LIMIT 1`,
+	err := tx.QueryRowContext(ctx, `SELECT j.id FROM download_job j
+WHERE j.tmdb_id=? AND j.season=? AND j.episode=? AND j.media_type='tv'
+AND ((j.id != ? AND j.state NOT IN ('completed', 'failed', 'canceled')) OR EXISTS (
+ SELECT 1 FROM download_attempt a WHERE a.job_id=j.id AND (`+unsettledAttempt+`))) LIMIT 1`,
 		job.TMDBID, job.Season, job.Episode, exceptID).Scan(&other)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -82,13 +83,13 @@ INSERT INTO download_job (
   idem_key, media_type, tmdb_id, season, episode, target_quality, state, version,
   intent_id, intent_revision, attempt_no, next_attempt_at, resume_state,
   wait_reason, error_class, error_detail, created_at, updated_at, finished_at,
-  authorization, upgrade_from
-) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
+  authorization, upgrade_from, route
+) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 			job.IdemKey, job.MediaType, job.TMDBID, job.Season, job.Episode,
 			job.TargetQuality, string(job.State), job.Version, job.IntentID,
 			job.IntentRevision, job.AttemptNo, job.NextAttemptAt, job.ResumeState,
 			job.WaitReason, job.ErrorClass, job.ErrorDetail, job.CreatedAt,
-			job.UpdatedAt, job.FinishedAt, string(job.Authorization), job.UpgradeFrom)
+			job.UpdatedAt, job.FinishedAt, string(job.Authorization), job.UpgradeFrom, job.Route)
 		if err != nil {
 			if isConstraintViolation(err) {
 				return fmt.Errorf("create download job tmdb=%d: %w", job.TMDBID, ErrExists)
@@ -123,7 +124,7 @@ func getJob(ctx context.Context, q queryer, id int64) (registry.DownloadJob, err
 SELECT id, idem_key, media_type, tmdb_id, season, episode, target_quality, state,
        version, intent_id, intent_revision, attempt_no, next_attempt_at,
        resume_state, wait_reason, error_class, error_detail, created_at,
-       updated_at, finished_at, authorization, upgrade_from
+       updated_at, finished_at, authorization, upgrade_from, route
 FROM download_job
 WHERE id = ?`, id)
 	var job registry.DownloadJob
@@ -132,7 +133,7 @@ WHERE id = ?`, id)
 		&job.Episode, &job.TargetQuality, &state, &job.Version, &job.IntentID,
 		&job.IntentRevision, &job.AttemptNo, &job.NextAttemptAt, &job.ResumeState,
 		&job.WaitReason, &job.ErrorClass, &job.ErrorDetail, &job.CreatedAt,
-		&job.UpdatedAt, &job.FinishedAt, &authorization, &job.UpgradeFrom)
+		&job.UpdatedAt, &job.FinishedAt, &authorization, &job.UpgradeFrom, &job.Route)
 	if errors.Is(err, sql.ErrNoRows) {
 		return registry.DownloadJob{}, fmt.Errorf("download job %d: %w", id, ErrNotFound)
 	}
@@ -150,7 +151,7 @@ func (s *Store) ListJobs(ctx context.Context, filter JobFilter) ([]registry.Down
 SELECT id, idem_key, media_type, tmdb_id, season, episode, target_quality, state,
        version, intent_id, intent_revision, attempt_no, next_attempt_at,
        resume_state, wait_reason, error_class, error_detail, created_at,
-       updated_at, finished_at, authorization, upgrade_from
+       updated_at, finished_at, authorization, upgrade_from, route
 FROM download_job
 WHERE 1 = 1`
 	args := []any{}
@@ -188,7 +189,7 @@ LIMIT ?`
 			&job.Episode, &job.TargetQuality, &state, &job.Version, &job.IntentID,
 			&job.IntentRevision, &job.AttemptNo, &job.NextAttemptAt, &job.ResumeState,
 			&job.WaitReason, &job.ErrorClass, &job.ErrorDetail, &job.CreatedAt,
-			&job.UpdatedAt, &job.FinishedAt, &authorization, &job.UpgradeFrom); err != nil {
+			&job.UpdatedAt, &job.FinishedAt, &authorization, &job.UpgradeFrom, &job.Route); err != nil {
 			return nil, fmt.Errorf("list download jobs: scan row: %w", err)
 		}
 		job.State = registry.JobState(state)
@@ -216,8 +217,9 @@ func (s *Store) TransitionJob(ctx context.Context, id, expectedVersion int64, ne
 				id, current.Version, expectedVersion, ErrVersionConflict)
 		}
 		renew := current.State == registry.JobWaiting && next == registry.JobWaiting &&
-			current.ResumeState != nil && *current.ResumeState == string(registry.JobQueued) &&
-			opts.ResumeState == registry.JobQueued && opts.WaitReason == "add_unknown" && opts.RejectedAttempt == 0 && opts.AttemptNo == nil
+			current.ResumeState != nil && *current.ResumeState == string(opts.ResumeState) &&
+			(opts.WaitReason == "external_conflict" || opts.ResumeState == registry.JobQueued && opts.WaitReason == "add_unknown") &&
+			opts.RejectedAttempt == 0 && opts.AttemptNo == nil
 		if !renew && !registry.ValidJobTransition(current.State, next) {
 			return fmt.Errorf("transition download job %d from %s to %s: %w",
 				id, current.State, next, ErrInvalidTransition)
@@ -298,6 +300,12 @@ WHERE id = ? AND version = ?`,
 		}
 		if affected == 0 {
 			return fmt.Errorf("transition download job %d: %w", id, ErrVersionConflict)
+		}
+		if (next == registry.JobCanceled || next == registry.JobFailed) && (current.State == registry.JobDownloading || current.State == registry.JobQueued || current.State == registry.JobWaiting && current.ResumeState != nil && (*current.ResumeState == "downloading" || *current.ResumeState == "queued")) {
+			if _, err := tx.ExecContext(ctx, `UPDATE download_attempt SET failure_class='action_open'
+ WHERE job_id=? AND generation=? AND submission_state='confirmed'`, current.ID, current.AttemptNo); err != nil {
+				return err
+			}
 		}
 		if next == registry.JobCanceled || next == registry.JobFailed || opts.RejectedAttempt != 0 {
 			if err := markSelectionPending(ctx, tx, current); err != nil {
@@ -388,7 +396,7 @@ func getAttempt(ctx context.Context, q queryer, id int64) (registry.DownloadAtte
 SELECT id, job_id, generation, candidate_snapshot, prowlarr_guid, payload_ref,
        payload_sha256, downloader_kind, downloader_instance_id, external_id,
        external_state, save_path, tags, category, submission_state, submitted_at,
-       submit_count, last_seen_at, stall_since, last_downloaded, failure_class, created_at, updated_at
+       submit_count, last_seen_at, stall_since, last_downloaded, failure_class, created_at, updated_at, rechecks
 FROM download_attempt
 WHERE id = ?`, id)
 	var attempt registry.DownloadAttempt
@@ -398,7 +406,7 @@ WHERE id = ?`, id)
 		&attempt.ExternalID, &attempt.ExternalState, &attempt.SavePath, &attempt.Tags,
 		&attempt.Category, &attempt.SubmissionState, &attempt.SubmittedAt,
 		&attempt.SubmitCount, &attempt.LastSeenAt, &attempt.StallSince, &attempt.LastDownloaded,
-		&attempt.FailureClass, &attempt.CreatedAt, &attempt.UpdatedAt)
+		&attempt.FailureClass, &attempt.CreatedAt, &attempt.UpdatedAt, &attempt.Rechecks)
 	if errors.Is(err, sql.ErrNoRows) {
 		return registry.DownloadAttempt{}, fmt.Errorf("download attempt %d: %w", id, ErrNotFound)
 	}

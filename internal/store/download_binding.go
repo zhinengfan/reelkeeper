@@ -1,0 +1,115 @@
+package store
+
+import (
+	"context"
+	"database/sql"
+	"errors"
+	"fmt"
+
+	"github.com/zhinengfan/reelkeeper/internal/registry"
+)
+
+const downloadV4 = `
+ALTER TABLE download_job ADD COLUMN route TEXT NOT NULL DEFAULT '';
+ALTER TABLE download_attempt ADD COLUMN rechecks INTEGER NOT NULL DEFAULT 0;
+CREATE INDEX ix_download_hash ON download_attempt(external_id, downloader_instance_id) WHERE downloader_kind='bt';
+CREATE TRIGGER download_route_immutable BEFORE UPDATE OF route ON download_job
+WHEN OLD.route <> '' AND OLD.route IS NOT NEW.route
+BEGIN SELECT RAISE(ABORT, 'immutable download route'); END;`
+
+const unsettledAttempt = `a.submission_state IN ('submitted','unknown')
+ OR a.failure_class IN ('selection_pending','action_open')
+ OR EXISTS (SELECT 1 FROM library_ingest i WHERE i.attempt_id=a.id AND i.state IN ('prepared','published','rolling_back'))`
+
+func requireTorrentInstance(ctx context.Context, tx *sql.Tx, a registry.DownloadAttempt) error {
+	if a.DownloaderKind != "bt" || a.ExternalID == nil {
+		return nil
+	}
+	var other string
+	err := tx.QueryRowContext(ctx, `SELECT a.downloader_instance_id FROM download_attempt a
+ JOIN download_job j ON j.id=a.job_id
+ WHERE a.downloader_kind='bt' AND a.external_id=? AND a.downloader_instance_id!=?
+ AND ((a.submission_state!='failed' AND j.state NOT IN ('completed','canceled','failed') AND a.generation=j.attempt_no)
+  OR a.submission_state='confirmed' OR `+unsettledAttempt+`) LIMIT 1`, *a.ExternalID, a.DownloaderInstanceID).Scan(&other)
+	if errors.Is(err, sql.ErrNoRows) {
+		return nil
+	}
+	if err != nil {
+		return err
+	}
+	return fmt.Errorf("torrent remains bound to downloader %q: %w", other, ErrExists)
+}
+
+func (s *Store) UnresolvedSubmissions(ctx context.Context, closedOnly bool) ([]int64, error) {
+	query := `SELECT a.id FROM download_attempt a JOIN download_job j ON j.id=a.job_id
+ WHERE (a.submission_state IN ('submitted','unknown') OR a.failure_class='action_open')`
+	if closedOnly {
+		query += " AND j.state IN ('failed','canceled')"
+	}
+	rows, err := s.db.QueryContext(ctx, query+" ORDER BY a.rechecks, a.id")
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	var ids []int64
+	for rows.Next() {
+		var id int64
+		if err := rows.Scan(&id); err != nil {
+			return nil, err
+		}
+		ids = append(ids, id)
+	}
+	return ids, rows.Err()
+}
+
+// Only an explicit operator decision about a specific attempt releases an
+// ambiguous reservation. It cannot discard pending file publication evidence.
+func (s *Store) ResolveSubmission(ctx context.Context, id, jobVersion int64, outcome string) error {
+	if outcome != "not_sent" && outcome != "ended" {
+		return ErrInvalidTransition
+	}
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		a, err := getAttempt(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		j, err := getJob(ctx, tx, a.JobID)
+		if err != nil {
+			return err
+		}
+		if j.Version != jobVersion {
+			return ErrVersionConflict
+		}
+		if !j.State.ClosesCoordinate() || (a.SubmissionState != registry.SubmissionSubmitted &&
+			a.SubmissionState != registry.SubmissionUnknown && !(a.SubmissionState == registry.SubmissionConfirmed && outcome == "ended")) {
+			return ErrInvalidTransition
+		}
+		_, err = tx.ExecContext(ctx, `UPDATE download_attempt SET submission_state='failed',
+ failure_class=?, updated_at=unixepoch() WHERE id=?`, "operator_"+outcome, id)
+		if err != nil {
+			return err
+		}
+		_, err = appendEventTx(ctx, tx, "download.attempt.resolved", map[string]any{
+			"job_id": j.ID, "attempt_id": id, "instance": a.DownloaderInstanceID, "outcome": outcome,
+		})
+		return err
+	})
+}
+
+func (s *Store) RecordClosedProbe(ctx context.Context, a registry.DownloadAttempt, at int64, complete bool) error {
+	result, err := s.db.ExecContext(ctx, `UPDATE download_attempt SET last_seen_at=?,updated_at=?,rechecks=rechecks+1,
+ submission_state=CASE WHEN ? THEN 'confirmed' ELSE submission_state END,
+ failure_class=CASE WHEN ? AND failure_class='action_open' THEN NULL ELSE failure_class END
+ WHERE id=? AND rechecks=? AND submission_state=? AND EXISTS (
+ SELECT 1 FROM download_job j WHERE j.id=download_attempt.job_id AND j.state IN ('failed','canceled'))`,
+		at, at, complete, complete, a.ID, a.Rechecks, a.SubmissionState)
+	if err != nil {
+		return err
+	}
+	if n, err := result.RowsAffected(); err != nil {
+		return err
+	} else if n == 0 {
+		return ErrVersionConflict
+	}
+	return nil
+}

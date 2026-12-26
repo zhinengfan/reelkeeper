@@ -216,7 +216,7 @@ func (r *Runner) authorize(ctx context.Context, expected registry.DownloadJob) (
 	}
 	auth.localQuality = gate.localQuality
 	caps := r.cfg.Adapter.Capabilities()
-	if !caps.Search || !caps.Hydrate || !caps.Submit || !caps.Inspect || !caps.ListFiles {
+	if !caps.Submit || !caps.Inspect || !caps.ListFiles {
 		return denied, fmt.Errorf("%w: adapter lacks required capabilities", ErrUnsupported)
 	}
 	return auth, nil

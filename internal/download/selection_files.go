@@ -63,6 +63,15 @@ func (r *Runner) loadTransfer(ctx context.Context, hash string) (*transfer, erro
 	if len(bindings) == 0 {
 		return nil, invalidSelection
 	}
+	for _, b := range bindings {
+		if b.Route == "" {
+			continue
+		}
+		bound, err := r.forJob(ctx, registry.DownloadJob{Route: b.Route})
+		if err != nil || bound.cfg.AdapterInstanceID != row.DownloaderInstanceID {
+			return nil, unowned
+		}
+	}
 	return &transfer{runner: r, driver: d, row: row, handle: r.adapterHandle(hash), bindings: bindings}, nil
 }
 

@@ -39,6 +39,7 @@ WHERE j.tmdb_id=? AND e.season=? AND e.state='rejected' AND a.external_id IS NOT
 // Keep the original submission tag even when the submitting episode has
 // finished or been canceled. A sibling must never claim a user's torrent.
 type TorrentBinding struct {
+	Route                     string
 	JobID, AttemptID, TMDBID  int64
 	Season, Episode           int
 	JobState                  registry.JobState
@@ -53,7 +54,7 @@ type TorrentBinding struct {
 func (s *Store) TorrentBindings(ctx context.Context, t registry.DownloadTorrent) ([]TorrentBinding, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT j.id,a.id,j.tmdb_id,e.season,e.episode,j.state,e.state,
  a.generation=j.attempt_no,a.submitted_at IS NOT NULL,COALESCE(a.tags,''),COALESCE(e.source_rel_path,''),COALESCE(e.bytes,0),e.source_file_index,
- COALESCE(a.payload_ref,''),COALESCE(a.payload_sha256,'')
+ COALESCE(a.payload_ref,''),COALESCE(a.payload_sha256,''),j.route
  FROM download_attempt a
  JOIN download_job j ON j.id=a.job_id
  JOIN download_attempt_episode e ON e.attempt_id=a.id AND e.season=j.season AND e.episode=j.episode
@@ -66,7 +67,7 @@ func (s *Store) TorrentBindings(ctx context.Context, t registry.DownloadTorrent)
 	var out []TorrentBinding
 	for rows.Next() {
 		var b TorrentBinding
-		if err := rows.Scan(&b.JobID, &b.AttemptID, &b.TMDBID, &b.Season, &b.Episode, &b.JobState, &b.LedgerState, &b.Current, &b.Submitted, &b.Tag, &b.Name, &b.Bytes, &b.Index, &b.PayloadRef, &b.PayloadSHA256); err != nil {
+		if err := rows.Scan(&b.JobID, &b.AttemptID, &b.TMDBID, &b.Season, &b.Episode, &b.JobState, &b.LedgerState, &b.Current, &b.Submitted, &b.Tag, &b.Name, &b.Bytes, &b.Index, &b.PayloadRef, &b.PayloadSHA256, &b.Route); err != nil {
 			return nil, err
 		}
 		out = append(out, b)
@@ -128,7 +129,10 @@ func (s *Store) PendingSelections(ctx context.Context, kind, instance string) ([
 }
 
 func (s *Store) FinishSelection(ctx context.Context, t registry.DownloadTorrent) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE download_attempt SET failure_class=NULL
+	_, err := s.db.ExecContext(ctx, `UPDATE download_attempt AS a SET failure_class=NULL,
+ submission_state=CASE WHEN a.submission_state IN ('submitted','unknown') AND EXISTS (
+ SELECT 1 FROM download_attempt_episode e WHERE e.attempt_id=a.id AND e.state='rejected'
+ ) THEN 'failed' ELSE a.submission_state END
  WHERE downloader_kind=? AND downloader_instance_id=? AND external_id=? AND failure_class='selection_pending'`, t.DownloaderKind, t.DownloaderInstanceID, t.Infohash)
 	return err
 }

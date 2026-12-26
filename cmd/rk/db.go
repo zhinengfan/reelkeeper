@@ -76,7 +76,7 @@ func newDBCmd(opts *globalOptions) *cobra.Command {
 		},
 	}
 	snapshot.Flags().BoolVar(&list, "list", false, "List snapshots and space without creating or removing files")
-	db.AddCommand(check, snapshot)
+	db.AddCommand(check, snapshot, newPreflightCmd(opts))
 	return db
 }
 

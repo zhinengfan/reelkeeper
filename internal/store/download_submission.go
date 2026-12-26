@@ -59,6 +59,9 @@ func (submission DownloadSubmission) reserve(ctx context.Context, tx *sql.Tx, ou
 	if job.Season == nil || job.Episode == nil || *job.Season != submission.Episode.Season || *job.Episode != submission.Episode.Episode {
 		return fmt.Errorf("download episode binding differs from job %d: %w", job.ID, ErrInvalidTransition)
 	}
+	if err := requireFreeEpisode(ctx, tx, job, job.ID); err != nil {
+		return err
+	}
 	selection := submission.Torrent.SelectionState
 	if selection != "" && (selection != "staged" || submission.Episode.SourceRelPath == nil || *submission.Episode.SourceRelPath == "" || submission.Episode.Bytes == nil || *submission.Episode.Bytes <= 0) {
 		return fmt.Errorf("unproven file binding for job %d: %w", job.ID, ErrInvalidTransition)
@@ -98,6 +101,9 @@ func (submission DownloadSubmission) reserve(ctx context.Context, tx *sql.Tx, ou
 		attempt.UpdatedAt = now
 	}
 	if err := registry.ValidDownloadAttempt(&attempt); err != nil {
+		return err
+	}
+	if err := requireTorrentInstance(ctx, tx, attempt); err != nil {
 		return err
 	}
 	if err := registry.ValidDownloadTorrent(&submission.Torrent); err != nil {
@@ -212,8 +218,7 @@ INSERT INTO download_attempt_episode (
 	return err
 }
 
-// MarkAttemptSubmitted records submission intent before the adapter call. An
-// unknown attempt may be submitted again only with the same immutable payload.
+// A persisted send marker survives a crash even if no receipt arrives.
 func (s *Store) MarkAttemptSubmitted(ctx context.Context, attemptID int64, tag string) (registry.DownloadAttempt, error) {
 	var out registry.DownloadAttempt
 	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -221,8 +226,30 @@ func (s *Store) MarkAttemptSubmitted(ctx context.Context, attemptID int64, tag s
 		if err != nil {
 			return err
 		}
-		if current.SubmissionState != registry.SubmissionPending && current.SubmissionState != registry.SubmissionUnknown {
+		if current.SubmissionState != registry.SubmissionPending || current.SubmitCount != 0 || current.SubmittedAt != nil {
 			return fmt.Errorf("mark attempt %d submitted from %s: %w", attemptID, current.SubmissionState, ErrInvalidTransition)
+		}
+		job, err := getJob(ctx, tx, current.JobID)
+		if err != nil {
+			return err
+		}
+		if job.State != registry.JobQueued || job.AttemptNo != current.Generation {
+			return ErrVersionConflict
+		}
+		if err := requireFreeEpisode(ctx, tx, job, job.ID); err != nil {
+			return err
+		}
+		if err := requireTorrentInstance(ctx, tx, current); err != nil {
+			return err
+		}
+		var duplicate bool
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM download_attempt
+ WHERE downloader_kind=? AND downloader_instance_id=? AND external_id=? AND id!=?
+ AND submission_state IN ('submitted','unknown'))`, current.DownloaderKind, current.DownloaderInstanceID, current.ExternalID, current.ID).Scan(&duplicate); err != nil {
+			return err
+		}
+		if duplicate {
+			return fmt.Errorf("submission already pending: %w", ErrExists)
 		}
 		if current.Tags == nil {
 			if tag == "" {
@@ -251,6 +278,9 @@ func (s *Store) MarkAttemptSubmitted(ctx context.Context, attemptID int64, tag s
 // record was written. It requires proof that no add request was sent.
 // The reserved ownership tag remains available for retry.
 func (s *Store) RevertUnsentDownloadSubmission(ctx context.Context, before registry.DownloadAttempt) error {
+	if before.SubmissionState != registry.SubmissionPending || before.SubmitCount != 0 || before.SubmittedAt != nil {
+		return ErrInvalidTransition
+	}
 	result, err := s.db.ExecContext(ctx, `
 UPDATE download_attempt
 SET submission_state = ?, submitted_at = ?, submit_count = ?, last_seen_at = ?, failure_class = ?, updated_at = ?
@@ -276,7 +306,7 @@ func (s *Store) ListAttempts(ctx context.Context, jobID int64) ([]registry.Downl
 SELECT id, job_id, generation, candidate_snapshot, prowlarr_guid, payload_ref,
        payload_sha256, downloader_kind, downloader_instance_id, external_id,
        external_state, save_path, tags, category, submission_state, submitted_at,
-       submit_count, last_seen_at, stall_since, last_downloaded, failure_class, created_at, updated_at
+       submit_count, last_seen_at, stall_since, last_downloaded, failure_class, created_at, updated_at, rechecks
 FROM download_attempt WHERE job_id = ? ORDER BY generation DESC`, jobID)
 	if err != nil {
 		return nil, fmt.Errorf("list attempts job=%d: %w", jobID, err)
@@ -291,7 +321,7 @@ FROM download_attempt WHERE job_id = ? ORDER BY generation DESC`, jobID)
 			&attempt.ExternalID, &attempt.ExternalState, &attempt.SavePath, &attempt.Tags,
 			&attempt.Category, &attempt.SubmissionState, &attempt.SubmittedAt,
 			&attempt.SubmitCount, &attempt.LastSeenAt, &attempt.StallSince, &attempt.LastDownloaded,
-			&attempt.FailureClass, &attempt.CreatedAt, &attempt.UpdatedAt); err != nil {
+			&attempt.FailureClass, &attempt.CreatedAt, &attempt.UpdatedAt, &attempt.Rechecks); err != nil {
 			return nil, err
 		}
 		out = append(out, attempt)
@@ -376,8 +406,7 @@ func (s *Store) ConfirmDownloadSubmission(ctx context.Context, attemptID int64, 
 	return out, err
 }
 
-// MarkDownloadUnknown records a reconciled "not found" without changing the
-// candidate or payload. The next submit is a separate, evidence-gated step.
+// MarkDownloadUnknown counts read-only probes separately from sends.
 func (s *Store) MarkDownloadUnknown(ctx context.Context, attemptID int64, observedAt int64, class string) (registry.DownloadAttempt, error) {
 	var out registry.DownloadAttempt
 	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -385,11 +414,18 @@ func (s *Store) MarkDownloadUnknown(ctx context.Context, attemptID int64, observ
 		if err != nil {
 			return err
 		}
+		if attempt.SubmissionState != registry.SubmissionSubmitted && attempt.SubmissionState != registry.SubmissionUnknown {
+			return ErrInvalidTransition
+		}
+		if attempt.FailureClass != nil && *attempt.FailureClass == "selection_pending" {
+			class = "selection_pending"
+		}
 		attempt.SubmissionState = registry.SubmissionUnknown
+		attempt.Rechecks++
 		attempt.LastSeenAt = &observedAt
 		attempt.FailureClass = &class
 		attempt.UpdatedAt = observedAt
-		if _, err := tx.ExecContext(ctx, `UPDATE download_attempt SET submission_state = ?, last_seen_at = ?, failure_class = ?, updated_at = ? WHERE id = ?`,
+		if _, err := tx.ExecContext(ctx, `UPDATE download_attempt SET submission_state = ?, last_seen_at = ?, failure_class = ?, updated_at = ?, rechecks=rechecks+1 WHERE id = ?`,
 			attempt.SubmissionState, attempt.LastSeenAt, attempt.FailureClass, attempt.UpdatedAt, attempt.ID); err != nil {
 			return err
 		}

@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/download/decision"
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
@@ -116,7 +115,7 @@ func (r *Runner) seasonNeeds(ctx context.Context, first searchNeed, scope []int6
 		if len(needs) >= decision.MaxEpisodes {
 			break
 		}
-		if peer.ID == first.job.ID || peer.Season == nil || *peer.Season != *first.job.Season || peer.Episode == nil || len(active[*peer.Episode]) > 1 ||
+		if peer.ID == first.job.ID || peer.Route != first.job.Route || peer.Season == nil || *peer.Season != *first.job.Season || peer.Episode == nil || len(active[*peer.Episode]) > 1 ||
 			(peer.State != registry.JobRequested && peer.State != registry.JobSearching) ||
 			(len(scope) > 0 && !slices.Contains(scope, peer.ID)) {
 			continue
@@ -375,31 +374,33 @@ func normalizeHydratedCandidate(candidate *Candidate) error {
 	return nil
 }
 
+func (r *Runner) awaitReceipt(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, class string) (registry.DownloadJob, string, error) {
+	if attempt.SubmissionState == registry.SubmissionConfirmed {
+		out, err := r.wait(ctx, job, "add_unknown", "submission ownership unresolved", r.now().Add(r.policyConfig().PollInterval))
+		return out, "add_unknown", err
+	}
+	a, err := r.cfg.Store.MarkDownloadUnknown(ctx, attempt.ID, r.now().Unix(), class)
+	if err != nil {
+		return job, "add_unknown", fmt.Errorf("mark attempt %d unreconciled: %w", attempt.ID, err)
+	}
+	if a.Rechecks >= r.policyConfig().MaxAttempts {
+		return r.failStep(ctx, job, "receipt_required", "check the original downloader and resolve the recorded attempt before retrying")
+	}
+	out, err := r.wait(ctx, job, "add_unknown", "submitted task not confirmed", r.now().Add(r.backoff(a.Rechecks)))
+	return out, "add_unknown", err
+}
+
 func (r *Runner) reconcileAfterSubmit(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, submitErr error) (registry.DownloadJob, string, error) {
 	handle := r.adapterHandle(*attempt.ExternalID)
 	state, found, inspectErr := r.cfg.Adapter.Inspect(ctx, handle)
-	if inspectErr != nil {
-		// The attempt must be recorded as unreconciled before the job moves on;
-		// a mark that fails is a fact that never landed, so it is reported and
-		// the step stops here instead of advancing on a false premise.
-		if _, err := r.cfg.Store.MarkDownloadUnknown(ctx, attempt.ID, r.now().Unix(), "add_unreconciled"); err != nil {
-			return job, "add_unknown", fmt.Errorf("mark attempt %d unreconciled: %w", attempt.ID, err)
-		}
-		next := r.now().Add(r.backoff(attempt.SubmitCount))
-		out, err := r.wait(ctx, job, "add_unknown", "cannot confirm submitted task", next)
-		return out, "add_unknown", err
-	}
-	if !found {
+	if inspectErr != nil || !found {
 		class := "add_unknown"
-		if submitErr != nil {
+		if inspectErr != nil {
+			class = "add_unreconciled"
+		} else if submitErr != nil {
 			class += "_after_error"
 		}
-		if _, err := r.cfg.Store.MarkDownloadUnknown(ctx, attempt.ID, r.now().Unix(), class); err != nil {
-			return job, "add_unknown", fmt.Errorf("mark attempt %d %s: %w", attempt.ID, class, err)
-		}
-		next := r.now().Add(r.backoff(attempt.SubmitCount))
-		out, err := r.wait(ctx, job, "add_unknown", "submitted task not visible", next)
-		return out, "add_unknown", err
+		return r.awaitReceipt(ctx, job, attempt, class)
 	}
 	return r.confirmObservedTorrent(ctx, job, attempt, handle, state)
 }
@@ -527,8 +528,7 @@ func (r *Runner) queuedDenial(ctx context.Context, job registry.DownloadJob, a r
 		return job, "torrent_ownership", err
 	}
 	if !owned {
-		out, err := r.wait(ctx, job, "add_unknown", "submission ownership unresolved", r.now().Add(r.backoff(a.SubmitCount)))
-		return out, "add_unknown", err
+		return r.awaitReceipt(ctx, job, a, "add_unreconciled")
 	}
 	if a.SubmissionState != registry.SubmissionConfirmed {
 		if _, err := r.cfg.Store.ConfirmDownloadSubmission(ctx, a.ID, registry.TorrentOwnershipManaged, stringPtr(state.State), stringPtr(state.SavePath), stringPtr(state.Category), r.now().Unix()); err != nil {
@@ -555,6 +555,9 @@ func (r *Runner) advanceQueued(ctx context.Context, job registry.DownloadJob) (r
 	}
 	handle := r.adapterHandle(*attempt.ExternalID)
 	state, found, inspectErr := r.cfg.Adapter.Inspect(ctx, handle)
+	if !found && (attempt.SubmissionState != registry.SubmissionPending || attempt.SubmittedAt != nil) {
+		return r.awaitReceipt(ctx, job, attempt, "add_unreconciled")
+	}
 	if inspectErr != nil {
 		next := r.now().Add(r.backoff(attempt.SubmitCount))
 		out, err := r.wait(ctx, job, "add_unknown", "Inspect failed before submit", next)
@@ -564,10 +567,6 @@ func (r *Runner) advanceQueued(ctx context.Context, job registry.DownloadJob) (r
 		return r.confirmObservedTorrent(ctx, job, attempt, handle, state)
 	}
 	if !candidate.Manifest || candidate.PayloadKind != "torrent" {
-		if attempt.SubmittedAt != nil {
-			out, err := r.wait(ctx, job, "add_unknown", "previous submission has no verified manifest", r.now().Add(authorization.config.PollInterval))
-			return out, "add_unknown", err
-		}
 		return r.rejectFile(ctx, job, attempt, "", "manifest_unavailable", true)
 	}
 	if candidate.Selective {
@@ -581,24 +580,6 @@ func (r *Runner) advanceQueued(ctx context.Context, job registry.DownloadJob) (r
 		}
 		if err := t.readManifest(ctx); err != nil {
 			return r.failStep(ctx, job, "invalid_manifest", "cannot verify bound files")
-		}
-	}
-	if attempt.SubmissionState != registry.SubmissionPending {
-		last := attempt.LastSeenAt
-		if last == nil {
-			last = attempt.SubmittedAt
-		}
-		if last != nil && r.now().Unix()-*last < int64(r.backoff(attempt.SubmitCount)/time.Second) {
-			next := time.Unix(*last, 0).Add(r.backoff(attempt.SubmitCount))
-			out, err := r.wait(ctx, job, "add_unknown", "unknown-add backoff has not elapsed", next)
-			return out, "add_unknown", err
-		}
-		if attempt.SubmitCount >= authorization.config.MaxAttempts {
-			return r.failStep(ctx, job, "add_unknown", "maximum same-payload submit attempts reached")
-		}
-		attempt, err = r.cfg.Store.MarkDownloadUnknown(ctx, attempt.ID, r.now().Unix(), "add_not_found")
-		if err != nil {
-			return job, "add_unknown", err
 		}
 	}
 	capacity, err := r.transferCapacity(ctx, authorization.config, candidate.ExternalID)

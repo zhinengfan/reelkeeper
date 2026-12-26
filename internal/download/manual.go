@@ -139,7 +139,7 @@ func (r *Runner) PlanEpisodes(ctx context.Context, now time.Time, req ManualRequ
 			job := registry.DownloadJob{
 				MediaType: "tv", TMDBID: req.TMDBID, Season: intPtr(req.Season), Episode: intPtr(ep),
 				TargetQuality: quality, UpgradeFrom: gate.upgrade, State: registry.JobRequested,
-				Authorization: auth.grant.Kind, CreatedAt: now.Unix(), UpdatedAt: now.Unix(),
+				Route: r.snapshot(route), Authorization: auth.grant.Kind, CreatedAt: now.Unix(), UpdatedAt: now.Unix(),
 			}
 			if err := r.manualEpisode(ctx, req, job, &item, active[ep]); err != nil {
 				return batch, err

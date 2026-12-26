@@ -211,8 +211,56 @@ VALUES(2,'tv',101,1,12,'rolled_back','1:2','/stage/new',1,4,'hash',123,'mkv','/n
 	if _, err := s.TransitionJob(ctx, 1, 1, registry.JobCanceled, registry.JobTransition{}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := s.CreateDownloadSubmissions(ctx, retry); !errors.Is(err, store.ErrExists) {
+		t.Fatalf("canceled binding still awaits deselection: %v", err)
+	}
+	if err := s.FinishSelection(ctx, retry[0].Torrent); err != nil {
+		t.Fatal(err)
+	}
 	reserved, err := s.CreateDownloadSubmissions(ctx, retry)
 	if err != nil || len(reserved) != 1 || reserved[0].Attempt.Generation != 2 {
 		t.Fatalf("retry after competing job canceled: %+v %v", reserved, err)
+	}
+}
+
+func TestCrossInstancePackReservationIsAtomic(t *testing.T) {
+	s, ctx := newStore(t)
+	var all []store.DownloadSubmission
+	for i, instance := range []string{"one", "two", "two"} {
+		j, err := s.CreateJob(ctx, tvJob(201, 1, i+1, "1080p"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		j, err = s.TransitionJob(ctx, j.ID, j.Version, registry.JobSearching, registry.JobTransition{})
+		if err != nil {
+			t.Fatal(err)
+		}
+		hash := "shared"
+		if i == 1 {
+			hash = "new"
+		}
+		all = append(all, store.DownloadSubmission{
+			JobVersion: j.Version,
+			Attempt:    registry.DownloadAttempt{JobID: j.ID, CandidateSnapshot: p("{}"), PayloadRef: p("file"), PayloadSHA256: p("digest"), DownloaderKind: "bt", DownloaderInstanceID: instance, ExternalID: p(hash)},
+			Torrent:    registry.DownloadTorrent{DownloaderKind: "bt", DownloaderInstanceID: instance, Infohash: hash, Ownership: registry.TorrentOwnershipUnresolved},
+			Episode:    registry.DownloadAttemptEpisode{Season: 1, Episode: i + 1},
+		})
+	}
+	bound, err := s.CreateDownloadSubmissions(ctx, all[:1])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.CreateDownloadSubmissions(ctx, all[1:]); !errors.Is(err, store.ErrExists) {
+		t.Fatalf("conflict=%v", err)
+	}
+	if attempts, err := s.ListAttempts(ctx, all[1].Attempt.JobID); err != nil || len(attempts) > 0 {
+		t.Fatalf("partial reservation: %v %v", attempts, err)
+	}
+	j := bound[0].Job
+	if _, err = s.TransitionJob(ctx, j.ID, j.Version, registry.JobCanceled, registry.JobTransition{}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err = s.CreateDownloadSubmissions(ctx, all[1:]); err != nil {
+		t.Fatalf("unsent stale history blocked a new reservation: %v", err)
 	}
 }

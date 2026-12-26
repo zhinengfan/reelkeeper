@@ -97,7 +97,7 @@ func (s *Store) Close() error {
 	return nil
 }
 
-const registrySchemaVersion = 3
+const registrySchemaVersion = 4
 
 const downloadV3 = `CREATE TRIGGER download_job_grant BEFORE INSERT ON download_job
 WHEN NOT ((NEW.authorization='manual' AND NEW.intent_id IS NULL AND NEW.intent_revision IS NULL)
@@ -125,7 +125,7 @@ func CheckSchema(ctx context.Context, db *sql.DB) error {
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 		return err
 	}
-	if version != 2 && version != registrySchemaVersion {
+	if version < 2 || version > registrySchemaVersion {
 		return ErrSchemaIncompatible
 	}
 	return nil
@@ -166,7 +166,7 @@ func (s *Store) openSchema(ctx context.Context) error {
 				download_torrent t, download_attempt_episode e, library_ingest i LIMIT 0`); err != nil {
 				return fmt.Errorf("unrecognized v1 download tables: %w", ErrSchemaIncompatible)
 			}
-		case 2:
+		case 2, 3:
 		default:
 			return ErrSchemaIncompatible
 		}
@@ -177,13 +177,18 @@ func (s *Store) openSchema(ctx context.Context) error {
 				}
 			}
 		}
-		if version != 0 {
+		if version == 1 || version == 2 {
 			if err := rebuildDownloadJobs(ctx, tx); err != nil {
 				return fmt.Errorf("upgrade download jobs: %w", err)
 			}
 		}
-		if _, err := tx.ExecContext(ctx, downloadV3); err != nil {
-			return err
+		if version < 3 {
+			if _, err := tx.ExecContext(ctx, downloadV3); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, downloadV4); err != nil {
+			return fmt.Errorf("upgrade download bindings: %w", err)
 		}
 		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", registrySchemaVersion))
 		return err

@@ -981,7 +981,7 @@ func TestSubmissionOutcomesReconcile(t *testing.T) {
 	}
 }
 
-func TestUnknownAddDoesNotRepeatBeforeBackoff(t *testing.T) {
+func TestUnknownAddRemainsReservedAfterBackoff(t *testing.T) {
 	f := newFixture(t)
 	f.adapter.autoState = false
 	f.adapter.states = map[string]ExternalState{}
@@ -1016,8 +1016,12 @@ func TestUnknownAddDoesNotRepeatBeforeBackoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, submit, _, _, _, _, _ = f.adapter.counts()
-	if submit != 2 {
-		t.Fatalf("same-payload retry submit=%d", submit)
+	if submit != 1 {
+		t.Fatalf("unknown submission was replayed %d times", submit)
+	}
+	after := f.jobs(t)[0]
+	if after.State != registry.JobWaiting || after.NextAttemptAt == nil || *after.NextAttemptAt <= runner.now().Unix() {
+		t.Fatalf("missing persisted recheck: %+v", after)
 	}
 }
 

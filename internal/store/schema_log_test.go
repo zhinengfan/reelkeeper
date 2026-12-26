@@ -40,8 +40,8 @@ func TestSchemaInitLogsOneLine(t *testing.T) {
 	if line["path"] != dbPath {
 		t.Errorf("path = %v, want %q", line["path"], dbPath)
 	}
-	if line["version"] != float64(3) {
-		t.Errorf("version = %v, want the registry schema version 3", line["version"])
+	if line["version"] != float64(4) {
+		t.Errorf("version = %v, want the registry schema version 4", line["version"])
 	}
 	if objects, ok := line["objects"].(float64); !ok || objects <= 0 {
 		t.Errorf("objects = %v, want a positive object count", line["objects"])

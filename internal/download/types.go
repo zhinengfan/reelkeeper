@@ -1,6 +1,6 @@
 // Package download plans and advances explicit local-save intents one bounded
 // step at a time. The state machine is downloader-neutral; qBittorrent facts
-// enter only through DownloaderAdapter and are persisted as attempt facts.
+// enter only through adapters and are persisted as attempt facts.
 package download
 
 import (
@@ -61,6 +61,8 @@ type Store interface {
 	AppendEvent(context.Context, string, any) error
 	AppendDownloadPlan(context.Context, string, any) error
 	AppendDownloadSearch(context.Context, string, any, any) error
+	RecordClosedProbe(context.Context, registry.DownloadAttempt, int64, bool) error
+	UnresolvedSubmissions(context.Context, bool) ([]int64, error)
 	ListAttempts(context.Context, int64) ([]registry.DownloadAttempt, error)
 	ListManagedTorrentSubmissions(context.Context, string, string, string) ([]store.TorrentSubmission, error)
 	GetDownloadTorrentByIdentity(context.Context, string, string, string) (registry.DownloadTorrent, error)
@@ -192,12 +194,15 @@ type FileSelector interface {
 	Stop(context.Context, ExternalHandle) error
 }
 
-type DownloaderAdapter interface {
+type BTIndexer interface {
+	Search(context.Context, SearchQuery) ([]Candidate, error)
+	Hydrate(context.Context, *Candidate) error
+}
+
+type BTDownloader interface {
 	Kind() string
 	InstanceID() string
 	Capabilities() Capabilities
-	Search(context.Context, SearchQuery) ([]Candidate, error)
-	Hydrate(context.Context, *Candidate) error
 	Submit(context.Context, SubmitRequest) error
 	Inspect(context.Context, ExternalHandle) (ExternalState, bool, error)
 	ListFiles(context.Context, ExternalHandle) ([]ExternalFile, error)
@@ -287,15 +292,19 @@ type Hooks interface {
 }
 
 type Config struct {
-	Policy       Policy
-	Store        Store
-	Adapter      DownloaderAdapter
-	Payloads     PayloadStore
-	Capacity     CapacityChecker
-	Verifier     Verifier
-	Library      Library
-	ScanNotifier ScanNotifier
-	Locks        LockManager
+	Policy        Policy
+	Store         Store
+	Adapter       BTDownloader
+	Indexer       BTIndexer
+	Instances     map[string]Instance
+	Identity      string
+	LegacyDefault bool
+	Payloads      PayloadStore
+	Capacity      CapacityChecker
+	Verifier      Verifier
+	Library       Library
+	ScanNotifier  ScanNotifier
+	Locks         LockManager
 
 	MediaRoot         string
 	PrivateDir        string

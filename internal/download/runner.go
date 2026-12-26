@@ -51,6 +51,25 @@ func New(cfg Config) (*Runner, error) {
 	if cfg.AdapterKind == "" || cfg.AdapterInstanceID == "" {
 		return nil, errors.New("download: adapter kind/instance are required")
 	}
+	if cfg.Indexer == nil {
+		cfg.Indexer, _ = cfg.Adapter.(BTIndexer)
+	}
+	if len(cfg.Instances) != 0 {
+		instances := make(map[string]Instance, len(cfg.Instances))
+		for id, endpoint := range cfg.Instances {
+			if endpoint.Driver == nil || id == "" || endpoint.Driver.InstanceID() != id || endpoint.Driver.Kind() != "bt" ||
+				!filepath.IsAbs(endpoint.SavePath) || endpoint.Category == "" || endpoint.Identity == "" {
+				return nil, fmt.Errorf("download: incomplete downloader instance %q", id)
+			}
+			instances[id] = endpoint
+		}
+		cfg.Instances = instances
+		e, ok := instances[cfg.AdapterInstanceID]
+		if !ok || e.SavePath != cfg.SavePath || e.Category != cfg.Category {
+			return nil, errors.New("download: default target is not in the instance catalog")
+		}
+		cfg.Adapter, cfg.Identity = e.Driver, e.Identity
+	}
 	if cfg.Payloads == nil {
 		payloads, err := NewFilePayloadStore(cfg.PrivateDir)
 		if err != nil {

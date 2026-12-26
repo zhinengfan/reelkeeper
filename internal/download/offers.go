@@ -53,7 +53,10 @@ func (r *Runner) findSources(ctx context.Context, needs []searchNeed, titles []s
 			Outcome: "incomplete",
 		})
 	}
-	candidates, err := r.cfg.Adapter.Search(ctx, SearchQuery{Titles: titles, Attempt: job.AttemptNo, MediaType: job.MediaType, Season: *job.Season, Episode: *job.Episode, TargetQuality: job.TargetQuality, BySeason: first.packs() || len(needs) > 1,
+	if r.cfg.Indexer == nil {
+		return plan, errors.New("no BT indexer configured; import a torrent or enable an indexer")
+	}
+	candidates, err := r.cfg.Indexer.Search(ctx, SearchQuery{Titles: titles, Attempt: job.AttemptNo, MediaType: job.MediaType, Season: *job.Season, Episode: *job.Episode, TargetQuality: job.TargetQuality, BySeason: first.packs() || len(needs) > 1,
 		Observe: func(text string, count int, failure error) {
 			status := "ok"
 			if failure != nil {
@@ -154,7 +157,7 @@ func (r *Runner) assignFiles(ctx context.Context, p *searchPlan, needs []searchN
 			p.round.Partial = true
 			continue
 		}
-		if err := r.cfg.Adapter.Hydrate(ctx, &c); err != nil || normalizeHydratedCandidate(&c) != nil {
+		if err := r.cfg.Indexer.Hydrate(ctx, &c); err != nil || normalizeHydratedCandidate(&c) != nil {
 			d.Reason = "hash_unknown"
 			continue
 		}
