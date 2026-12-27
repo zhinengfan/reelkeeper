@@ -47,6 +47,7 @@ func TestAgentActions(t *testing.T) {
 		want  panel.AgentDraft
 	}{
 		{`{"action":"status"}`, panel.AgentDraft{Action: panel.ActionStatus}},
+		{`{"action":"unmatched"}`, panel.AgentDraft{Action: panel.ActionUnmatched}},
 		{`{"action":"check"}`, panel.AgentDraft{Action: panel.ActionCheck}},
 		{`{"action":"why","tmdb":123,"season":2,"episode":3}`, panel.AgentDraft{Action: panel.ActionWhy, TMDBID: 123, Season: 2, Episode: 3}},
 		{`{"action":"submit","tmdb":123,"season":2}`, panel.AgentDraft{Action: panel.ActionSubmit, TMDBID: 123, Season: 2}},
@@ -60,7 +61,7 @@ func TestAgentActions(t *testing.T) {
 			metadata := `"request_id":"op-1","base_revision":"v1",`
 			wantOp := op
 			wantDraft := tc.want
-			if tc.want.Action == panel.ActionWhy || tc.want.Action == panel.ActionStatus {
+			if tc.want.Action == panel.ActionWhy || tc.want.Action == panel.ActionStatus || tc.want.Action == panel.ActionUnmatched {
 				if op == "apply" {
 					socketCall(t, opts.DataDir, "agent", "/agent/apply", `{`+metadata+`"draft":`+tc.draft+`}`, 400)
 					continue
@@ -97,6 +98,8 @@ func TestAgentRejectsMixedActions(t *testing.T) {
 	defer s.Close()
 	for _, draft := range []string{
 		`{"action":"open"}`,
+		`{"action":"unmatched","tmdb":1}`,
+		`{"action":"match","tmdb":1}`,
 		`{"action":"status","job_id":1}`,
 		`{"action":"why","tmdb":123,"season":1}`,
 		`{"action":"why","tmdb":123,"season":1,"episode":2,"inbox_id":"item"}`,
@@ -164,8 +167,8 @@ func TestAgentPreviousDownloader(t *testing.T) {
 			t.Error("accepted an invalid previous downloader summary")
 		}
 	}
-	old := &panel.PreviousDownloader{InstanceID: "home", Count: panel.MaxPreviewJobs + 1}
-	for id := 1; id <= panel.MaxPreviewJobs; id++ {
+	old := &panel.PreviousDownloader{InstanceID: "home", Count: panel.MaxPreviewItems + 1}
+	for id := 1; id <= panel.MaxPreviewItems; id++ {
 		old.JobIDs = append(old.JobIDs, int64(id))
 	}
 	report := panel.AgentReport{DefaultDownloaderID: "office", PreviousDownloader: old}
@@ -175,5 +178,32 @@ func TestAgentPreviousDownloader(t *testing.T) {
 	old.JobIDs = append(old.JobIDs, int64(old.Count))
 	if report.Safe() {
 		t.Error("accepted an oversized job list")
+	}
+}
+
+func TestAgentUnmatchedFields(t *testing.T) {
+	entry := panel.UnmatchedFavorite{Ref: "12ab34cd", MediaType: "tv", Reason: "favorite_unmatched", CanMatch: true}
+	report := panel.AgentReport{State: "unmatched", Count: 1, Unmatched: []panel.UnmatchedFavorite{entry}}
+	if !report.Safe() {
+		t.Fatal("valid summary refused")
+	}
+	for _, bad := range []func(*panel.UnmatchedFavorite){
+		func(u *panel.UnmatchedFavorite) { u.Ref = "private-guid" },
+		func(u *panel.UnmatchedFavorite) { u.Reason = "private_diagnostic" },
+		func(u *panel.UnmatchedFavorite) { u.MediaType = "private_type" },
+		func(u *panel.UnmatchedFavorite) { u.TMDBID = 52 },
+		func(u *panel.UnmatchedFavorite) { u.MediaType = "movie" },
+	} {
+		row := entry
+		bad(&row)
+		report.Unmatched[0] = row
+		if report.Safe() {
+			t.Fatal("allowed invalid fields for an unresolved favorite")
+		}
+	}
+	report.Unmatched[0] = entry
+	report.Count = 2
+	if report.Safe() {
+		t.Fatal("allowed an incomplete summary")
 	}
 }

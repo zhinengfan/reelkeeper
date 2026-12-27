@@ -87,6 +87,25 @@ func (a *setupApplication) agent(ctx context.Context, c panel.Change[panel.Agent
 	if d.Action == panel.ActionStatus {
 		return r, nil
 	}
+	if d.Action == panel.ActionUnmatched {
+		f := a.favoriteStatus(ctx)
+		if f == nil {
+			r.Reason = "registry_unavailable"
+			return r, nil
+		}
+		if f.Reason != "" {
+			r.Reason = f.Reason
+			return r, nil
+		}
+		r.State, r.Count = "unmatched", f.Unmatched
+		for _, item := range f.Pending[:min(len(f.Pending), panel.MaxPreviewItems)] {
+			r.Unmatched = append(r.Unmatched, panel.UnmatchedFavorite{
+				Ref: item.ID[:8], TMDBID: item.TMDBID, MediaType: item.MediaType, Reason: item.Reason,
+				Authorized: item.Authorized, CanMatch: item.CanMatch,
+			})
+		}
+		return r, nil
+	}
 	if d.Action == panel.ActionWhy {
 		err = a.withReader(func(st *store.Store) error { return explainEpisode(ctx, st, &r, d) })
 		if err != nil {

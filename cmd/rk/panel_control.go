@@ -108,7 +108,8 @@ func newAgentChangeCmd(global *globalOptions, name, short string) *cobra.Command
 		Long: short + ". Changes require --request-id and --base-revision.\n" +
 			"Select a downloader or submit one action. Use --stdin for a single JSON draft instead of action flags.\n" +
 			"Check wakes enabled sync, planning and download stages. It may contact configured services.\n" +
-			"Preview also supports status and why. Use why with --tmdb, --season and --episode.\n" +
+			"Preview also supports status, unmatched and why. Use why with --tmdb, --season and --episode.\n" +
+			"Unmatched lists unresolved favorites by short panel reference. Matching requires the setup panel.\n" +
 			"Why reads the recorded blocker, original target and check times without contacting a downloader.",
 		Example: example,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -142,7 +143,7 @@ func newAgentChangeCmd(global *globalOptions, name, short string) *cobra.Command
 	flags.StringVar(&change.BaseRevision, "base-revision", "", "Expected revision from rk agent status")
 	flags.StringVar(&change.RequestID, "request-id", "", "Unique change ID. Reuse only for the same change")
 	flags.StringVar(&draft.DefaultDownloaderID, "downloader", "", "Approved ID from rk agent status")
-	flags.StringVar(&action, "action", "", "check, submit, pause, retry or preference. Preview also accepts status and why")
+	flags.StringVar(&action, "action", "", "check, submit, pause, retry or preference. Preview also accepts status, unmatched and why")
 	flags.Int64Var(&draft.TMDBID, "tmdb", 0, "TMDB ID for a submission or query")
 	flags.IntVar(&draft.Season, "season", 0, "Season for a submission or query")
 	flags.IntVar(&draft.Episode, "episode", 0, "Episode number. Omit to submit the season")
@@ -195,6 +196,19 @@ func printAgentReport(cmd *cobra.Command, asJSON bool, report panel.AgentReport)
 	if report.JobID != 0 {
 		fmt.Fprintf(&text, "Job  %d (version %d)\n", report.JobID, report.Version)
 	}
+	if report.State == "unmatched" {
+		fmt.Fprintf(&text, "Unmatched favorites  %d (showing %d)\n", report.Count, len(report.Unmatched))
+		for _, item := range report.Unmatched {
+			fmt.Fprintf(&text, "%s  %s  %s", item.Ref, item.MediaType, item.Reason)
+			if item.TMDBID > 0 {
+				fmt.Fprintf(&text, "  TMDB %d", item.TMDBID)
+			}
+			fmt.Fprintf(&text, "  authorized=%t  can_match=%t\n", item.Authorized, item.CanMatch)
+		}
+		if report.Count > 0 {
+			line("Next step", "Review the short references in the setup panel. Only an administrator can confirm a match.")
+		}
+	}
 	if why := report.Why; why != nil {
 		if why.Reason != report.Reason {
 			line("Blocker", why.Reason)
@@ -224,7 +238,7 @@ func printAgentReport(cmd *cobra.Command, asJSON bool, report panel.AgentReport)
 			line("Next step", step)
 		}
 	}
-	if report.Count != 0 {
+	if report.Count != 0 && report.State != "unmatched" {
 		fmt.Fprintf(&text, "Count  %d\n", report.Count)
 	}
 	if report.RestartRequired {

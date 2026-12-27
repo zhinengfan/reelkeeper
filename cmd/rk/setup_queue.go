@@ -35,7 +35,7 @@ func (a *setupApplication) previousDownloader(ctx context.Context, id string) (*
 				continue
 			}
 			old.Count++
-			if len(old.JobIDs) < panel.MaxPreviewJobs {
+			if len(old.JobIDs) < panel.MaxPreviewItems {
 				old.JobIDs = append(old.JobIDs, job.ID)
 			}
 		}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"regexp"
 	"strings"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
@@ -18,6 +19,7 @@ type AgentAction string
 const (
 	ActionCheck      AgentAction = "check"
 	ActionStatus     AgentAction = "status"
+	ActionUnmatched  AgentAction = "unmatched"
 	ActionWhy        AgentAction = "why"
 	ActionSubmit     AgentAction = "submit"
 	ActionPause      AgentAction = "pause"
@@ -38,8 +40,8 @@ type AgentDraft struct {
 	InboxID              string      `json:"inbox_id,omitempty"`
 }
 
-// Limit the identifiers in one receipt. The count includes the entire queue.
-const MaxPreviewJobs = 100
+// Limit the identifiers in one receipt. The count includes the full set.
+const MaxPreviewItems = 100
 
 type PreviousDownloader struct {
 	InstanceID string  `json:"instance_id"`
@@ -47,8 +49,36 @@ type PreviousDownloader struct {
 	JobIDs     []int64 `json:"job_ids,omitempty"`
 }
 
+// UnmatchedFavorite identifies a panel entry by its short label.
+type UnmatchedFavorite struct {
+	Ref        string `json:"ref"`
+	TMDBID     int64  `json:"tmdb_id,omitempty"`
+	MediaType  string `json:"media_type"`
+	Reason     string `json:"reason"`
+	Authorized bool   `json:"authorized"`
+	CanMatch   bool   `json:"can_match"`
+}
+
+var favoriteLabel = regexp.MustCompile(`^[0-9a-f]{8}$`)
+
+func (u UnmatchedFavorite) safe() bool {
+	if !favoriteLabel.MatchString(u.Ref) || u.TMDBID < 0 ||
+		(u.MediaType != "tv" && u.MediaType != "movie" && u.MediaType != "unknown") {
+		return false
+	}
+	if u.CanMatch && (u.MediaType != "tv" || u.TMDBID != 0) {
+		return false
+	}
+	switch u.Reason {
+	case "favorite_unmatched", "favorite_unregistered", "favorite_movie", "favorite_special":
+		return true
+	}
+	return false
+}
+
 // AgentReport carries identifiers and reason codes, never setup forms or raw diagnostics.
 type AgentReport struct {
+	Unmatched           []UnmatchedFavorite `json:"unmatched,omitempty"`
 	PreviousDownloader  *PreviousDownloader `json:"previous_downloader,omitempty"`
 	BusinessHealth      *health.Report      `json:"business_health,omitempty"`
 	Why                 *AgentWhy           `json:"why,omitempty"`
@@ -144,9 +174,19 @@ func (r AgentReport) Safe() bool {
 	if !r.BusinessHealth.Safe() {
 		return false
 	}
+	if r.State == "unmatched" || len(r.Unmatched) > 0 {
+		if r.State != "unmatched" || len(r.Unmatched) != min(MaxPreviewItems, r.Count) {
+			return false
+		}
+		for _, u := range r.Unmatched {
+			if !u.safe() {
+				return false
+			}
+		}
+	}
 	if old := r.PreviousDownloader; old != nil {
 		if !config.ValidServiceID(old.InstanceID) || r.DefaultDownloaderID == "" || r.DefaultDownloaderID == old.InstanceID ||
-			len(old.JobIDs) != min(MaxPreviewJobs, old.Count) {
+			len(old.JobIDs) != min(MaxPreviewItems, old.Count) {
 			return false
 		}
 		var last int64
@@ -209,7 +249,7 @@ func ValidAgentChange(change Change[AgentDraft], apply bool) bool {
 		return false
 	}
 	d := *change.Draft
-	if d.Action == ActionStatus || d.Action == ActionWhy {
+	if d.Action == ActionStatus || d.Action == ActionWhy || d.Action == ActionUnmatched {
 		if apply || (change.RequestID != "" || change.BaseRevision != "") && !change.Valid() {
 			return false
 		}
@@ -225,7 +265,7 @@ func ValidAgentChange(change Change[AgentDraft], apply bool) bool {
 			return false
 		}
 		want.DefaultDownloaderID = d.DefaultDownloaderID
-	case ActionStatus, ActionCheck:
+	case ActionStatus, ActionCheck, ActionUnmatched:
 	case ActionWhy, ActionSubmit:
 		if d.TMDBID <= 0 || d.Season <= 0 || d.Episode < 0 || d.Action == ActionWhy && d.Episode == 0 {
 			return false

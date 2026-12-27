@@ -149,9 +149,66 @@ func buildAgentCLI(t *testing.T) string {
 func TestRestrictedAgentSocket(t *testing.T) {
 	bin := buildAgentCLI(t)
 	t.Run("check", func(t *testing.T) { agentCheck(t, bin) })
+	t.Run("unmatched", func(t *testing.T) { agentUnmatched(t, bin) })
 	t.Run("switch", func(t *testing.T) { agentSwitch(t, bin) })
 	t.Run("zero", func(t *testing.T) { agentZeroInterval(t, bin) })
 	t.Run("drive", func(t *testing.T) { agentDrivePreview(t, bin) })
+}
+
+func agentUnmatched(t *testing.T, bin string) {
+	a, st, _, library := matchFixture(t)
+	cli, _ := startAgentSocket(t, bin, a)
+	before := adminStatus(t, a)
+	calls := library.reads.Load()
+	r := cli.call(t, nil, "", "preview", "--action", "unmatched")
+	if r.State != "unmatched" || r.Count != 1 || len(r.Unmatched) != 1 || r.Reason != "" {
+		t.Fatal("expected one unresolved TV favorite")
+	}
+	item := r.Unmatched[0]
+	if item.Ref != before.Favorites.Pending[0].ID[:8] || item.Reason != "favorite_unmatched" || item.TMDBID != 0 ||
+		!item.Authorized || !item.CanMatch || item.MediaType != "tv" {
+		t.Fatal("agent entry did not match the panel")
+	}
+	cmd := exec.Command(bin, "agent", "preview", "--action", "unmatched")
+	cmd.Dir, cmd.Env = cli.dir, []string{"RK_CONFIG=" + cli.dir, "HOME=" + cli.dir}
+	out, err := cmd.CombinedOutput()
+	checkAgentOutput(t, string(out))
+	if err != nil || !bytes.Contains(out, []byte(item.Ref)) || bytes.Contains(out, []byte(before.Favorites.Pending[0].Title)) ||
+		bytes.Contains(out, []byte(before.Favorites.Pending[0].ID)) {
+		t.Fatal("agent did not print only the short item reference and reason", err)
+	}
+	cli.change(t, panel.ErrInvalid, "apply", r.Revision, "read-only", `{"action":"unmatched"}`)
+	cli.change(t, panel.ErrInvalid, "apply", r.Revision, "owner-only", `{"action":"match","tmdb":52}`)
+	if current, err := st.FavoriteStatus(context.Background()); err != nil ||
+		current.Version() != before.Favorites.reviewVersion || library.reads.Load() != calls {
+		t.Fatal("restricted lookup changed the baseline or read a remote service", err)
+	}
+	ctx := context.Background()
+	snapshot, err := library.read(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range panel.MaxPreviewItems {
+		snapshot.Entries = append(snapshot.Entries, registry.FavoriteEntry{
+			EntryID: fmt.Sprintf("private-guid-%03d", i), MediaType: "tv", Name: "private title",
+		})
+	}
+	snapshot.Total = len(snapshot.Entries)
+	if _, err := st.ReconcileFavorites(ctx, func(context.Context) (registry.FavoriteSnapshot, error) { return snapshot, nil }); err != nil {
+		t.Fatal(err)
+	}
+	r = cli.call(t, nil, "", "preview", "--action", "unmatched")
+	if r.Count != snapshot.Total || len(r.Unmatched) != panel.MaxPreviewItems {
+		t.Fatal("expected a bounded list with the total count")
+	}
+	a.saves.activeMu.Lock()
+	a.saves.active = nil
+	a.saves.activeMu.Unlock()
+	r = cli.call(t, nil, "", "preview", "--action", "unmatched")
+	if r.Reason != store.FavoriteSyncRequired || len(r.Unmatched) != 0 || r.Count != 0 {
+		t.Fatal("unverified favorites should not be listed")
+	}
+
 }
 
 func agentDrivePreview(t *testing.T, bin string) {
