@@ -38,7 +38,7 @@ func (r *Runner) advanceCloudFetch(ctx context.Context, j registry.DownloadJob, 
 		}
 		fetched, err = r.delivery.Client.Fetch(ctx, target, dir)
 		if fetched.State == drive.NotSent {
-			return r.remotePending(ctx, j, step, DriveReason(err, "fetch_not_sent"), true)
+			return r.remoteNotSent(ctx, j, step, DriveReason(err, "fetch_not_sent"))
 		}
 		if hookErr := r.hook(ctx, "fetch_returned", map[string]any{"attempt_id": a.ID}); hookErr != nil {
 			return j, "fetch_returned", hookErr
@@ -47,12 +47,12 @@ func (r *Runner) advanceCloudFetch(ctx context.Context, j registry.DownloadJob, 
 		fetched, err = r.delivery.Client.InspectFetch(ctx, target, dir)
 	}
 	if err != nil || fetched.State != drive.Confirmed {
-		return r.remotePending(ctx, j, step, DriveReason(err, "fetch_unknown"), false)
+		return r.remotePending(ctx, j, step, DriveReason(err, "fetch_unknown"))
 	}
 	step, err = r.recordFetchedFile(ctx, j, step, dir, target, fetched)
 	if err != nil {
 		if errors.Is(err, errDeliveryFile) {
-			return r.remotePending(ctx, j, step, "fetch_invalid", false)
+			return r.remotePending(ctx, j, step, "fetch_invalid")
 		}
 		return j, "delivery_receipt", err
 	}
@@ -117,6 +117,16 @@ func (r *Runner) reconcileRemote(ctx context.Context, j registry.DownloadJob, a 
 	if err != nil {
 		return false, err
 	}
+	step, err := r.cfg.Store.DeliveryStep(ctx, a.ID, registry.DeliveryFetch)
+	if err != nil {
+		return false, err
+	}
+	// Older cancellations could leave action_open between the two sends.
+	if transfer.State == registry.SubmissionConfirmed && a.SubmissionState == registry.SubmissionConfirmed &&
+		(step.State == registry.SubmissionPending || step.State == registry.SubmissionConfirmed) {
+		err = r.cfg.Store.RecordClosedProbe(ctx, a, r.now().Unix(), true)
+		return err == nil, err
+	}
 	if r.delivery.Client == nil {
 		return false, r.cfg.Store.RecordClosedProbe(ctx, a, r.now().Unix(), false)
 	}
@@ -124,10 +134,6 @@ func (r *Runner) reconcileRemote(ctx context.Context, j registry.DownloadJob, a 
 		err = r.inspectTransfer(ctx, j, spec.Remote, transfer)
 	} else {
 		input, e := r.transferRecord(ctx, transfer, spec.Remote)
-		if e != nil {
-			return false, e
-		}
-		step, e := r.cfg.Store.DeliveryStep(ctx, a.ID, registry.DeliveryFetch)
 		if e != nil {
 			return false, e
 		}

@@ -2,8 +2,10 @@ package download
 
 import (
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"strings"
 
@@ -40,11 +42,24 @@ func (r *Runner) readPrivate(ctx context.Context, ref, sha string, v any) error 
 
 func (r *Runner) deliveryInput(ctx context.Context, j registry.DownloadJob, a registry.DownloadAttempt) (deliverySpec, error) {
 	var spec deliverySpec
-	if a.JobID != j.ID || !r.matchesAttemptTarget(a) || a.PayloadRef == nil || a.PayloadSHA256 == nil || a.ExternalID == nil || *a.ExternalID != *a.PayloadSHA256 ||
-		r.readPrivate(ctx, *a.PayloadRef, *a.PayloadSHA256, &spec) != nil || !spec.matches(j, *r.delivery) {
+	if a.JobID != j.ID || !r.matchesAttemptTarget(a) || a.PayloadRef == nil || a.PayloadSHA256 == nil || a.ExternalID == nil ||
+		r.readPrivate(ctx, *a.PayloadRef, *a.PayloadSHA256, &spec) != nil || !spec.matches(j, *r.delivery) ||
+		*a.ExternalID != *a.PayloadSHA256 && *a.ExternalID != spec.versionID(r.delivery.Provider) {
 		return spec, errDeliveryRecord
 	}
 	return spec, nil
+}
+
+// An inode, mtime or share reference can change without changing the file.
+// The private payload and selection still bind the exact approved source.
+func (s deliverySpec) versionID(provider string) string {
+	version := s.SHA256
+	if s.Remote != nil {
+		file := s.Remote.File
+		version = fmt.Sprintf("%q %q %d", file.ID, file.Version, file.Size)
+	}
+	key := fmt.Sprintf("%q %q %q %d %d %d %s", provider, s.DriveID, s.Identity, s.TMDBID, s.Season, s.Episode, version)
+	return fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
 }
 
 type deliveryCandidate struct {
@@ -53,8 +68,27 @@ type deliveryCandidate struct {
 	Reason string
 }
 
+// Only a rejected, completed delivery can return to the original route.
+// An accepted transfer by itself does not settle a possibly pending fetch.
+func (r *Runner) rejectedDelivery(ctx context.Context, j registry.DownloadJob, a registry.DownloadAttempt) (bool, error) {
+	if a.DownloaderKind != rules.SourceKindPan || a.SubmissionState != registry.SubmissionConfirmed || a.FailureClass != nil ||
+		(j.State != registry.JobSearching && j.State != registry.JobRequested && j.State != registry.JobWaiting) {
+		return false, nil
+	}
+	ledger, err := r.ledgerFor(ctx, a.ID, j)
+	if err != nil || ledger.State != registry.AttemptEpisodeRejected {
+		return false, err
+	}
+	fetch, err := r.cfg.Store.DeliveryStep(ctx, a.ID, registry.DeliveryFetch)
+	return fetch.State == registry.SubmissionConfirmed, err
+}
+
 func (r *Runner) searchDelivery(ctx context.Context, j registry.DownloadJob, auth jobAuthorization) deliveryCandidate {
 	var best deliveryCandidate
+	excluded, err := r.cfg.Store.DeliveryExclusions(ctx, j, auth.quality.MinWidth, auth.quality.MinHeight)
+	if err != nil {
+		return deliveryCandidate{Reason: "delivery_record"}
+	}
 	reason := "delivery_missing"
 	drives := r.cfg.Drives
 	if r.shareRef != "" {
@@ -83,7 +117,7 @@ func (r *Runner) searchDelivery(ctx context.Context, j registry.DownloadJob, aut
 		if spec.Bytes == 0 {
 			continue
 		}
-		if spec.Bytes > auth.config.MaxEpisodeBytes() || auth.quality.Rejection(spec.Quality) != "" {
+		if spec.Bytes > auth.config.MaxEpisodeBytes() || auth.quality.Rejection(spec.Quality) != "" || excluded[spec.versionID(d.Provider)] != "" {
 			if reason == "delivery_missing" {
 				reason = "delivery_policy"
 			}
@@ -99,7 +133,7 @@ func (r *Runner) searchDelivery(ctx context.Context, j registry.DownloadJob, aut
 	if r.handoff != nil {
 		return deliveryCandidate{Reason: reason}
 	}
-	best.Drive, best.Spec, best.Reason = r.findRemote(ctx, j, auth, reason)
+	best.Drive, best.Spec, best.Reason = r.findRemote(ctx, j, auth, reason, excluded)
 	return best
 }
 
@@ -127,8 +161,10 @@ func (r *Runner) queueDelivery(ctx context.Context, j registry.DownloadJob, auth
 		return r.authorizationFailure(ctx, j, err)
 	}
 	kind, channel := rules.SourceKindPan, rules.SourceKindPan
+	id := spec.versionID(d.Provider)
 	if d.Provider == rules.SourceKindBT {
 		kind, channel = registry.DeliveryBTFile, rules.SourceKindBT
+		id = stored.SHA256
 	}
 	if !current.decision.Allows(channel) {
 		return r.authorizationFailure(ctx, j, ErrAuthorization)
@@ -136,7 +172,7 @@ func (r *Runner) queueDelivery(ctx context.Context, j registry.DownloadJob, auth
 	if current.quality.Rejection(spec.Quality) != "" {
 		return r.holdQuality(ctx, j, errQualityChanged)
 	}
-	c := Candidate{Provider: d.Provider, MediaType: j.MediaType, Quality: spec.Quality, Size: spec.Bytes, ExternalID: stored.SHA256, PayloadKind: "delivery", PayloadSHA256: stored.SHA256}
+	c := Candidate{Provider: d.Provider, MediaType: j.MediaType, Quality: spec.Quality, Size: spec.Bytes, ExternalID: id, PayloadKind: "delivery", PayloadSHA256: stored.SHA256}
 	snapshot, err := c.Snapshot()
 	if err != nil {
 		return j, "snapshot", err
@@ -146,7 +182,7 @@ func (r *Runner) queueDelivery(ctx context.Context, j registry.DownloadJob, auth
 	sub := store.DownloadSubmission{
 		JobVersion: j.Version, Delivery: &store.DeliveryBinding{Transfer: spec.Remote != nil},
 		Attempt: registry.DownloadAttempt{JobID: j.ID, DownloaderKind: kind, DownloaderInstanceID: d.ID,
-			SavePath: &path, Category: &d.Identity, ExternalID: &stored.SHA256, PayloadRef: &stored.Ref, PayloadSHA256: &stored.SHA256, CandidateSnapshot: &snapshot},
+			SavePath: &path, Category: &d.Identity, ExternalID: &id, PayloadRef: &stored.Ref, PayloadSHA256: &stored.SHA256, CandidateSnapshot: &snapshot},
 		Episode: registry.DownloadAttemptEpisode{Season: spec.Season, Episode: spec.Episode, Bytes: &spec.Bytes, SourceRelPath: &name},
 	}
 	pairs, err := r.cfg.Store.CreateDownloadSubmissions(ctx, []store.DownloadSubmission{sub})

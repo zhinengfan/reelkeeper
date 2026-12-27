@@ -157,6 +157,12 @@ func (r *Runner) forJob(ctx context.Context, job registry.DownloadJob) (*Runner,
 			bound.handoff = route.Handoff
 		}
 	}
+	originalRoute := func() (*Runner, error) {
+		if len(bound.cfg.Drives) != len(route.Drives) || len(bound.availableKinds(route.Kinds)) != len(route.Kinds) {
+			return nil, errTarget
+		}
+		return &bound, nil
+	}
 	if job.AttemptNo > 0 {
 		attempts, err := r.cfg.Store.ListAttempts(ctx, job.ID)
 		if err != nil {
@@ -166,6 +172,13 @@ func (r *Runner) forJob(ctx context.Context, job registry.DownloadJob) (*Runner,
 			a := attempts[0]
 			if !slices.Contains(route.Kinds, a.Channel()) {
 				return nil, errTarget
+			}
+			rejected, err := r.rejectedDelivery(ctx, job, a)
+			if err != nil {
+				return nil, err
+			}
+			if rejected {
+				return originalRoute()
 			}
 			bound.kinds = []string{a.Channel()}
 			if a.IsDelivery() {
@@ -182,10 +195,7 @@ func (r *Runner) forJob(ctx context.Context, job registry.DownloadJob) (*Runner,
 			return &bound, nil
 		}
 	}
-	if len(bound.cfg.Drives) != len(route.Drives) || len(bound.availableKinds(route.Kinds)) != len(route.Kinds) {
-		return nil, errTarget
-	}
-	return &bound, nil
+	return originalRoute()
 }
 
 func (r *Runner) availableKinds(kinds []string) []string {

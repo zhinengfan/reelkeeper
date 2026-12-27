@@ -42,6 +42,11 @@ func driveFixture(t *testing.T, provider string, kinds ...string) *fixture {
 func handoffFixture(t *testing.T, d Drive, quality string) (string, []byte) {
 	t.Helper()
 	data := []byte("test-video-input-" + d.ID)
+	return handoffBytes(t, d, quality, data), data
+}
+
+func handoffBytes(t *testing.T, d Drive, quality string, data []byte) string {
+	t.Helper()
 	name := "private S01E01 " + quality + ".mkv"
 	file := filepath.Join(d.Root, name)
 	if err := os.WriteFile(file, data, 0600); err != nil {
@@ -55,7 +60,7 @@ func handoffFixture(t *testing.T, d Drive, quality string) (string, []byte) {
 	if err = os.WriteFile(filepath.Join(d.Root, ".rk-ready", "101-s1-e1.json"), raw, 0600); err != nil {
 		t.Fatal(err)
 	}
-	return file, data
+	return file
 }
 
 func driveRun(t *testing.T, f *fixture, target registry.JobState) registry.DownloadJob {

@@ -46,6 +46,7 @@ type Store interface {
 	CheckDispatch() error
 	IsFavorited(context.Context, int64) (bool, error)
 	DecideEpisodeSave(context.Context, registry.EpisodeKey) (registry.SaveDecision, error)
+	DeliveryExclusions(context.Context, registry.DownloadJob, int, int) (map[string]string, error)
 	DeliveryStep(context.Context, int64, string) (registry.DeliveryStep, error)
 	AdvanceDelivery(context.Context, registry.DeliveryStep, int64, string, string, string) (registry.DeliveryStep, error)
 	CheckJobSaveGrant(context.Context, registry.DownloadJob, string) (registry.SaveDecision, error)

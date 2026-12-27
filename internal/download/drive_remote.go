@@ -86,7 +86,7 @@ func DriveReason(err error, fallback string) string {
 	return fallback
 }
 
-func (r *Runner) findRemote(ctx context.Context, j registry.DownloadJob, auth jobAuthorization, reason string) (Drive, deliverySpec, string) {
+func (r *Runner) findRemote(ctx context.Context, j registry.DownloadJob, auth jobAuthorization, reason string, excluded map[string]string) (Drive, deliverySpec, string) {
 	var best deliverySpec
 	var chosen Drive
 	available := false
@@ -142,7 +142,7 @@ func (r *Runner) findRemote(ctx context.Context, j registry.DownloadJob, auth jo
 				reason = DriveReason(err, "drive_manifest")
 				continue
 			}
-			spec, found := selectRemote(d, s, files, titles, j, auth)
+			spec, found := selectRemote(d, s, files, titles, j, auth, excluded)
 			if found != "" {
 				if reason == "delivery_missing" || reason == "delivery_policy" {
 					reason = found
@@ -163,7 +163,7 @@ func (r *Runner) findRemote(ctx context.Context, j registry.DownloadJob, auth jo
 	return chosen, best, reason
 }
 
-func selectRemote(d Drive, share Share, files []drive.OfficialFile, titles []string, j registry.DownloadJob, auth jobAuthorization) (deliverySpec, string) {
+func selectRemote(d Drive, share Share, files []drive.OfficialFile, titles []string, j registry.DownloadJob, auth jobAuthorization, excluded map[string]string) (deliverySpec, string) {
 	var best deliverySpec
 	reason := "delivery_missing"
 	ambiguous := false
@@ -184,6 +184,12 @@ func selectRemote(d Drive, share Share, files []drive.OfficialFile, titles []str
 		spec := deliverySpec{completion: completion{DriveID: d.ID, TMDBID: j.TMDBID, Season: *j.Season, Episode: *j.Episode, File: f.Name, Bytes: f.Size, Quality: label}, Identity: d.Identity, Remote: remote}
 		if !spec.matches(j, d) {
 			reason = "drive_evidence"
+			continue
+		}
+		if rejected := excluded[spec.versionID(d.Provider)]; rejected != "" {
+			if reason == "delivery_missing" || reason == "delivery_policy" {
+				reason = rejected
+			}
 			continue
 		}
 		if best.Remote == nil || auth.quality.Priority(label) > auth.quality.Priority(best.Quality) {

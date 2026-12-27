@@ -191,13 +191,25 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 		if attempt.IsDelivery() && (toolUnavailable(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			return r.waitForVerifier(ctx, job, authorization.config)
 		}
+		reason := verificationRejection(verification, err, digest)
+		if attempt.DownloaderKind == rules.SourceKindPan {
+			if reason == "" {
+				return r.waitDelivery(ctx, job, "verification", 1)
+			}
+			if verification.Complete && !errors.Is(err, errBelowQuality) {
+				reason = "invalid_media"
+			}
+		}
 		if removeErr := removeExactFile(stagePath, dev, ino, selected.Size, digest); removeErr != nil {
 			return r.failStep(ctx, job, "staging_cleanup", removeErr.Error())
 		}
 		if toolUnavailable(err) {
 			return r.waitForVerifier(ctx, job, authorization.config)
 		}
-		if reason := verificationRejection(verification, err, digest); reason != "" && !attempt.IsDelivery() && (candidate.Manifest || job.UpgradeFrom != nil) {
+		if attempt.DownloaderKind == rules.SourceKindPan {
+			return r.rejectFile(ctx, job, attempt, ledger, reason, r.handoff == nil)
+		}
+		if reason != "" && !attempt.IsDelivery() && (candidate.Manifest || job.UpgradeFrom != nil) {
 			return r.rejectFile(ctx, job, attempt, ledger, reason, candidate.Manifest)
 		}
 		return r.failStep(ctx, job, "verification", err.Error())

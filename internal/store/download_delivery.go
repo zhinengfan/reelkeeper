@@ -28,6 +28,10 @@ type DeliveryBinding struct {
 	Transfer bool
 }
 
+// DeliveryNotSent is a provider result. A local reservation rollback also
+// restores pending, but does not consume the provider retry budget.
+const DeliveryNotSent = "not_sent"
+
 func deliveryDigest(value string) bool {
 	_, err := hex.DecodeString(value)
 	return len(value) == 64 && err == nil
@@ -87,10 +91,45 @@ func (s *Store) DeliveryStep(ctx context.Context, attempt int64, phase string) (
 	return readDelivery(ctx, s.db, attempt, phase)
 }
 
+// A lower floor can admit a previously undersized file. Changing preferences
+// cannot revive corrupt media or reset an exhausted phase of the same grant.
+func (s *Store) DeliveryExclusions(ctx context.Context, job registry.DownloadJob, minWidth, minHeight int) (map[string]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT a.external_id,
+ CASE WHEN e.state='rejected' THEN 'delivery_policy' ELSE j.error_class END
+ FROM download_job j JOIN download_attempt a ON a.job_id=j.id
+ JOIN download_attempt_episode e ON e.attempt_id=a.id
+ WHERE j.tmdb_id=? AND e.season=? AND e.episode=? AND a.downloader_kind='pan'
+ AND ((e.state='rejected' AND NOT (
+   e.error_class='verification' AND e.measured_width>0 AND e.measured_height>0
+   AND (e.measured_width<j.min_width OR e.measured_height<j.min_height)
+   AND e.measured_width>=? AND e.measured_height>=?))
+ OR (j.state='failed' AND j.intent_id=? AND j.intent_revision=? AND a.generation=j.attempt_no
+   AND a.submission_state='pending' AND j.error_class IN ('transfer_not_sent','fetch_not_sent')))`,
+		job.TMDBID, job.Season, job.Episode, minWidth, minHeight, job.IntentID, job.IntentRevision)
+	if err != nil {
+		return nil, err
+	}
+	defer rows.Close()
+	rejected := make(map[string]string)
+	for rows.Next() {
+		var id, reason string
+		if err := rows.Scan(&id, &reason); err != nil {
+			return nil, err
+		}
+		rejected[id] = reason
+	}
+	return rejected, rows.Err()
+}
+
 // A send marker commits before calling the provider. Receipt updates can finish
 // after revocation, but an ambiguous outcome cannot become pending again.
 func (s *Store) AdvanceDelivery(ctx context.Context, before registry.DeliveryStep, jobVersion int64, to, ref, sha string) (registry.DeliveryStep, error) {
 	var out registry.DeliveryStep
+	outcome := to
+	check := outcome == DeliveryNotSent || outcome == registry.SubmissionUnknown && ref == ""
+	if outcome == DeliveryNotSent {
+		to = registry.SubmissionPending
+	}
 	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		current, err := readDelivery(ctx, tx, before.AttemptID, before.Phase)
 		if err != nil {
@@ -163,19 +202,30 @@ func (s *Store) AdvanceDelivery(ctx context.Context, before registry.DeliverySte
 		now := time.Now().Unix()
 		if _, err = tx.ExecContext(ctx, `UPDATE download_delivery SET state=?, version=version+1,
 		checks=checks+?,receipt_ref=?,receipt_sha256=?,updated_at=? WHERE attempt_id=? AND phase=?`,
-			to, to == registry.SubmissionUnknown, ref, sha, now, a.ID, current.Phase); err != nil {
+			to, check, ref, sha, now, a.ID, current.Phase); err != nil {
 			return err
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE download_attempt SET submission_state=?,submit_count=submit_count+?,
-			submitted_at=CASE WHEN ? THEN ? ELSE submitted_at END,last_seen_at=?,updated_at=?,external_state=?
-			WHERE id=?`, to, send, send, now, now, now, current.Phase+"_"+to, a.ID); err != nil {
+		if send {
+			a.SubmitCount++
+			if a.SubmittedAt == nil {
+				a.SubmittedAt = &now
+			}
+		} else if to == registry.SubmissionPending {
+			a.SubmitCount--
+			if a.SubmitCount == 0 {
+				a.SubmittedAt = nil
+			}
+		}
+		if _, err = tx.ExecContext(ctx, `UPDATE download_attempt SET submission_state=?,submit_count=?,
+			submitted_at=?,last_seen_at=?,updated_at=?,external_state=?
+			WHERE id=?`, to, a.SubmitCount, a.SubmittedAt, now, now, current.Phase+"_"+outcome, a.ID); err != nil {
 			return err
 		}
 		out, err = readDelivery(ctx, tx, a.ID, current.Phase)
 		if err != nil {
 			return err
 		}
-		_, err = appendEventTx(ctx, tx, "download.delivery."+to, map[string]any{"job_id": a.JobID, "attempt_id": a.ID, "phase": current.Phase, "instance": a.DownloaderInstanceID})
+		_, err = appendEventTx(ctx, tx, "download.delivery."+outcome, map[string]any{"job_id": a.JobID, "attempt_id": a.ID, "phase": current.Phase, "instance": a.DownloaderInstanceID})
 		return err
 	})
 	return out, err

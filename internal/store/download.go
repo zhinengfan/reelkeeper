@@ -334,7 +334,11 @@ WHERE id = ? AND version = ?`,
 		}
 		if (next == registry.JobCanceled || next == registry.JobFailed) && (current.State == registry.JobDownloading || current.State == registry.JobQueued || current.State == registry.JobWaiting && current.ResumeState != nil && (*current.ResumeState == "downloading" || *current.ResumeState == "queued")) {
 			if _, err := tx.ExecContext(ctx, `UPDATE download_attempt SET failure_class='action_open'
- WHERE job_id=? AND generation=? AND submission_state='confirmed'`, current.ID, current.AttemptNo); err != nil {
+ WHERE job_id=? AND generation=? AND submission_state='confirmed'
+ AND NOT EXISTS (SELECT 1 FROM download_delivery d WHERE d.attempt_id=download_attempt.id
+   AND d.phase='fetch' AND d.state IN ('pending','confirmed')
+   AND NOT EXISTS (SELECT 1 FROM download_delivery t WHERE t.attempt_id=d.attempt_id
+     AND t.phase='transfer' AND t.state!='confirmed'))`, current.ID, current.AttemptNo); err != nil {
 				return err
 			}
 		}

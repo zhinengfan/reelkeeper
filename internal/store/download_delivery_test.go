@@ -13,7 +13,9 @@ import (
 func reserveDelivery(t *testing.T, s *store.Store, ctx context.Context, remote bool) store.SubmittedEpisode {
 	t.Helper()
 	registerFavoriteTitle(t, s, 413)
-	j, err := s.CreateJob(ctx, tvJob(413, 1, 2, "1080p"))
+	job := tvJob(413, 1, 2, "1080p")
+	job.MinQuality, job.MinWidth, job.MinHeight = "1080p", 1920, 1080
+	j, err := s.CreateJob(ctx, job)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -78,6 +80,9 @@ func TestDeliveryLostReceiptSurvivesCancellation(t *testing.T) {
 	if _, err = s.AdvanceDelivery(ctx, unknown, j.Version, registry.SubmissionPending, "", ""); !errors.Is(err, store.ErrInvalidTransition) {
 		t.Fatal("ambiguous transfer replayed")
 	}
+	if _, err = s.AdvanceDelivery(ctx, unknown, j.Version, store.DeliveryNotSent, "", ""); !errors.Is(err, store.ErrInvalidTransition) {
+		t.Fatal("an unknown delivery was treated as definitely unsent")
+	}
 	if _, err = s.CreateJob(ctx, tvJob(413, 1, 2, "2160p")); !errors.Is(err, store.ErrExists) {
 		t.Fatalf("canceled ambiguous transfer released the episode %v", err)
 	}
@@ -89,6 +94,74 @@ func TestDeliveryLostReceiptSurvivesCancellation(t *testing.T) {
 	}
 	if _, err = s.CreateJob(ctx, tvJob(413, 1, 2, "2160p")); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestDeliveryNotSentRestoresOnlyOneMarker(t *testing.T) {
+	s, ctx := newStore(t)
+	pair := reserveDelivery(t, s, ctx, true)
+	step, err := s.DeliveryStep(ctx, pair.Attempt.ID, registry.DeliveryTransfer)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for failures, outcome := range []string{registry.SubmissionPending, store.DeliveryNotSent} {
+		sent, err := s.AdvanceDelivery(ctx, step, pair.Job.Version, registry.SubmissionSubmitted, "", "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		step, err = s.AdvanceDelivery(ctx, sent, pair.Job.Version, outcome, "", "")
+		if err != nil || step.State != registry.SubmissionPending || step.Checks != failures {
+			t.Fatalf("outcome=%s checks=%d err=%v", outcome, step.Checks, err)
+		}
+		if _, err := s.AdvanceDelivery(ctx, sent, pair.Job.Version, outcome, "", ""); !errors.Is(err, store.ErrVersionConflict) {
+			t.Fatal("duplicate rollback escaped the version check")
+		}
+		a, err := s.GetAttempt(ctx, pair.Attempt.ID)
+		if err != nil || a.SubmitCount != 0 || a.SubmittedAt != nil {
+			t.Fatalf("unsent transfer counted: %d, %v", a.SubmitCount, err)
+		}
+	}
+}
+
+func TestDeliveryExclusionsUseMeasuredDimensions(t *testing.T) {
+	for _, reason := range []string{"verification", "invalid_media"} {
+		t.Run(reason, func(t *testing.T) {
+			s, ctx := newStore(t)
+			pair := reserveDelivery(t, s, ctx, false)
+			j, err := s.TransitionJob(ctx, pair.Job.ID, pair.Job.Version, registry.JobDownloading, registry.JobTransition{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			fetch, err := s.DeliveryStep(ctx, pair.Attempt.ID, registry.DeliveryFetch)
+			if err != nil {
+				t.Fatal(err)
+			}
+			sent, err := s.AdvanceDelivery(ctx, fetch, j.Version, registry.SubmissionSubmitted, "", "")
+			if err != nil {
+				t.Fatal(err)
+			}
+			digest := strings.Repeat("d", 64)
+			if _, err := s.AdvanceDelivery(ctx, sent, j.Version, registry.SubmissionConfirmed, digest+".payload", digest); err != nil {
+				t.Fatal(err)
+			}
+			j, err = s.TransitionJob(ctx, j.ID, j.Version, registry.JobVerifying, registry.JobTransition{})
+			if err != nil {
+				t.Fatal(err)
+			}
+			_, err = s.TransitionJob(ctx, j.ID, j.Version, registry.JobFailed, registry.JobTransition{
+				RejectedAttempt: pair.Attempt.ID, ErrorClass: reason, MeasuredWidth: 1280, MeasuredHeight: 720, MeasuredQuality: "720p",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, floor := range [][2]int{{1280, 720}, {1281, 720}, {1280, 721}, {1920, 1080}} {
+				excluded, err := s.DeliveryExclusions(ctx, j, floor[0], floor[1])
+				want := reason == "invalid_media" || floor[0] > 1280 || floor[1] > 720
+				if err != nil || (excluded[*pair.Attempt.ExternalID] != "") != want {
+					t.Fatalf("floor=%v excluded=%v want=%t err=%v", floor, excluded, want, err)
+				}
+			}
+		})
 	}
 }
 

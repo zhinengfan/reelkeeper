@@ -11,7 +11,6 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
-	"strings"
 	"testing"
 	"time"
 
@@ -59,7 +58,7 @@ func TestFFmpegDriveHandoff(t *testing.T) {
 		want registry.JobState
 	}{
 		{"1920x1080", registry.JobCompleted},
-		{"1280x720", registry.JobFailed},
+		{"1280x720", registry.JobWaiting},
 	} {
 		t.Run(tc.size, func(t *testing.T) {
 			f := driveFixture(t, "aliyun", "pan")
@@ -95,6 +94,18 @@ func TestFFmpegDriveHandoff(t *testing.T) {
 				if err != nil || len(report.Errors) != 0 || report.Advanced != 0 || len(f.jobs(t)) != 1 {
 					t.Fatalf("repeat run: %+v, err=%v", report, err)
 				}
+			} else {
+				if strValue(job.WaitReason) != "verification" || strValue(job.ResumeState) != "searching" {
+					t.Fatalf("unexpected retry: %s %s", strValue(job.WaitReason), strValue(job.ResumeState))
+				}
+				resumeDrive(t, f, job)
+				if plan := f.plan(t); len(plan.Created) != 0 || len(plan.Errors) != 0 {
+					t.Fatalf("repeat plan: %+v", plan)
+				}
+				waiting := driveRun(t, f, registry.JobWaiting)
+				if waiting.ID != job.ID || waiting.AttemptNo != 1 || strValue(waiting.WaitReason) != "delivery_policy" {
+					t.Fatal("below-minimum clip was selected again")
+				}
 			}
 
 			for path, want := range files {
@@ -127,9 +138,11 @@ func TestFFmpegDriveHandoff(t *testing.T) {
 			if err != nil || len(entries) != len(artifacts) {
 				t.Fatalf("library files=%d, registrations=%d, err=%v", len(entries), len(artifacts), err)
 			}
-			if tc.want == registry.JobFailed {
-				if strValue(job.ErrorClass) != "verification" || !strings.Contains(strValue(job.ErrorDetail), "1280x720 < 1920x1080") {
-					t.Fatalf("unexpected failure: %s %s", strValue(job.ErrorClass), strValue(job.ErrorDetail))
+			if tc.want == registry.JobWaiting {
+				if ledger.State != registry.AttemptEpisodeRejected || strValue(ledger.ErrorClass) != "verification" ||
+					ledger.MeasuredWidth != 1280 || ledger.MeasuredHeight != 720 || job.MinWidth != 1920 || job.MinHeight != 1080 {
+					t.Fatalf("unexpected rejection: %s %dx%d, minimum %dx%d", strValue(ledger.ErrorClass),
+						ledger.MeasuredWidth, ledger.MeasuredHeight, job.MinWidth, job.MinHeight)
 				}
 				if ledger.ArtifactID != nil || ledger.LibraryPath != nil {
 					t.Fatal("below-minimum clip has a library entry")

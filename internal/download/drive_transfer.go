@@ -8,6 +8,7 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/source/drive"
+	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
 type transferReceipt struct {
@@ -30,19 +31,32 @@ func (r *Runner) recordRemote(ctx context.Context, j registry.DownloadJob, step 
 	return r.cfg.Store.AdvanceDelivery(ctx, step, j.Version, state, record.Ref, record.SHA256)
 }
 
-func (r *Runner) remotePending(ctx context.Context, j registry.DownloadJob, step registry.DeliveryStep, reason string, notSent bool) (registry.DownloadJob, string, error) {
-	state := registry.SubmissionUnknown
-	if notSent {
-		state = registry.SubmissionPending
+func (r *Runner) remoteNotSent(ctx context.Context, j registry.DownloadJob, step registry.DeliveryStep, reason string) (registry.DownloadJob, string, error) {
+	// Persist the delay or stop before making another send possible. A crash
+	// between writes leaves a send marker, so recovery can only inspect.
+	ctx, cancel := context.WithTimeout(context.WithoutCancel(ctx), 5*time.Second)
+	defer cancel()
+	checks := step.Checks + 1
+	var out registry.DownloadJob
+	var err error
+	if checks >= r.policyConfig().MaxAttempts {
+		out, reason, err = r.failStep(ctx, j, step.Phase+"_not_sent", reason)
+	} else {
+		out, reason, err = r.waitDelivery(ctx, j, reason, checks)
 	}
-	next, err := r.recordRemote(ctx, j, step, state, nil)
+	_, resetErr := r.cfg.Store.AdvanceDelivery(ctx, step, j.Version, store.DeliveryNotSent, "", "")
+	return out, reason, errors.Join(err, resetErr)
+}
+
+func (r *Runner) remotePending(ctx context.Context, j registry.DownloadJob, step registry.DeliveryStep, reason string) (registry.DownloadJob, string, error) {
+	next, err := r.recordRemote(ctx, j, step, registry.SubmissionUnknown, nil)
 	if err != nil {
 		return j, "delivery_receipt", err
 	}
-	if !notSent && next.Checks >= r.policyConfig().MaxAttempts {
+	if next.Checks >= r.policyConfig().MaxAttempts {
 		return r.failStep(ctx, j, step.Phase+"_unresolved", "check the original account before resolving this attempt")
 	}
-	return r.waitDelivery(ctx, j, reason, max(1, next.Checks))
+	return r.waitDelivery(ctx, j, reason, next.Checks)
 }
 
 func (r *Runner) transferRecord(ctx context.Context, step registry.DeliveryStep, s *remoteDelivery) (transferReceipt, error) {
@@ -101,10 +115,10 @@ func (r *Runner) advanceTransfer(ctx context.Context, j registry.DownloadJob, a 
 		}
 		receipt, callErr := r.delivery.Client.Transfer(ctx, s.Share.input(), s.selected(), s.Selection)
 		if receipt.State == drive.NotSent {
-			return r.remotePending(ctx, j, step, DriveReason(callErr, "transfer_not_sent"), true)
+			return r.remoteNotSent(ctx, j, step, DriveReason(callErr, "transfer_not_sent"))
 		}
 		if receipt.Selection != s.Selection {
-			return r.remotePending(ctx, j, step, "transfer_unknown", false)
+			return r.remotePending(ctx, j, step, "transfer_unknown")
 		}
 		// Acceptance is not delivery. Preserve the provider receipt even if
 		// the selected object isn't visible in the destination yet.
@@ -121,7 +135,7 @@ func (r *Runner) advanceTransfer(ctx context.Context, j registry.DownloadJob, a 
 			if errors.Is(err, errDeliveryRecord) {
 				return r.waitDelivery(ctx, j, "delivery_record", 1)
 			}
-			return r.remotePending(ctx, j, step, DriveReason(err, "transfer_unknown"), false)
+			return r.remotePending(ctx, j, step, DriveReason(err, "transfer_unknown"))
 		}
 		if err = r.hook(ctx, "transfer_confirmed", map[string]any{"attempt_id": a.ID}); err != nil {
 			return j, "transfer_confirmed", err
