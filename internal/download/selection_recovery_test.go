@@ -213,7 +213,7 @@ func TestFailedInitialReadbackDoesNotStrandSiblings(t *testing.T) {
 		packStep(t, f, ids, i)
 	}
 	packStep(t, f, ids, 0)
-	pending, err := f.st.PendingSelections(f.ctx, "bt", a.InstanceID())
+	pending, err := f.st.PendingSelections(f.ctx, "bt", a.InstanceID(), f.policy.DownloadConfig().MaxAttempts)
 	if err != nil || len(pending) != 0 || a.submit != 2 || a.starts != 1 || a.states[first].State != "stoppedDL" || !slices.Equal(a.selected(other), []int{12, 13}) {
 		t.Fatalf("pending=%v err=%v adds=%d starts=%d selected=%v", pending, err, a.submit, a.starts, a.selected(other))
 	}

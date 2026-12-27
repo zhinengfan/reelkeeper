@@ -71,7 +71,7 @@ type Store interface {
 	AppendEvent(context.Context, string, any) error
 	AppendDownloadPlan(context.Context, string, any) error
 	AppendDownloadSearch(context.Context, string, any, any) error
-	RecordClosedProbe(context.Context, registry.DownloadAttempt, int64, bool) error
+	RecordRecoveryProbe(context.Context, registry.DownloadAttempt, int64, bool) error
 	UnresolvedSubmissions(context.Context, bool) ([]int64, error)
 	ListAttempts(context.Context, int64) ([]registry.DownloadAttempt, error)
 	ListManagedTorrentSubmissions(context.Context, string, string, string) ([]store.TorrentSubmission, error)
@@ -81,7 +81,7 @@ type Store interface {
 	TorrentBindings(context.Context, registry.DownloadTorrent) ([]store.TorrentBinding, error)
 	SetTorrentSelection(context.Context, registry.DownloadTorrent, string, string) error
 	DownloadReservations(context.Context, string, string, string) (int64, int64, error)
-	PendingSelections(context.Context, string, string) ([]string, error)
+	PendingSelections(context.Context, string, string, int) ([]string, error)
 	FinishSelection(context.Context, registry.DownloadTorrent) error
 	GetAttempt(context.Context, int64) (registry.DownloadAttempt, error)
 	CreateDownloadSubmissions(context.Context, []store.DownloadSubmission) ([]store.SubmittedEpisode, error)

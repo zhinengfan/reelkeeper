@@ -56,19 +56,11 @@ func (r *Runner) remotePending(ctx context.Context, j registry.DownloadJob, step
 	return r.waitRemoteCheck(ctx, j, next, reason)
 }
 
-func (r *Runner) nextRemoteCheck(step registry.DeliveryStep) time.Time {
-	return time.Unix(step.UpdatedAt, 0).Add(r.backoff(step.Checks))
-}
-
-func (r *Runner) remoteCheckDue(step registry.DeliveryStep) bool {
-	return step.Checks == 0 || step.Checks < r.policyConfig().MaxAttempts && !r.nextRemoteCheck(step).After(r.now())
-}
-
 func (r *Runner) waitRemoteCheck(ctx context.Context, j registry.DownloadJob, step registry.DeliveryStep, reason string) (registry.DownloadJob, string, error) {
 	if step.Checks >= r.policyConfig().MaxAttempts {
 		return r.failStep(ctx, j, step.Phase+"_unresolved", "check the original account before resolving this attempt")
 	}
-	out, err := r.wait(ctx, j, reason, "waiting for verified drive evidence", r.nextRemoteCheck(step))
+	out, err := r.wait(ctx, j, reason, "waiting for verified drive evidence", r.recheckAt(&step.UpdatedAt, step.Checks))
 	return out, reason, err
 }
 

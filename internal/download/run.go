@@ -304,12 +304,12 @@ func (r *Runner) Recover(ctx context.Context) (RecoveryReport, error) {
 			continue
 		}
 		if job.State == registry.JobSearching {
-			resume, err := r.resumableAttempt(ctx, job)
+			next, err := r.nextSearchState(ctx, job)
 			if err != nil {
 				report.Errors = append(report.Errors, err.Error())
 				continue
 			}
-			if !resume {
+			if next != registry.JobQueued {
 				continue
 			}
 			if _, err := r.transition(ctx, job, registry.JobQueued, registry.JobTransition{}); err != nil {
@@ -387,16 +387,17 @@ func (r *Runner) Cancel(ctx context.Context, jobID, expectedVersion int64) (regi
 	if err != nil {
 		return job, err
 	}
-	bound, bindErr := r.forJob(ctx, job)
-	if bindErr == nil {
-		r = bound
-	}
 	alreadyCanceled := job.State == registry.JobCanceled
 	var ingests []registry.LibraryIngest
 	if len(attempts) > 0 {
 		ingests, err = r.cfg.Store.ListIngests(ctx, store.IngestFilter{AttemptID: attempts[0].ID})
 		if err != nil {
 			return job, err
+		}
+		if len(ingests) > 0 {
+			if bound, err := r.forJob(ctx, job); err == nil {
+				r = bound
+			}
 		}
 		if !alreadyCanceled && len(ingests) > 0 && ingests[0].State == registry.IngestCommitted {
 			finished, _, err := r.finishCommitted(ctx, job, ingests[0])
@@ -420,22 +421,7 @@ func (r *Runner) Cancel(ctx context.Context, jobID, expectedVersion int64) (regi
 			return job, err
 		}
 	}
-	if len(attempts) > 0 && attempts[0].ExternalID != nil {
-		a := attempts[0]
-		if alreadyCanceled && (a.FailureClass == nil || *a.FailureClass != "selection_pending") {
-			return job, nil
-		}
-		c, _ := attemptCandidate(a)
-		if c.Selective {
-			if bindErr != nil || !r.matchesAttemptTarget(a) {
-				return job, ErrSelectionPending
-			}
-			if err := r.releaseSelection(ctx, *a.ExternalID); err != nil {
-				return job, fmt.Errorf("%w: %s", ErrSelectionPending, selectionReason(err))
-			}
-		}
-	}
-	return job, nil
+	return job, r.releasePendingSelection(ctx, job)
 }
 
 // Before PrepareIngest the ledger owns verified and held staging evidence.

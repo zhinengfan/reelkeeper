@@ -3,6 +3,7 @@ package download
 import (
 	"context"
 	"errors"
+	"fmt"
 	"maps"
 	"slices"
 	"strings"
@@ -475,6 +476,40 @@ func (t *transfer) unconfirmedAdd() int64 {
 	return 0
 }
 
+// The job transition marks a withdrawal in the same transaction. Read that
+// decision after commit instead of inferring it from the old candidate.
+func (r *Runner) releasePendingSelection(ctx context.Context, job registry.DownloadJob) error {
+	if job.AttemptNo == 0 {
+		return nil
+	}
+	a, err := r.latestAttempt(ctx, job.ID)
+	if err != nil {
+		return err
+	}
+	if a.Generation != job.AttemptNo || a.FailureClass == nil || *a.FailureClass != "selection_pending" {
+		return nil
+	}
+	addPending := a.SubmissionState == registry.SubmissionSubmitted || a.SubmissionState == registry.SubmissionUnknown
+	if job.State == registry.JobFailed && (addPending || a.Rechecks >= r.policyConfig().MaxAttempts) {
+		return nil
+	}
+	bound, err := r.forJob(ctx, job)
+	if err != nil && !errors.Is(err, errTarget) {
+		return err
+	}
+	if err != nil || a.ExternalID == nil || !bound.matchesAttemptTarget(a) {
+		return ErrSelectionPending
+	}
+	err = bound.releaseSelection(ctx, *a.ExternalID)
+	if err == nil || errors.Is(err, store.ErrVersionConflict) || errors.Is(err, store.ErrMaintenance) {
+		return err
+	}
+	if ctx.Err() != nil {
+		return ctx.Err()
+	}
+	return fmt.Errorf("%w: %s", ErrSelectionPending, selectionReason(err))
+}
+
 func (r *Runner) releaseSelection(ctx context.Context, hash string) error {
 	t, err := r.loadTransfer(ctx, hash)
 	if err != nil {
@@ -506,7 +541,7 @@ func (t *transfer) withdraw(ctx context.Context) error {
 		return err
 	}
 	if pending.ID != 0 && (pending.Rechecks > 0 || t.commandPending() || errors.Is(err, commandRejected) || errors.Is(err, unconfirmed)) {
-		if err := r.cfg.Store.RecordClosedProbe(context.WithoutCancel(ctx), pending, r.now().Unix(), false); err != nil {
+		if err := r.cfg.Store.RecordRecoveryProbe(context.WithoutCancel(ctx), pending, r.now().Unix(), false); err != nil {
 			return err
 		}
 		return ErrSelectionPending
@@ -525,7 +560,7 @@ func (t *transfer) withdraw(ctx context.Context) error {
 var ErrSelectionPending = errors.New("local demand withdrawn, external file selection not confirmed")
 
 func (r *Runner) retrySelections(ctx context.Context) []string {
-	hashes, err := r.cfg.Store.PendingSelections(ctx, r.cfg.AdapterKind, r.cfg.AdapterInstanceID)
+	hashes, err := r.cfg.Store.PendingSelections(ctx, r.cfg.AdapterKind, r.cfg.AdapterInstanceID, r.policyConfig().MaxAttempts)
 	if err != nil {
 		return []string{err.Error()}
 	}
@@ -566,13 +601,12 @@ func (r *Runner) rejectFile(ctx context.Context, job registry.DownloadJob, a reg
 		transition.ResumeState, transition.WaitReason, transition.NextAttemptAt = registry.JobSearching, reason, &at
 	}
 	out, err := r.transition(ctx, job, next, transition)
-	if err == nil && a.ExternalID != nil {
-		c, _ := attemptCandidate(a)
-		if c.Selective {
-			if syncErr := r.releaseSelection(ctx, *a.ExternalID); syncErr != nil {
-				return out, "selection_pending", nil
-			}
-		}
+	if err != nil {
+		return out, reason, err
+	}
+	err = r.releasePendingSelection(ctx, out)
+	if errors.Is(err, ErrSelectionPending) {
+		return out, "selection_pending", nil
 	}
 	return out, reason, err
 }

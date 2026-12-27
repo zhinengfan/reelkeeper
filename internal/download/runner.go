@@ -222,23 +222,10 @@ func (r *Runner) wait(ctx context.Context, job registry.DownloadJob, reason, det
 
 func (r *Runner) fail(ctx context.Context, job registry.DownloadJob, class, detail string) (registry.DownloadJob, error) {
 	out, err := r.transition(ctx, job, registry.JobFailed, registry.JobTransition{ErrorClass: class, ErrorDetail: detail})
-	if err != nil || job.AttemptNo == 0 {
+	if err != nil {
 		return out, err
 	}
-	attempts, err := r.cfg.Store.ListAttempts(ctx, job.ID)
-	if err != nil || len(attempts) == 0 {
-		return out, err
-	}
-	a := attempts[0]
-	if a.SubmissionState == registry.SubmissionSubmitted || a.SubmissionState == registry.SubmissionUnknown {
-		return out, nil
-	}
-	if a.Generation == job.AttemptNo && a.ExternalID != nil && a.FailureClass != nil && *a.FailureClass == "selection_pending" && r.matchesAttemptTarget(a) {
-		if err := r.releaseSelection(ctx, *a.ExternalID); err != nil {
-			return out, fmt.Errorf("%w: %s", ErrSelectionPending, selectionReason(err))
-		}
-	}
-	return out, nil
+	return out, r.releasePendingSelection(ctx, out)
 }
 
 func (r *Runner) failStep(ctx context.Context, job registry.DownloadJob, class, detail string) (registry.DownloadJob, string, error) {
@@ -258,6 +245,17 @@ func (r *Runner) waitForStep(ctx context.Context, job registry.DownloadJob, reas
 		StepFailed: true, ResumeState: job.State, WaitReason: reason, NextAttemptAt: &when, ErrorClass: reason,
 	})
 	return out, reason, err
+}
+
+func (r *Runner) recheckAt(last *int64, checks int) time.Time {
+	if checks == 0 || last == nil {
+		return time.Time{}
+	}
+	return time.Unix(*last, 0).Add(r.backoff(checks)).Truncate(time.Second)
+}
+
+func (r *Runner) canRecheck(last *int64, checks int) bool {
+	return checks < r.policyConfig().MaxAttempts && !r.recheckAt(last, checks).After(r.now())
 }
 
 func (r *Runner) backoff(attempt int) time.Duration {

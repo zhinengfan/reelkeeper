@@ -384,7 +384,7 @@ func TestTransmissionClosedProbeSkipsStaleReceipt(t *testing.T) {
 		t.Fatal("lost receipt on cancellation", err)
 	}
 	f.now = f.now.Add(time.Minute)
-	if err := f.st.RecordClosedProbe(f.ctx, before, f.now.Unix(), true); !errors.Is(err, store.ErrVersionConflict) {
+	if err := f.st.RecordRecoveryProbe(f.ctx, before, f.now.Unix(), true); !errors.Is(err, store.ErrVersionConflict) {
 		t.Fatal("accepted a receipt from before cancellation", err)
 	}
 	requests := d.requestCount()

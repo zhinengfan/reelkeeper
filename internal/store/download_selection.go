@@ -132,14 +132,14 @@ func markSelectionPending(ctx context.Context, tx *sql.Tx, job registry.Download
 	return err
 }
 
-func (s *Store) PendingSelections(ctx context.Context, kind, instance string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT a.external_id FROM download_attempt a
+func (s *Store) PendingSelections(ctx context.Context, kind, instance string, maxChecks int) ([]string, error) {
+	rows, err := s.db.QueryContext(ctx, `SELECT a.external_id FROM download_attempt a
  WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND a.failure_class='selection_pending' AND a.external_id IS NOT NULL
  AND NOT EXISTS (
   SELECT 1 FROM download_attempt pending JOIN download_attempt_episode e ON e.attempt_id=pending.id
   WHERE pending.downloader_kind=a.downloader_kind AND pending.downloader_instance_id=a.downloader_instance_id
    AND pending.external_id=a.external_id AND pending.submission_state IN ('submitted','unknown') AND e.state!='rejected')
- ORDER BY a.external_id`, kind, instance)
+ GROUP BY a.external_id HAVING MAX(a.rechecks) < ? ORDER BY a.external_id`, kind, instance, maxChecks)
 	if err != nil {
 		return nil, err
 	}

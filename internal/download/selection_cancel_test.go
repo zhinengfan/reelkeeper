@@ -44,7 +44,7 @@ func TestSharedAddLastCancellation(t *testing.T) {
 			if err != nil || after.SubmissionState != registry.SubmissionConfirmed || after.FailureClass != nil || strValue(after.Tags) != *before.Tags {
 				t.Errorf("original receipt=%s hold=%s err=%v", after.SubmissionState, strValue(after.FailureClass), err)
 			}
-			if err := f.st.RecordClosedProbe(f.ctx, before, f.now.Unix(), false); !errors.Is(err, store.ErrVersionConflict) {
+			if err := f.st.RecordRecoveryProbe(f.ctx, before, f.now.Unix(), false); !errors.Is(err, store.ErrVersionConflict) {
 				t.Fatal("accepted stale add probe", err)
 			}
 			if _, err := f.reopen(t).Cancel(f.ctx, peer.ID, peer.Version); err != nil {
@@ -99,9 +99,12 @@ func TestStopReceiptBudgetAcrossRestarts(t *testing.T) {
 		name   string
 		err    error
 		writes int
+		short  bool
 	}{
-		{"rejected", bt.ErrCommandNotSent, 2},
-		{"unknown", context.DeadlineExceeded, 1},
+		{"rejected", bt.ErrCommandNotSent, 2, false},
+		{"unknown", context.DeadlineExceeded, 1, false},
+		{"short_rejected", bt.ErrCommandNotSent, 2, true},
+		{"short_unknown", context.DeadlineExceeded, 1, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f, a := packFixture(t)
@@ -113,7 +116,19 @@ func TestStopReceiptBudgetAcrossRestarts(t *testing.T) {
 			ids := packJobs(t, f, 2)
 			packStep(t, f, ids, 0)
 			job := packStep(t, f, ids, 0)
-			if _, err := f.runner(t).Cancel(f.ctx, job.ID, job.Version); !errors.Is(err, ErrSelectionPending) || a.stops != 1 {
+			if tc.short {
+				a.fileMap[hash][1].Progress = 1
+				f.verifier.verification.Duration = time.Minute
+				for range 4 {
+					job = packStep(t, f, ids, 0)
+					if job.State == registry.JobWaiting {
+						break
+					}
+				}
+				if job.State != registry.JobWaiting || strValue(job.ResumeState) != "searching" || a.stops != 1 {
+					t.Fatalf("short file: state=%s stops=%d", job.State, a.stops)
+				}
+			} else if _, err := f.runner(t).Cancel(f.ctx, job.ID, job.Version); !errors.Is(err, ErrSelectionPending) || a.stops != 1 {
 				t.Fatal("expected pending stop", a.stops, err)
 			}
 			a.hide = false
@@ -133,6 +148,32 @@ func TestStopReceiptBudgetAcrossRestarts(t *testing.T) {
 			if err != nil || receipt.Rechecks != 2 || strValue(receipt.FailureClass) != "selection_pending" ||
 				a.stops != tc.writes || a.starts != 1 || a.submit != 1 || !slices.Equal(a.selected(hash), []int{2}) {
 				t.Fatalf("stops=%d checks=%d hold=%s selected=%v err=%v", a.stops, receipt.Rechecks, strValue(receipt.FailureClass), a.selected(hash), err)
+			}
+			before = a.inspect
+			r, _ := ForService(f.reopen(t))
+			for range 4 {
+				f.now = f.now.Add(time.Hour)
+				if rep, err := r.RunDue(f.ctx, 1); err != nil || len(rep.Errors) != 0 {
+					t.Fatal(rep.Errors, err)
+				}
+			}
+			if a.inspect != before || a.submit != 1 || a.stops != tc.writes {
+				t.Fatalf("activity after cap: inspections=%d submits=%d stops=%d", a.inspect-before, a.submit, a.stops)
+			}
+			if tc.short {
+				job, err = f.st.GetJob(f.ctx, job.ID)
+				if err != nil || job.State != registry.JobFailed || strValue(job.ErrorClass) != "receipt_required" {
+					t.Fatalf("expected operator review, got %s (%s): %v", job.State, strValue(job.ErrorClass), err)
+				}
+				if err := r.CheckRetry(f.ctx, job); !errors.Is(err, store.ErrExists) {
+					t.Fatalf("unconfirmed stop allowed a retry: %v", err)
+				}
+				if err := f.st.ResolveSubmission(f.ctx, receipt.ID, job.Version, "ended"); err != nil {
+					t.Fatal(err)
+				}
+				if err := r.CheckRetry(f.ctx, job); err != nil {
+					t.Fatalf("resolved stop still blocks retry: %v", err)
+				}
 			}
 		})
 	}

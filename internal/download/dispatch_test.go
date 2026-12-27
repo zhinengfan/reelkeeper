@@ -416,7 +416,7 @@ func TestBackgroundReleasesPendingSelection(t *testing.T) {
 			t.Fatal(rep, err)
 		}
 	}
-	pending, err := f.st.PendingSelections(f.ctx, "bt", a.InstanceID())
+	pending, err := f.st.PendingSelections(f.ctx, "bt", a.InstanceID(), f.policy.DownloadConfig().MaxAttempts)
 	if err != nil || len(pending) != 0 || len(a.selected(hash)) != 0 || a.stops != 1 || a.submit != 1 {
 		t.Fatalf("pending=%d stops=%d adds=%d err=%v", len(pending), a.stops, a.submit, err)
 	}

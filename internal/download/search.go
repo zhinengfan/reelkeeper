@@ -9,7 +9,6 @@ import (
 	"fmt"
 	"slices"
 	"strings"
-	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/download/decision"
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
@@ -25,18 +24,18 @@ func (r *Runner) advanceSearching(ctx context.Context, job registry.DownloadJob,
 	if err != nil {
 		return r.authorizationFailure(ctx, job, err)
 	}
-	resume, err := r.resumableAttempt(ctx, job)
-	if errors.Is(err, ErrSelectionPending) {
-		out, waitErr := r.wait(ctx, job, "selection_pending", "previous file release is not confirmed", r.now().Add(authorization.config.PollInterval))
-		return out, "selection_pending", waitErr
-	}
+	next, err := r.nextSearchState(ctx, job)
 	if err != nil {
 		return job, "attempts", err
 	}
-	if resume {
-		// A crash/capacity pause after the durable bundle must resume that
-		// candidate, never search for or switch to another one.
-		out, err := r.transition(ctx, job, registry.JobQueued, registry.JobTransition{})
+	switch next {
+	case registry.JobFailed:
+		return r.failStep(ctx, job, "receipt_required", "check the original downloader and resolve the pending file selection")
+	case registry.JobWaiting:
+		out, waitErr := r.wait(ctx, job, "selection_pending", "previous file release is not confirmed", r.now().Add(authorization.config.PollInterval))
+		return out, "selection_pending", waitErr
+	case registry.JobQueued:
+		out, err := r.transition(ctx, job, next, registry.JobTransition{})
 		return out, "queued", err
 	}
 	cfg := authorization.config
@@ -115,29 +114,35 @@ func (r *Runner) advanceSearching(ctx context.Context, job registry.DownloadJob,
 	return r.queueSearch(ctx, needs, plan, searchErr)
 }
 
-func (r *Runner) resumableAttempt(ctx context.Context, job registry.DownloadJob) (bool, error) {
+func (r *Runner) nextSearchState(ctx context.Context, job registry.DownloadJob) (registry.JobState, error) {
 	attempts, err := r.cfg.Store.ListAttempts(ctx, job.ID)
 	if err != nil || len(attempts) == 0 {
-		return false, err
+		return registry.JobSearching, err
 	}
 	a := attempts[0]
 	if a.Generation != job.AttemptNo || a.SubmissionState == registry.SubmissionFailed {
-		return false, nil
+		return registry.JobSearching, nil
 	}
 	ledger, err := r.ledgerFor(ctx, a.ID, job)
 	if err != nil {
-		return false, err
+		return registry.JobSearching, err
 	}
 	if ledger.State == registry.AttemptEpisodeVerified || ledger.State == registry.AttemptEpisodePublished {
 		ingests, err := r.cfg.Store.ListIngests(ctx, store.IngestFilter{AttemptID: a.ID})
 		if err != nil || len(ingests) != 0 && ingests[0].State == registry.IngestRolledBack {
-			return false, err
+			return registry.JobSearching, err
 		}
 	}
-	if ledger.State == registry.AttemptEpisodeRejected && !a.IsDelivery() && !settledBTFile(a) {
-		return false, ErrSelectionPending
+	if ledger.State != registry.AttemptEpisodeRejected {
+		return registry.JobQueued, nil
 	}
-	return ledger.State != registry.AttemptEpisodeRejected, nil
+	if a.IsDelivery() || settledBTFile(a) {
+		return registry.JobSearching, nil
+	}
+	if a.Rechecks >= r.policyConfig().MaxAttempts {
+		return registry.JobFailed, nil
+	}
+	return registry.JobWaiting, nil
 }
 
 func activeByEpisode(jobs []registry.DownloadJob, season int) map[int][]registry.DownloadJob {
@@ -172,11 +177,11 @@ func (r *Runner) seasonNeeds(ctx context.Context, first searchNeed, scope []int6
 			(len(scope) > 0 && !slices.Contains(scope, peer.ID)) {
 			continue
 		}
-		resume, err := r.resumableAttempt(ctx, peer)
+		next, err := r.nextSearchState(ctx, peer)
 		if err != nil {
 			return nil, err
 		}
-		if resume {
+		if next != registry.JobSearching {
 			continue
 		}
 		auth, err := r.authorize(ctx, peer)
@@ -458,14 +463,7 @@ func (r *Runner) awaitReceipt(ctx context.Context, job registry.DownloadJob, att
 }
 
 func (r *Runner) deferReceipt(owner registry.DownloadAttempt) bool {
-	return owner.SubmissionState == registry.SubmissionUnknown && (owner.Rechecks >= r.policyConfig().MaxAttempts || r.receiptDue(owner).After(r.now()))
-}
-
-func (r *Runner) receiptDue(owner registry.DownloadAttempt) time.Time {
-	if owner.LastSeenAt == nil || owner.Rechecks == 0 {
-		return time.Time{}
-	}
-	return time.Unix(*owner.LastSeenAt, 0).Add(r.backoff(owner.Rechecks)).Truncate(time.Second)
+	return owner.SubmissionState == registry.SubmissionUnknown && !r.canRecheck(owner.LastSeenAt, owner.Rechecks)
 }
 
 func (r *Runner) holdReceipt(ctx context.Context, job registry.DownloadJob, owner registry.DownloadAttempt) (registry.DownloadJob, string, error) {
@@ -474,7 +472,7 @@ func (r *Runner) holdReceipt(ctx context.Context, job registry.DownloadJob, owne
 		if owner.FailureClass != nil && *owner.FailureClass == "external_conflict" {
 			reason, detail = "external_conflict", "same infohash exists without matching downloader ownership"
 		}
-		out, err := r.wait(ctx, job, reason, detail, r.receiptDue(owner))
+		out, err := r.wait(ctx, job, reason, detail, r.recheckAt(owner.LastSeenAt, owner.Rechecks))
 		return out, reason, err
 	}
 	const reason = "receipt_required"
@@ -733,22 +731,25 @@ func (r *Runner) advanceQueued(ctx context.Context, job registry.DownloadJob) (r
 	if err := r.hook(ctx, "submitted_before", map[string]any{"job_id": job.ID, "attempt_id": attempt.ID}); err != nil {
 		return job, "submitted_before", err
 	}
+	revertUnsent := func() error {
+		return r.cfg.Store.RevertUnsentDownloadSubmission(context.WithoutCancel(ctx), beforeSubmit)
+	}
 	authorization, _, err = r.authorizeAttempt(ctx, job, attempt)
 	if err != nil {
-		if revertErr := r.cfg.Store.RevertUnsentDownloadSubmission(ctx, beforeSubmit); revertErr != nil {
+		if revertErr := revertUnsent(); revertErr != nil {
 			return job, "authorization", joinErrors(err, revertErr)
 		}
 		return r.queuedDenial(ctx, job, beforeSubmit, err)
 	}
 	capacity, err = r.transferCapacity(ctx, authorization.config, candidate.ExternalID)
 	if err != nil || !capacity.Sufficient {
-		if revertErr := r.cfg.Store.RevertUnsentDownloadSubmission(ctx, beforeSubmit); err != nil || revertErr != nil {
+		if revertErr := revertUnsent(); err != nil || revertErr != nil {
 			return job, "capacity", joinErrors(err, revertErr)
 		}
 		return r.waitForCandidateCapacity(ctx, job, authorization.config, candidate.Size, capacity)
 	}
 	if err := r.cfg.Store.CheckDispatch(); err != nil {
-		return job, "maintenance", joinErrors(err, r.cfg.Store.RevertUnsentDownloadSubmission(context.WithoutCancel(ctx), beforeSubmit))
+		return job, "maintenance", joinErrors(err, revertUnsent())
 	}
 	submitErr := r.cfg.Adapter.Submit(ctx, SubmitRequest{
 		Handle: handle, Payload: payload, PayloadKind: candidate.PayloadKind, PayloadSHA256: *attempt.PayloadSHA256,
@@ -756,7 +757,7 @@ func (r *Runner) advanceQueued(ctx context.Context, job registry.DownloadJob) (r
 		Tags: []string{"reelkeeper", fmt.Sprintf("job-%d", job.ID), *attempt.Tags},
 	})
 	if errors.Is(submitErr, bt.ErrCommandNotSent) {
-		if err := r.cfg.Store.RevertUnsentDownloadSubmission(context.WithoutCancel(ctx), beforeSubmit); err != nil {
+		if err := revertUnsent(); err != nil {
 			return job, "mark_submitted", err
 		}
 		return r.waitForStep(context.WithoutCancel(ctx), job, "file_selection_unavailable", registry.SubmissionReview)

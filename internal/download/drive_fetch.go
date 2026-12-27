@@ -122,7 +122,7 @@ func (r *Runner) advanceDelivery(ctx context.Context, j registry.DownloadJob) (r
 		return r.acceptDelivery(ctx, j, a, spec, step)
 	}
 	if spec.Remote != nil {
-		if step.State == registry.SubmissionUnknown && !r.remoteCheckDue(step) {
+		if step.State == registry.SubmissionUnknown && !r.canRecheck(&step.UpdatedAt, step.Checks) {
 			return r.waitRemoteCheck(ctx, j, step, phase+"_unknown")
 		}
 		if r.delivery.Client == nil {

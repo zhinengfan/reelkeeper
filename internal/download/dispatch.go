@@ -214,7 +214,7 @@ func (r *Runner) withRecovery(ctx context.Context, cfg rules.DownloadRules, acti
 		}})
 	}
 	for _, bound := range r.selectionRunners() {
-		hashes, err := r.cfg.Store.PendingSelections(ctx, bound.cfg.AdapterKind, bound.cfg.AdapterInstanceID)
+		hashes, err := r.cfg.Store.PendingSelections(ctx, bound.cfg.AdapterKind, bound.cfg.AdapterInstanceID, cfg.MaxAttempts)
 		if err != nil {
 			report.Errors = append(report.Errors, err.Error())
 			continue

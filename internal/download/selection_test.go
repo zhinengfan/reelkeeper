@@ -795,7 +795,7 @@ func TestRepeatCancelReportsPendingSelectionAfterCommit(t *testing.T) {
 	if err := cancel(); err != nil {
 		t.Fatal(err)
 	}
-	pending, err := f.st.PendingSelections(f.ctx, "bt", a.InstanceID())
+	pending, err := f.st.PendingSelections(f.ctx, "bt", a.InstanceID(), f.policy.DownloadConfig().MaxAttempts)
 	if err != nil || len(pending) != 0 {
 		t.Fatal(pending, err)
 	}
