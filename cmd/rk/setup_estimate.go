@@ -37,7 +37,7 @@ func (a *setupApplication) estimateTakeover(ctx context.Context, st *store.Store
 	if err != nil || !doc.SyncUserStateEnabled() || resolveSourcesPath(a.saves.global, a.saves.opts.sources) != filepath.Join(a.dir, rules.SourcesFile) {
 		return nil, "", store.ErrFavoriteUnavailable
 	}
-	enrollment, err := setup.Enrollment(config.Credentials{DataDir: a.dir}, doc.Automation.FavoriteRef)
+	enrollment, err := setup.EffectiveEnrollment(base, doc.Automation.FavoriteRef)
 	if err != nil || enrollment.Account != p.Account || !reflect.DeepEqual(enrollment.Policy, p.Policy) {
 		return nil, "", store.ErrFavoriteIdentity
 	}

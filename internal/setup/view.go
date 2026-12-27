@@ -48,9 +48,11 @@ func ReadView(base *rules.Snapshot) (View, error) {
 	d.SearchPermissions = &doc.SearchPermissions
 	v.LegacyBT = len(doc.BT)
 	vault := config.Credentials{DataDir: base.Dir}
-	if e, err := Enrollment(vault, doc.Automation.FavoriteRef); err == nil && e.Account.Valid() {
+	if e, err := Enrollment(vault, doc.Automation.FavoriteRef); err == nil && e.Account.Valid() && doc.SyncUserStateEnabled() {
 		d.Saving.Seasons = e.Policy.Seasons
 		d.Saving.FutureSeasons = e.Policy.FutureSeasons
+	} else {
+		d.Saving.Follow = false
 	}
 	field := func(prefix, key, scope, ref, env string) {
 		name := prefix + "." + key

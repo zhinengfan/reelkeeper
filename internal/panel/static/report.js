@@ -475,8 +475,22 @@ export function previewReport(box, draft, report, status) {
     const note = device?.driver === "fnos" ? "飞牛下载只支持交接已完成文件，不能自动接单。" : "";
     box.append(hint(note + "新默认值只影响新任务。请让 Agent 核对旧实例上尚未完成的任务。"));
   }
-  if (draft.saving?.follow) box.append(hint("跟随新增收藏不会接管原有收藏。请在应用并完成同步后单独确认接管。"));
-  if (draft.library && !draft.library.sync && status.draft.saving?.follow) box.append(element("p", "note", "停止同步将解除当前收藏跟随。"));
+  switch (report.follow_change) {
+    case "enable":
+      box.append(hint("首次同步只记录现有收藏。若要保存这些作品，请在同步后单独确认接管。"));
+      break;
+    case "reset":
+      box.append(element("p", "note", "授权范围已变。原有跟随计划将停止，现有收藏需要重新确认接管。已保存的正片会保留。"));
+      break;
+    case "check_account":
+      box.append(hint("应用时会核对账号。更换账号会停止原有跟随计划，新账号的现有收藏需要单独接管。"));
+      break;
+    case "disable":
+      if (status.draft.saving?.follow) box.append(element("p", "note", "将停止当前收藏跟随，保留已保存的正片。"));
+      break;
+    case "preference":
+      box.append(hint("新任务按新偏好选片。已有任务和收藏授权保持不变。"));
+  }
   if (draft.library && status.draft.library?.base && draft.library.base !== status.draft.library.base) {
     box.append(element("p", "note", "更换飞牛影视地址后，原地址的凭据将失效。请确认已为新地址授权。"));
   }

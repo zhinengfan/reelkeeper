@@ -51,7 +51,11 @@ func syncEnrollment(ctx context.Context, dir string, doc *config.Sources) error 
 	if _, err := os.Stat(path); errors.Is(err, os.ErrNotExist) && ref == setup.FollowDisabled {
 		return nil
 	}
-	e, err := setup.Enrollment(config.Credentials{DataDir: dir}, ref)
+	base, err := rules.ReadSnapshot(dir)
+	if err != nil {
+		return err
+	}
+	e, err := setup.EffectiveEnrollment(base, ref)
 	if err != nil {
 		return err
 	}

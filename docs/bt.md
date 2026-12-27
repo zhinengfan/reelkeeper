@@ -168,6 +168,8 @@ rk library save status --tmdb 123 --json
 
 面板管理的保存路由使用 `purpose: save`，区分单次 `manual`、手动计划 `intent` 和跟随 `follow_favorite`。`download.kinds` 列出允许渠道，`download.auto_grants` 限制自动授权。`preferred_quality` 是偏好，`min_quality` 是下限。旧 `target_quality` 仍可读取。影片实测尺寸和其他独立硬性要求仍需通过。
 
+只改偏好时，原有跟随计划会继续生效，新集和新收藏按新偏好选片。已经排队或下载中的任务保留原偏好。更换账号、改变授权季、最低画质或许可渠道时，面板会提示重新建立收藏基线。请检查已收藏的作品，按需重新接管。已保存的文件仍会保留。
+
 一次性运行 `rk auto --download` 会检查整个登记库并推进已授权任务。常驻服务使用[各阶段周期](configuration.md#定时任务)。不要同时用多个进程定时执行同一登记库。
 
 ## 升级已有视频

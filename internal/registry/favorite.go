@@ -1,6 +1,7 @@
 package registry
 
 import (
+	"reflect"
 	"slices"
 	"strings"
 )
@@ -20,8 +21,8 @@ func (a FavoriteAccount) Valid() bool {
 	return true
 }
 
-// FavoritePolicy is the consent given for this enrollment. Replacing the
-// policy starts a new baseline, even when the account stays the same.
+// FavoritePolicy binds consent to an account. Without a separate minimum,
+// the legacy target is also the hard floor.
 type FavoritePolicy struct {
 	Seasons       []int    `json:"seasons"`
 	FutureSeasons bool     `json:"future_seasons"`
@@ -29,6 +30,13 @@ type FavoritePolicy struct {
 	TargetQuality string   `json:"target_quality"`
 	MinQuality    string   `json:"min_quality"`
 	AllowPack     bool     `json:"allow_pack"`
+}
+
+func (p FavoritePolicy) SameScope(other FavoritePolicy) bool {
+	if p.MinQuality != "" {
+		p.TargetQuality = other.TargetQuality
+	}
+	return reflect.DeepEqual(p, other)
 }
 
 type FavoriteEnrollment struct {

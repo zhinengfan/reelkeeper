@@ -5,7 +5,6 @@ import (
 	"database/sql"
 	"encoding/json"
 	"errors"
-	"reflect"
 	"slices"
 	"strings"
 	"sync"
@@ -144,9 +143,19 @@ func (s *Store) EnableFavoriteFollow(ctx context.Context, e registry.FavoriteEnr
 		}
 		if old.Generation != 0 {
 			same := old.ServerID == e.Account.ServerID && old.SubjectID == e.Account.SubjectID
-			if same && reflect.DeepEqual(old.Policy, e.Policy) {
+			if same && old.Policy.SameScope(e.Policy) {
 				version = old.Version()
-				return nil
+				if old.Policy.TargetQuality == e.Policy.TargetQuality {
+					return nil
+				}
+				if _, err := tx.ExecContext(ctx, `UPDATE favorite_sync SET policy=? WHERE generation=?`, string(policy), old.Generation); err != nil {
+					return err
+				}
+				// Job snapshots and their grant revisions remain valid. Only future
+				// jobs pick up this preference, including new episodes of existing plans.
+				_, err = tx.ExecContext(ctx, `UPDATE local_save_intent SET target_quality=?,updated_at=unixepoch()
+WHERE favorite_generation=? AND mode='follow_favorite' AND state IN ('active','paused')`, e.Policy.TargetQuality, old.Generation)
+				return err
 			}
 			reason := "favorite_policy_changed"
 			if !same {

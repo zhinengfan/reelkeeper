@@ -24,6 +24,75 @@ func Enrollment(vault config.Credentials, ref string) (registry.FavoriteEnrollme
 	return e, nil
 }
 
+func EffectiveEnrollment(base *rules.Snapshot, ref string) (registry.FavoriteEnrollment, error) {
+	e, err := Enrollment(config.Credentials{DataDir: base.Dir}, ref)
+	if err != nil || !e.Account.Valid() || e.Policy.MinQuality == "" {
+		return e, err
+	}
+	s, err := ReadSaving(base.Files[rules.RulesFile])
+	if err == nil && s.Follow {
+		e.Policy.TargetQuality = s.Preferred
+	}
+	return e, err
+}
+
+func (s Saving) followPolicy() registry.FavoritePolicy {
+	seasons := slices.Clone(s.Seasons)
+	slices.Sort(seasons)
+	return registry.FavoritePolicy{
+		Seasons: seasons, FutureSeasons: s.FutureSeasons, Kinds: s.Kinds,
+		TargetQuality: s.Preferred, MinQuality: s.Minimum, AllowPack: s.Packs,
+	}
+}
+
+type FollowChange string
+
+const (
+	FollowEnable       FollowChange = "enable"
+	FollowStop         FollowChange = "disable"
+	FollowReset        FollowChange = "reset"
+	FollowCheckAccount FollowChange = "check_account"
+	FollowPreference   FollowChange = "preference"
+)
+
+func (c FollowChange) ChangesReference() bool {
+	return c == FollowEnable || c == FollowStop || c == FollowReset
+}
+
+func (p *Plan) FollowChange(base *rules.Snapshot, d Draft) (FollowChange, error) {
+	ref := p.Sources.Automation.FavoriteRef
+	stop := d.Library != nil && (d.Library.Revoke || !d.Library.Sync)
+	if stop && d.Saving != nil && d.Saving.Follow {
+		return "", ErrInvalid
+	}
+	if stop || d.Saving != nil && !d.Saving.Follow {
+		if ref != FollowDisabled {
+			return FollowStop, nil
+		}
+		return "", nil
+	}
+	if d.Saving == nil {
+		return "", nil
+	}
+	prior, err := EffectiveEnrollment(base, ref)
+	if err != nil || !prior.Account.Valid() {
+		return FollowEnable, nil
+	}
+	if !prior.Policy.SameScope(d.Saving.followPolicy()) {
+		return FollowReset, nil
+	}
+	if d.Library != nil {
+		before, err := config.ParseSources(base.Files[rules.SourcesFile])
+		if err != nil || before.FNTv.Base != p.Sources.FNTv.Base || before.FNTv.Credential != p.Sources.FNTv.Credential {
+			return FollowCheckAccount, nil
+		}
+	}
+	if prior.Policy.TargetQuality != d.Saving.Preferred {
+		return FollowPreference, nil
+	}
+	return "", nil
+}
+
 // BindFollow makes the verified subject and scope part of the same configuration
 // commit as the rules. Startup can replay that commit after an interrupted apply.
 func (p *Plan) BindFollow(base *rules.Snapshot, account registry.FavoriteAccount, saving Saving) error {
@@ -33,18 +102,13 @@ func (p *Plan) BindFollow(base *rules.Snapshot, account registry.FavoriteAccount
 		if !account.Valid() || saving.validate() != nil {
 			return ErrInvalid
 		}
-		seasons := slices.Clone(saving.Seasons)
-		slices.Sort(seasons)
-		enrollment := registry.FavoriteEnrollment{Account: account, Policy: registry.FavoritePolicy{
-			Seasons: seasons, FutureSeasons: saving.FutureSeasons, Kinds: saving.Kinds,
-			TargetQuality: saving.Preferred, MinQuality: saving.Minimum, AllowPack: saving.Packs,
-		}}
+		enrollment := registry.FavoriteEnrollment{Account: account, Policy: saving.followPolicy()}
+		if prior, err := Enrollment(p.Vault, old); err == nil && prior.Account == account && prior.Policy.SameScope(enrollment.Policy) {
+			return nil
+		}
 		raw, err := json.Marshal(enrollment)
 		if err != nil {
 			return err
-		}
-		if prior, err := p.Vault.Value(followScope, old, "enrollment", ""); err == nil && prior == string(raw) {
-			return nil
 		}
 		ref, err = p.Vault.Stage(followScope, map[string]string{"enrollment": string(raw)})
 		if err != nil {

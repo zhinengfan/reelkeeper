@@ -32,18 +32,19 @@ type setupApplication struct {
 }
 
 type setupReport struct {
-	DriveAuth       *driveAuthView `json:"drive_auth,omitempty"`
-	Revision        string         `json:"revision"`
-	RunningRevision string         `json:"running_revision"`
-	RestartRequired bool           `json:"restart_required"`
-	Reason          string         `json:"reason,omitempty"`
-	Applied         bool           `json:"applied,omitempty"`
-	Changes         []string       `json:"changes,omitempty"`
-	ChangedRules    []int          `json:"changed_rules,omitempty"`
-	ProtectedRules  []int          `json:"protected_rules,omitempty"`
-	Checks          []setupCheck   `json:"checks,omitempty"`
-	Stages          saveStatus     `json:"stages"`
-	Favorites       *followView    `json:"favorites,omitempty"`
+	FollowChange    setup.FollowChange `json:"follow_change,omitempty"`
+	DriveAuth       *driveAuthView     `json:"drive_auth,omitempty"`
+	Revision        string             `json:"revision"`
+	RunningRevision string             `json:"running_revision"`
+	RestartRequired bool               `json:"restart_required"`
+	Reason          string             `json:"reason,omitempty"`
+	Applied         bool               `json:"applied,omitempty"`
+	Changes         []string           `json:"changes,omitempty"`
+	ChangedRules    []int              `json:"changed_rules,omitempty"`
+	ProtectedRules  []int              `json:"protected_rules,omitempty"`
+	Checks          []setupCheck       `json:"checks,omitempty"`
+	Stages          saveStatus         `json:"stages"`
+	Favorites       *followView        `json:"favorites,omitempty"`
 }
 
 type setupStatus struct {
@@ -270,13 +271,28 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 		report.Reason = setupIssue(err)
 		return report, nil
 	}
+	report.ChangedRules, report.ProtectedRules = p.ChangedRules, p.ProtectedRules
+	report.Stages = saveIntervals(p.Sources, a.saves.opts)
+	report.FollowChange, err = p.FollowChange(base, d)
+	if err != nil {
+		report.Reason = setupIssue(err)
+		return report, nil
+	}
+	needsReview := op != "test" && len(p.ChangedRules) > 0 && !d.ConfirmRoutes
+	apply := op == "apply" && !needsReview
+	if apply {
+		if err = a.bindFollow(ctx, p, base, d, report.FollowChange); err != nil {
+			report.Reason = setupIssue(err)
+			return report, nil
+		}
+	}
 	for _, name := range rules.DocumentNames {
-		if raw, ok := p.Updates[name]; ok && !bytes.Equal(base.Files[name], raw) {
+		raw, ok := p.Updates[name]
+		plannedRef := !apply && name == rules.SourcesFile && report.FollowChange.ChangesReference()
+		if plannedRef || ok && !bytes.Equal(base.Files[name], raw) {
 			report.Changes = append(report.Changes, name)
 		}
 	}
-	report.ChangedRules, report.ProtectedRules = p.ChangedRules, p.ProtectedRules
-	report.Stages = saveIntervals(p.Sources, a.saves.opts)
 	if op == "test" {
 		report.Checks = storageChecks(ctx, a.dir, a.saves.opts, p.Sources, *d.Test)
 		report.Checks = append(report.Checks, connectionChecks(ctx, p, *d.Test)...)
@@ -289,15 +305,10 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 		}
 		return report, nil
 	}
-	if len(p.ChangedRules) > 0 && !d.ConfirmRoutes {
+	if needsReview {
 		report.Reason = "review_routes"
-		return report, nil
 	}
-	if op == "preview" {
-		return report, nil
-	}
-	if err = a.bindFollow(ctx, p, base, d); err != nil {
-		report.Reason = setupIssue(err)
+	if !apply {
 		return report, nil
 	}
 	for _, dev := range p.Sources.Drives {
@@ -331,6 +342,7 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 	}
 	updated.Checks = report.Checks
 	updated.Changes = report.Changes
+	updated.FollowChange = report.FollowChange
 	return updated, rec.Finish(updated)
 }
 
@@ -369,23 +381,16 @@ func (a *setupApplication) publish(ctx context.Context, base *rules.Snapshot, p 
 	return report, nil
 }
 
-func (a *setupApplication) bindFollow(ctx context.Context, p *setup.Plan, base *rules.Snapshot, d setup.Draft) error {
-	if d.Library != nil && (d.Library.Revoke || !d.Library.Sync) {
-		if d.Saving != nil && d.Saving.Follow {
-			return setup.ErrInvalid
-		}
+func (a *setupApplication) bindFollow(ctx context.Context, p *setup.Plan, base *rules.Snapshot, d setup.Draft, change setup.FollowChange) error {
+	switch change {
+	case setup.FollowStop:
 		return p.BindFollow(base, registry.FavoriteAccount{}, setup.Saving{})
-	}
-	if d.Saving == nil {
-		return nil
-	}
-	var account registry.FavoriteAccount
-	if d.Saving.Follow {
+	case setup.FollowEnable, setup.FollowReset, setup.FollowCheckAccount:
 		snap, err := readAccount(ctx, p)
 		if err != nil {
 			return err
 		}
-		account = snap.Account
+		return p.BindFollow(base, snap.Account, *d.Saving)
 	}
-	return p.BindFollow(base, account, *d.Saving)
+	return nil
 }
