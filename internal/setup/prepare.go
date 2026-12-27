@@ -30,8 +30,9 @@ func Prepare(base *rules.Snapshot, draft Draft, migrated *config.Services) (*Pla
 		return nil, err
 	}
 	p := &Plan{Updates: make(map[string][]byte), Vault: config.Credentials{DataDir: base.Dir}, retire: make(map[string]string)}
-	old, err := config.ParseSources(base.Files[rules.SourcesFile])
-	if err != nil {
+	// Allow repairing incomplete entries. The merged document must pass full validation below.
+	old := new(config.Sources)
+	if err := yaml.Unmarshal([]byte(config.ExpandEnv(string(base.Files[rules.SourcesFile]))), old); err != nil {
 		return nil, ErrInvalid
 	}
 	if len(old.BT) > 0 && (draft.MigrateBT || len(draft.Indexers)+len(draft.Downloaders) > 0 || draft.DefaultDownloaderID != "") {

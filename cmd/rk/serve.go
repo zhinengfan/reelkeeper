@@ -13,6 +13,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
@@ -21,7 +22,6 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/fntv"
 	"github.com/zhinengfan/reelkeeper/internal/lifecycle"
-
 	"github.com/zhinengfan/reelkeeper/internal/pipeline"
 	"github.com/zhinengfan/reelkeeper/internal/play"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
@@ -37,6 +37,7 @@ const defaultDataDir = "/var/lib/reelkeeper"
 
 // serveOptions holds the flags of "rk serve".
 type serveOptions struct {
+	panel   panelFlags
 	addr    string
 	sources string
 
@@ -81,6 +82,7 @@ func newServeCmd(global *globalOptions) *cobra.Command {
 		},
 	}
 
+	opts.panel.bind(cmd)
 	cmd.Flags().StringVar(&opts.addr, "addr", ":7570", "HTTP listen address")
 	cmd.Flags().StringVar(&opts.sources, "sources", "",
 		sourcesHelp)
@@ -100,14 +102,124 @@ func newServeCmd(global *globalOptions) *cobra.Command {
 	return cmd
 }
 
-// runServe starts the HTTP server and blocks until a signal arrives.
 func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) error {
-	if err := rules.RecoverDocuments(ctx, resolveDataDir(global)); err != nil {
+	dir := resolveDataDir(global)
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("serve: create configuration directory: %w", err)
+	}
+	if err := rules.RecoverDocuments(ctx, dir); err != nil {
 		return fmt.Errorf("serve: recover configuration: %w", err)
 	}
-	sites, siteList, playbackRules, err := loadPlaybackSetup(global, opts)
+	// Resolve titles lazily within each playback request budget.
+	playbackStore := newPlaybackRegistry(filepath.Join(dir, "registry.db"))
+	defer playbackStore.Close()
+
+	// Playback failures use the same event stream + webhook subscribers as the
+	// lifecycle. The sink opens the registry lazily, so `--auto-interval 0`
+	// playback keeps working without one; endpoint observations are persisted
+	// from a bounded background queue (see playback_events.go).
+	playEvents := newPlaybackEvents(playbackStore, playbackHooksPath(dir), log.Default())
+	defer playEvents.Close()
+	if playEvents.WebhookSubscribers() > 0 {
+		log.Printf("rk serve: loaded %d webhook subscriptions for play.failed and source.endpoint",
+			playEvents.WebhookSubscribers())
+	}
+	// The observer only enqueues (see playback_events.go); stop it before the
+	// sink drains so no new observation races the queue close.
+	stopHealthObserver := playEvents.StartHealthObserver()
+	defer stopHealthObserver()
+
+	saves := newSaveController(global, opts)
+	rt := &serveRuntime{saves: saves, store: playbackStore, events: playEvents}
+	if current, err := rules.ReadSnapshot(dir); err == nil {
+		rt.initialRevision = current.Revision()
+	}
+	initial, err := rt.prepare()
 	if err != nil {
 		return err
+	}
+	rt.initial = initial
+	rt.active.Store(initial)
+	saves.runtime = rt
+
+	shutdownCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	downloadDone := saves.start(shutdownCtx)
+	snapshotDone := startSnapshotLoop(shutdownCtx, dir)
+	defer func() {
+		stop()
+		waitDownloadLoop(downloadDone, 5*time.Second)
+		waitAutoLoop(snapshotDone, 5*time.Second)
+	}()
+	service, err := startPanel(saves)
+	if err != nil {
+		log.Printf("rk serve: local setup and agent control unavailable: %v", err)
+	} else {
+		defer service.Close()
+	}
+	httpServer := &http.Server{
+		Addr:              opts.addr,
+		Handler:           rt,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Printf("rk serve: listening on %s (%d CMS sites)", opts.addr, initial.sites)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return fmt.Errorf("serve on %s: %w", opts.addr, err)
+		}
+		return nil
+	case <-shutdownCtx.Done():
+		timeoutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(timeoutCtx); err != nil {
+			return fmt.Errorf("shutdown server: %w", err)
+		}
+		<-errCh
+		return nil
+	}
+}
+
+type serveGeneration struct {
+	handler  http.Handler
+	stack    *autoStack
+	sites    int
+	discover bool
+}
+
+type serveRuntime struct {
+	saves           *saveController
+	store           *playbackRegistry
+	events          *playbackEvents
+	initial         *serveGeneration
+	initialRevision string
+	active          atomic.Pointer[serveGeneration]
+}
+
+func (rt *serveRuntime) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	rt.active.Load().handler.ServeHTTP(w, req)
+}
+
+func (rt *serveRuntime) prepare() (*serveGeneration, error) {
+	saves := rt.saves
+	global, opts := saves.global, saves.opts
+	newInstall := false
+	sites, siteList, playbackRules, err := loadPlaybackSetup(global, opts)
+	if err != nil {
+		if !missingInitialSources(global, opts) {
+			return nil, err
+		}
+		newInstall = true
+		playbackRules = config.PlaybackRules{}.WithDefaults()
 	}
 	serveURL := resolveServeURL(opts.autoServeURL, playbackRules)
 	if serveURL.Source == "--serve-url" {
@@ -127,36 +239,17 @@ func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) er
 		selectionRules = nil
 	}
 
-	// Resolve titles lazily within each playback request budget.
-	playbackStore := newPlaybackRegistry(filepath.Join(resolveDataDir(global), "registry.db"))
-	defer playbackStore.Close()
-
-	// Playback failures use the same event stream + webhook subscribers as the
-	// lifecycle. The sink opens the registry lazily, so `--auto-interval 0`
-	// playback keeps working without one; endpoint observations are persisted
-	// from a bounded background queue (see playback_events.go).
-	playEvents := newPlaybackEvents(playbackStore, playbackHooksPath(resolveDataDir(global)), log.Default())
-	defer playEvents.Close()
-	if playEvents.WebhookSubscribers() > 0 {
-		log.Printf("rk serve: loaded %d webhook subscriptions for play.failed and source.endpoint",
-			playEvents.WebhookSubscribers())
-	}
-	// The observer only enqueues (see playback_events.go); stop it before the
-	// sink drains so no new observation races the queue close.
-	stopHealthObserver := playEvents.StartHealthObserver()
-	defer stopHealthObserver()
-
 	playServer := play.NewServer(func(site string) (cms.Config, bool) {
 		cfg, ok := sites[site]
 		return cfg, ok
 	})
 	playServer.Sites = siteList
-	playServer.LookupTitle = playbackStore.LookupTitle
+	playServer.LookupTitle = rt.store.LookupTitle
 	// The stable entry's persisted broadcast date (registry read only).
-	playServer.EpisodeAirDate = playbackStore.EpisodeAirDate
+	playServer.EpisodeAirDate = rt.store.EpisodeAirDate
 	// One bounded async sink for play.failed on both entries (SQLite event
 	// plus webhook), so a request never waits on a slow registry/webhook write.
-	playServer.Events = playEvents
+	playServer.Events = rt.events
 	playServer.Selection = selectionRules
 	playServer.SelectionError = selectionErr
 	playServer.Playback = playbackRules
@@ -165,24 +258,9 @@ func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) er
 		playbackRules.MaxCandidates, playbackRules.SampleBytes/1024,
 		playbackRules.EffectiveCacheTTL(), playbackRules.EffectiveFailureTTL())
 
-	shutdownCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	// The automation timer. --auto-interval 0 starts nothing at
-	// all: no timer, no registry handle, no event bus — the previous HTTP-only
-	// behaviour, unchanged.
-	var (
-		stack    *autoStack
-		loopDone <-chan struct{}
-		// autoDegraded is non-empty when the timer could not start because
-		// registry.db cannot be opened. Playback keeps working in that state
-		// — /hls and /seg.ts read sources.yaml + CMS and never touch
-		// the registry, so taking them down would turn a queue problem into a
-		// black TV screen.
-		autoDegraded string
-	)
-	saves := newSaveController(global, opts)
-	if opts.autoInterval > 0 {
+	var stack *autoStack
+	var autoDegraded string
+	if opts.autoInterval > 0 && !newInstall {
 		if rejection := serveURL.rejection("serve"); rejection != "" {
 			log.Printf("warn: %s. Auto rounds cannot write episodes.", rejection)
 		}
@@ -211,14 +289,17 @@ func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) er
 				log.Printf("rk serve: /health available. /hls returns 503 while the registry is unavailable." +
 					"hint: restart with a compatible registry to resume auto rounds")
 			} else {
-				return fmt.Errorf("serve: start auto/download timer: %w", err)
+				return nil, fmt.Errorf("serve: start auto/download timer: %w", err)
 			}
 		}
 	}
-	if stack != nil {
-		defer stack.Close()
+	gen := &serveGeneration{handler: playServer.Handler(), stack: stack, sites: len(sites)}
+	if autoDegraded != "" {
+		gen.handler = withHealthDegradation(gen.handler, autoDegraded)
 	}
-	if opts.autoInterval > 0 && stack == nil {
+	if newInstall {
+		log.Print("rk serve: run rk panel open in the local administrator terminal to configure this installation")
+	} else if opts.autoInterval > 0 && stack == nil {
 		log.Printf("rk serve: auto timer off (registry unavailable; HTTP listener still on)")
 	} else if opts.autoInterval > 0 {
 		stack.syncController = saves
@@ -230,11 +311,7 @@ func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) er
 		// silently discovery-less. Without the section nothing changes: the flag is
 		// the only switch, exactly as before.
 		discoverEnabled := opts.autoDiscover || stack.discoverConfigured()
-		loopDone = startAutoLoop(shutdownCtx, stack, opts.autoInterval, pipeline.Options{
-			Discover:     discoverEnabled,
-			MatchLimit:   20,
-			AdvanceLimit: 50,
-		})
+		gen.discover = discoverEnabled
 		log.Printf("rk serve: auto timer on, every %s (discover=%t)", opts.autoInterval, discoverEnabled)
 		// Say *why* discovery is on: "the config asked for it" and "the operator
 		// passed the flag" are very different signals during an incident.
@@ -255,54 +332,59 @@ func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) er
 		log.Printf("rk serve: auto timer off (--auto-interval 0)")
 	}
 
-	downloadDone := saves.start(shutdownCtx)
-	snapshotDone := startSnapshotLoop(shutdownCtx, resolveDataDir(global))
-	defer func() { stop(); waitAutoLoop(snapshotDone, 5*time.Second) }()
-	// The normal path is wrapped by nothing: /health keeps answering the exact
-	// bytes it always did. Only the degraded startup appends the marker.
-	rootHandler := playServer.Handler()
-	if autoDegraded != "" {
-		rootHandler = withHealthDegradation(rootHandler, autoDegraded)
-	}
-	httpServer := &http.Server{
-		Addr:              opts.addr,
-		Handler:           rootHandler,
-		ReadHeaderTimeout: 10 * time.Second,
-	}
+	return gen, nil
+}
 
-	errCh := make(chan error, 1)
-	go func() {
-		log.Printf("rk serve: listening on %s (%d CMS sites)", opts.addr, len(sites))
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-			return
-		}
-		errCh <- nil
-	}()
+func missingInitialSources(global *globalOptions, opts *serveOptions) bool {
+	path := resolveSourcesPath(global, opts.sources)
+	if opts.sources != "" || path != filepath.Join(resolveDataDir(global), rules.SourcesFile) {
+		return false
+	}
+	_, err := os.Stat(path)
+	return errors.Is(err, os.ErrNotExist)
+}
 
-	select {
-	case err := <-errCh:
-		stop()
-		// The HTTP listener failed on its own: still stop both timers before
-		// stack.Close() runs, so no tick can touch a closed registry.
-		waitAutoLoop(loopDone, 5*time.Second)
-		waitDownloadLoop(downloadDone, 5*time.Second)
+func (rt *serveRuntime) releaseInitial() {
+	if rt.initial != nil {
+		rt.initial.stack.Close()
+		rt.initial = nil
+	}
+}
+
+func (rt *serveRuntime) activate(ctx context.Context, revision string) (func(), error) {
+	if rt.initial != nil && rt.initialRevision != revision {
+		rt.releaseInitial()
+	}
+	gen := rt.initial
+	rt.initial = nil
+	if gen == nil {
+		var err error
+		gen, err = rt.prepare()
 		if err != nil {
-			return fmt.Errorf("serve on %s: %w", opts.addr, err)
+			if ctx.Err() == nil {
+				// Never use removed credentials for new playback requests after a failed reload.
+				unavailable := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					http.Error(w, "configuration unavailable", http.StatusServiceUnavailable)
+				})
+				rt.active.Store(&serveGeneration{handler: withHealthDegradation(unavailable, "configuration_reload_failed")})
+			}
+			return nil, err
 		}
-		return nil
-	case <-shutdownCtx.Done():
-		stop()
-		timeoutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := httpServer.Shutdown(timeoutCtx); err != nil {
-			return fmt.Errorf("shutdown server: %w", err)
-		}
-		<-errCh
-		waitAutoLoop(loopDone, 5*time.Second)
-		waitDownloadLoop(downloadDone, 5*time.Second)
-		return nil
 	}
+	if ctx.Err() != nil {
+		gen.stack.Close()
+		return nil, ctx.Err()
+	}
+	rt.active.Store(gen)
+	done := startAutoLoop(ctx, gen.stack, rt.saves.opts.autoInterval, pipeline.Options{
+		Discover: gen.discover, MatchLimit: 20, AdvanceLimit: 50,
+	})
+	return func() {
+		if done != nil {
+			<-done
+		}
+		gen.stack.Close()
+	}, nil
 }
 
 // probeRegistryOpen answers the one question that decides between degradation

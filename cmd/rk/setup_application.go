@@ -10,6 +10,8 @@ import (
 	"sync"
 	"time"
 
+	"gopkg.in/yaml.v3"
+
 	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/fntv"
 	"github.com/zhinengfan/reelkeeper/internal/health"
@@ -61,26 +63,45 @@ func newSetupApplication(c *saveController) (*setupApplication, error) {
 }
 
 func (a *setupApplication) report(base *rules.Snapshot) setupReport {
-	r := setupReport{Revision: base.Revision(), RunningRevision: a.saves.runningRevision(), Stages: a.saves.snapshot()}
-	if r.RunningRevision == "" {
+	r := setupReport{Revision: base.Revision()}
+	a.saves.mu.Lock()
+	r.RunningRevision, r.Stages = a.saves.revision, a.saves.status
+	a.saves.mu.Unlock()
+	if r.RunningRevision == "" && !r.Stages.ReloadFailed {
 		r.RunningRevision = a.startup.Revision()
 	}
 	if filepath.Clean(resolveSourcesPath(a.saves.global, a.saves.opts.sources)) != filepath.Join(a.dir, rules.SourcesFile) {
 		r.Reason = "external_sources"
 	}
-	before, err1 := config.ParseSources(a.startup.Files[rules.SourcesFile])
-	now, err2 := config.ParseSources(base.Files[rules.SourcesFile])
-	if err1 != nil || err2 != nil || !reflect.DeepEqual(before.CMS, now.CMS) || !reflect.DeepEqual(before.Playback, now.Playback) ||
-		!reflect.DeepEqual(before.Discover, now.Discover) || before.FNTv.MediaRoot != now.FNTv.MediaRoot && (len(before.CMS) > 0 || len(now.CMS) > 0) ||
-		before.TMDBCredential != now.TMDBCredential && len(now.CMS) > 0 {
-		r.RestartRequired = true
-	}
-	for _, name := range rules.DocumentNames {
-		if name != rules.RulesFile && name != rules.SourcesFile && len(a.startup.Files[name]) > 0 && !bytes.Equal(a.startup.Files[name], base.Files[name]) {
-			r.RestartRequired = true
-		}
+	r.RestartRequired = subscriptionsChanged(a.startup.Files[rules.HooksFile], base.Files[rules.HooksFile])
+	return r
+}
+
+func (a *setupApplication) statusReport(base *rules.Snapshot) setupReport {
+	r := a.report(base)
+	if r.Reason == "" && r.Stages.ReloadFailed {
+		r.Reason = "configuration_reload_failed"
 	}
 	return r
+}
+
+func subscriptionsChanged(before, after []byte) bool {
+	if bytes.Equal(before, after) {
+		return false
+	}
+	var a, b config.Hooks
+	if yaml.Unmarshal(before, &a) != nil || yaml.Unmarshal(after, &b) != nil {
+		return true
+	}
+	for _, hooks := range []*config.HookSet{&a.Subscriptions, &b.Subscriptions} {
+		if len(hooks.OnAvailable) == 0 {
+			hooks.OnAvailable = nil
+		}
+		if len(hooks.OnWatching) == 0 {
+			hooks.OnWatching = nil
+		}
+	}
+	return !reflect.DeepEqual(a, b)
 }
 
 func (a *setupApplication) AdminStatus(ctx context.Context) (any, error) {
@@ -92,7 +113,7 @@ func (a *setupApplication) AdminStatus(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	status := setupStatus{SearchSources: pan.BuiltinSources(), View: v, setupReport: a.report(base)}
+	status := setupStatus{SearchSources: pan.BuiltinSources(), View: v, setupReport: a.statusReport(base)}
 	status.Favorites = a.favoriteStatus(ctx)
 	status.BusinessHealth = readBusinessHealth(ctx, a.dir, time.Now())
 	return status, nil

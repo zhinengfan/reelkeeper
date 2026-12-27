@@ -19,7 +19,7 @@ func (a *setupApplication) agentReport(base *rules.Snapshot) (panel.AgentReport,
 	if err != nil {
 		return panel.AgentReport{}, err
 	}
-	s := a.report(base)
+	s := a.statusReport(base)
 	return panel.AgentReport{
 		Revision: s.Revision, RunningRevision: s.RunningRevision,
 		DefaultDownloaderID: view.Draft.DefaultDownloaderID, Downloaders: view.Verified,

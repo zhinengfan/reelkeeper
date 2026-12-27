@@ -26,10 +26,11 @@ type stageStatus struct {
 	Count    int           `json:"count"`
 }
 type saveStatus struct {
-	Sync       stageStatus `json:"sync"`
-	Plan       stageStatus `json:"plan"`
-	Download   stageStatus `json:"download"`
-	Configured bool        `json:"configured"`
+	Sync         stageStatus `json:"sync"`
+	Plan         stageStatus `json:"plan"`
+	Download     stageStatus `json:"download"`
+	Configured   bool        `json:"configured"`
+	ReloadFailed bool        `json:"reload_failed,omitempty"`
 }
 
 func (s *stageStatus) block(reason string) {
@@ -77,6 +78,7 @@ func saveIntervals(doc *config.Sources, opts *serveOptions) saveStatus {
 }
 
 type saveController struct {
+	runtime   *serveRuntime
 	opts      *serveOptions
 	global    *globalOptions
 	reports   saveReports
@@ -162,6 +164,9 @@ func (c *saveController) start(ctx context.Context) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		if c.runtime != nil {
+			defer c.runtime.releaseInitial()
+		}
 		for ctx.Err() == nil {
 			c.switching.Lock()
 			child, cancel := context.WithCancel(ctx)
@@ -184,6 +189,16 @@ func (c *saveController) start(ctx context.Context) <-chan struct{} {
 					c.reloadConfig()
 				}
 			}
+			var finish func()
+			if c.runtime != nil && child.Err() == nil {
+				var err error
+				finish, err = c.runtime.activate(child, rev)
+				if err != nil && child.Err() == nil {
+					log.Print("rk serve: cannot apply playback and maintenance configuration")
+					cycle.status.ReloadFailed = true
+					rev = ""
+				}
+			}
 			c.activeMu.Lock()
 			if cycle.stack != nil {
 				c.active = cycle.stack.store
@@ -193,6 +208,10 @@ func (c *saveController) start(ctx context.Context) <-chan struct{} {
 			c.status, c.revision = cycle.status, rev
 			c.mu.Unlock()
 			cycle.run(child, c.check, c.publish)
+			if finish != nil {
+				<-child.Done()
+				finish()
+			}
 			c.activeMu.Lock()
 			c.active = nil
 			cycle.stack.Close()
@@ -235,6 +254,9 @@ func (c *saveController) build() *saveCycle {
 			}
 		}
 		log.Printf("rk serve: save scheduler unavailable (%s)", reason)
+		return cycle
+	}
+	if err != nil && missingInitialSources(c.global, opts) {
 		return cycle
 	}
 	if err != nil || doc.Services.Validate() != nil {

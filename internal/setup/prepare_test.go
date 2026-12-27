@@ -237,3 +237,19 @@ func TestLibraryScanRequiresExplicitTarget(t *testing.T) {
 		t.Fatal("scan survived credential revocation", err)
 	}
 }
+
+func TestIncompleteSetupRequiresValidCorrection(t *testing.T) {
+	base := emptyConfig(t)
+	base.Files[rules.SourcesFile] = []byte("cms:\n  - key: unfinished\n")
+	if _, err := Prepare(base, Draft{MediaRoot: t.TempDir()}, nil); !errors.Is(err, ErrInvalid) {
+		t.Fatal("published a partial correction", err)
+	}
+	p, err := Prepare(base, Draft{CMS: []CMS{{ID: "unfinished", Name: "Local", URL: "https://media.invalid/api/"}}}, nil)
+	if err != nil || len(p.Sources.CMS) != 1 || !p.Sources.CMS[0].Alive {
+		t.Fatal("failed to repair incomplete site", err)
+	}
+	base.Files[rules.SourcesFile] = []byte("cms: [")
+	if _, err := Prepare(base, Draft{}, nil); err == nil {
+		t.Fatal("malformed document accepted")
+	}
+}
