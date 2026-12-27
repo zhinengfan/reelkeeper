@@ -15,6 +15,7 @@ GOTOOLCHAIN=go1.25.11 go -C tools/pansou test -mod=readonly -count=1 ./...
 bash scripts/build-pansearch.sh -test
 bash scripts/build-pansearch.sh -fixture "$work/check"
 CGO_ENABLED=0 go test -mod=readonly -tags panload -trimpath -c -o "$work/check/playback" ./internal/source/pan
+CGO_ENABLED=0 go test -mod=readonly -tags ffmpeg -trimpath -c -o "$work/check/media" ./internal/download
 
 docker build --target runtime -t "$name:base" .
 docker build -t "$name:full" .
@@ -34,6 +35,9 @@ docker run "${limits[@]}" --entrypoint sh "$name:full" -ec '
 '
 RK_TEST_SETUP_IMAGE="$name:full" go test -mod=readonly -v -count=1 ./scripts -run '^TestContainerSetup$'
 chmod 755 "$work/check"
+docker run "${limits[@]}" -e GOMAXPROCS=2 -v "$work/check:/check:ro" \
+  --entrypoint /check/media "$name:full" -test.timeout=120s -test.v \
+  -test.run '^TestFFmpegDriveHandoff$'
 docker run "${limits[@]}" -e GOMAXPROCS=2 -v "$work/check:/check:ro" \
   --entrypoint /check/playback "$name:full" -test.timeout=120s -test.v \
   -test.run '^TestPlaybackDuringPanSearch$' -pan-fixture /check/rk-pansearch-fixture
