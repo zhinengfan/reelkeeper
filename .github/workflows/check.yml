@@ -30,7 +30,7 @@ jobs:
           test "$(git show -s --format=%P HEAD)" = "$BASE_SHA $HEAD_SHA"
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.22.x'
+          go-version: '1.25.11'
       - run: bash scripts/check.sh
       - name: Verify concurrent snapshot rotation at the storage limit
         run: go test -mod=readonly -tags integration -count=1 -v ./internal/store -run '^TestSnapshotLargeRotation$'
@@ -59,7 +59,7 @@ jobs:
         run: test "$(git show -s --format=%P HEAD)" = "$BASE_SHA $HEAD_SHA"
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.22.x'
+          go-version: '1.25.11'
           cache-dependency-path: |
             go.sum
             tools/pansou/go.sum

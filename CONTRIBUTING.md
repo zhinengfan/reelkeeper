@@ -24,7 +24,7 @@ bash scripts/check-secrets.sh
 
 ## 验证改动
 
-在干净的源码目录使用 Go 1.22 或更高版本、Bash 和 Make。运行竞态测试需要支持 Go 竞态检测的环境和 C 编译器。将个人配置和测试数据放在仓库外。
+在干净的源码目录使用 Go 1.25 或更高版本、Bash 和 Make。CI 和镜像构建固定使用 Go 1.25.11。运行竞态测试需要支持 Go 竞态检测的环境和 C 编译器。将个人配置和测试数据放在仓库外。
 
 ```bash
 go build -o ./rk ./cmd/rk

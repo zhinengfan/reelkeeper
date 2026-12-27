@@ -30,13 +30,13 @@ func TestModuleContract(t *testing.T) {
 	if err := json.Unmarshal(data, &mod); err != nil {
 		t.Fatal(err)
 	}
-	if mod.Go != "1.22" || len(mod.Replace) > 0 {
-		t.Errorf("expected Go 1.22 and no module replacements")
+	if mod.Go != "1.25.0" || len(mod.Replace) > 0 {
+		t.Errorf("expected Go 1.25.0 and no module replacements")
 	}
 	pinned := map[string]string{
-		"modernc.org/sqlite": "v1.34.5",
-		"golang.org/x/sys":   "v0.22.0",
-		"modernc.org/libc":   "v1.55.3",
+		"modernc.org/sqlite": "v1.59.0",
+		"golang.org/x/sys":   "v0.47.0",
+		"modernc.org/libc":   "v1.75.7",
 	}
 	for _, r := range mod.Require {
 		if r.Indirect {

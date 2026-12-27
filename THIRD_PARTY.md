@@ -4,7 +4,7 @@ ReelKeeper 的 [MIT 许可证](LICENSE)只适用于项目自身的代码。这�
 
 ## 编译 rk 用到的模块
 
-下表合并了 Linux、macOS、Windows 上 `amd64` 架构、`CGO_ENABLED=0` 的依赖。具体版本见 `go.mod`。许可证以对应版本的文件为准。
+下表汇总了 Linux 和 macOS 的 `amd64`、`arm64` 以及 Windows 的 `amd64` 构建依赖，均使用 `CGO_ENABLED=0`。具体版本见 `go.mod`。许可证以对应版本的文件为准。
 
 | 许可 | 模块 |
 | --- | --- |
@@ -14,7 +14,7 @@ ReelKeeper 的 [MIT 许可证](LICENSE)只适用于项目自身的代码。这�
 | MIT 和 Apache-2.0，按文件区分 | `gopkg.in/yaml.v3`，另见模块中的 `NOTICE` |
 | BSD-3-Clause，另有随附声明 | `modernc.org/libc`、`modernc.org/memory`、`modernc.org/sqlite` |
 
-`libc` 含 Go、musl 和 netdb 代码，另见 `LICENSE-GO`、`COPYRIGHT-MUSL` 和 `honnef.co/go/netdb/LICENSE`。`memory` 另有 `LICENSE-GO` 和 `LICENSE-MMAP-GO`。`sqlite` 模块的许可与 SQLite 引擎的公有领域声明不同，见 `SQLITE-LICENSE`。
+`libc` 的第三方声明见 `LICENSE-3RD-PARTY.md`。`memory` 另有 `LICENSE-GO` 和 `LICENSE-MMAP-GO`。`sqlite` 模块附带 SQLite 引擎的公有领域声明 `LICENSE-SQLITE` 和扩展的 MIT 许可证 `LICENSE-SQLITE_VEC`。
 
 ## 内置搜索程序 rk-pansearch
 

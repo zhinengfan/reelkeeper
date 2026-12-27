@@ -1,7 +1,8 @@
 # syntax=docker/dockerfile:1
 
 # Use docker-compose.example.yaml for a new installation.
-FROM golang:1.22-alpine AS build
+ARG GO_VERSION=1.25.11
+FROM golang:${GO_VERSION}-alpine AS build
 WORKDIR /src
 COPY go.mod go.sum ./
 RUN go mod download
@@ -10,7 +11,7 @@ ARG VERSION
 ARG COMMIT
 RUN CGO_ENABLED=0 GOOS=linux go build -trimpath -ldflags="-s -w -X 'main.buildVersion=${VERSION}' -X 'main.buildCommit=${COMMIT}'" -o /out/rk ./cmd/rk
 
-FROM --platform=$BUILDPLATFORM golang:1.25.11-alpine AS pansearch
+FROM --platform=$BUILDPLATFORM golang:${GO_VERSION}-alpine AS pansearch
 WORKDIR /src
 COPY go.mod go.sum LICENSE THIRD_PARTY.md ./
 COPY internal/source/pan/panwire/ internal/source/pan/panwire/
