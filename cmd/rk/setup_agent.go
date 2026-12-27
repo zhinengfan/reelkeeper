@@ -5,6 +5,7 @@ import (
 	"errors"
 	"path/filepath"
 	"slices"
+	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/panel"
@@ -26,12 +27,17 @@ func (a *setupApplication) agentReport(base *rules.Snapshot) (panel.AgentReport,
 	}, nil
 }
 
-func (a *setupApplication) AgentStatus(context.Context) (panel.AgentReport, error) {
+func (a *setupApplication) AgentStatus(ctx context.Context) (panel.AgentReport, error) {
 	base, err := rules.ReadSnapshot(a.dir)
 	if err != nil {
 		return panel.AgentReport{}, err
 	}
-	return a.agentReport(base)
+	report, err := a.agentReport(base)
+	if err == nil {
+		status := readBusinessHealth(ctx, a.dir, time.Now())
+		report.BusinessHealth = &status
+	}
+	return report, err
 }
 
 func (a *setupApplication) AgentPreview(ctx context.Context, c panel.Change[panel.AgentDraft]) (panel.AgentReport, error) {

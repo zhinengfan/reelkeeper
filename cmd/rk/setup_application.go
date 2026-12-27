@@ -12,6 +12,7 @@ import (
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/fntv"
+	"github.com/zhinengfan/reelkeeper/internal/health"
 	"github.com/zhinengfan/reelkeeper/internal/panel"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
@@ -44,7 +45,8 @@ type setupReport struct {
 }
 
 type setupStatus struct {
-	SearchSources []pan.BuiltinSource `json:"search_sources"`
+	BusinessHealth health.Report       `json:"business_health"`
+	SearchSources  []pan.BuiltinSource `json:"search_sources"`
 	setup.View
 	setupReport
 }
@@ -92,6 +94,7 @@ func (a *setupApplication) AdminStatus(ctx context.Context) (any, error) {
 	}
 	status := setupStatus{SearchSources: pan.BuiltinSources(), View: v, setupReport: a.report(base)}
 	status.Favorites = a.favoriteStatus(ctx)
+	status.BusinessHealth = readBusinessHealth(ctx, a.dir, time.Now())
 	return status, nil
 }
 

@@ -27,6 +27,7 @@ var errNoBTSource = errors.New("no download device or drive configured")
 // The registry handle and rules document are owned by the caller so a stack
 // never opens a second connection to the same database.
 type downloadWiringDeps struct {
+	Health      *roundHealth
 	Policy      *rules.Engine
 	Store       *store.Store
 	DataDir     string
@@ -151,12 +152,13 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 	}
 	for _, d := range drives {
 		if d.Official && d.Client != nil {
-			cfg.SearchShares = driveSearch(dataDir, sourcesPath, sources, timeout)
+			cfg.SearchShares = driveSearch(dataDir, sourcesPath, sources, timeout, deps.Health)
 			break
 		}
 	}
 	if len(indexes) > 0 {
 		cfg.Indexer = indexes
+		cfg.ObserveIndex = deps.Health.index
 	}
 	runner, err := download.New(cfg)
 	if err != nil {

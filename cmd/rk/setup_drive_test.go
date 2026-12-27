@@ -185,7 +185,7 @@ func TestDriveSearchOnlyReturnsAcceptedShares(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	search := driveSearch(env.dir, env.sources, doc, time.Second)
+	search := driveSearch(env.dir, env.sources, doc, time.Second, nil)
 	hits, partial, err := search(context.Background(), "黑暗荣耀")
 	if err != nil || partial || len(hits) != 3 || hits[0].Provider != "quark" {
 		t.Fatal(len(hits), partial, err)

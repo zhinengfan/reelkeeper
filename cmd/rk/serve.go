@@ -256,6 +256,8 @@ func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) er
 	}
 
 	downloadDone := saves.start(shutdownCtx)
+	snapshotDone := startSnapshotLoop(shutdownCtx, resolveDataDir(global))
+	defer func() { stop(); waitAutoLoop(snapshotDone, 5*time.Second) }()
 	// The normal path is wrapped by nothing: /health keeps answering the exact
 	// bytes it always did. Only the degraded startup appends the marker.
 	rootHandler := playServer.Handler()
@@ -429,6 +431,9 @@ func runAutoRound(ctx context.Context, stack *autoStack, opts pipeline.Options) 
 	}
 
 	report, err := stack.Run(ctx, opts)
+	if ctx.Err() == nil {
+		stack.syncController.recordMaintenance(report, err)
+	}
 	if err != nil {
 		log.Printf("rk serve: auto round failed: %v", err)
 		return

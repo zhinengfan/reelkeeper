@@ -55,6 +55,9 @@ func (r *Runner) findSources(ctx context.Context, needs []searchNeed, titles []s
 	defer cancel()
 	candidates, err := r.cfg.Indexer.Search(ctx, SearchQuery{Titles: titles, Attempt: job.AttemptNo, MediaType: job.MediaType, Season: *job.Season, Episode: *job.Episode, TargetQuality: job.TargetQuality, BySeason: first.packs() || len(needs) > 1,
 		Receipt: func(id string, result bt.SearchResult) {
+			if r.cfg.ObserveIndex != nil {
+				r.cfg.ObserveIndex(id, result)
+			}
 			if result.Status == bt.SearchFailed || result.Status == bt.SearchPartial {
 				round.Partial = true
 			}

@@ -11,6 +11,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zhinengfan/reelkeeper/internal/health"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 	"golang.org/x/sys/unix"
@@ -200,8 +201,8 @@ func TestSnapshotMissingRegistryStatus(t *testing.T) {
 	s.run(context.Background(), time.Now)
 	out, _, err := runRoot(t, "status", "--config", dir, "--json")
 	var r struct {
-		OK     bool           `json:"ok"`
-		Health businessHealth `json:"business_health"`
+		OK     bool          `json:"ok"`
+		Health health.Report `json:"business_health"`
 	}
 	if err == nil || json.Unmarshal([]byte(out), &r) != nil || r.OK || !r.Health.Snapshot.Missing ||
 		r.Health.Snapshot.State != "failed" || r.Health.Snapshot.Reason != "registry_missing" {

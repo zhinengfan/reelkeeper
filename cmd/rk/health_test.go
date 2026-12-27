@@ -13,8 +13,12 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/events"
+	"github.com/zhinengfan/reelkeeper/internal/health"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/source/bt"
+	"github.com/zhinengfan/reelkeeper/internal/source/pan"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
@@ -27,7 +31,7 @@ func healthFixture(t *testing.T) (string, *store.Store) {
 	return dir, openQueueCLIStore(t, dir)
 }
 
-func cliHealth(t *testing.T, dir string) businessHealth {
+func cliHealth(t *testing.T, dir string) health.Report {
 	t.Helper()
 	out, _, err := runRoot(t, "status", "--config", dir, "--json")
 	if err != nil {
@@ -47,7 +51,7 @@ func TestBusinessHealthIdleAndStale(t *testing.T) {
 		t.Fatal(err)
 	}
 	now := time.Now().Truncate(time.Second)
-	s := healthSample{Stage: "sync", Account: "viewer", State: "idle", Complete: true, Interval: time.Minute}
+	s := health.Sample{Stage: "sync", Account: "viewer", State: "idle", Complete: true, Interval: time.Minute}
 	if err := recordBusinessHealth(dir, now, s); err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +89,7 @@ func TestBusinessHealthFailuresAndRecovery(t *testing.T) {
 	ctx := context.Background()
 	dir, _ := healthFixture(t)
 	base := time.Now().Truncate(time.Second).Add(-5 * time.Minute)
-	a := healthSample{Stage: "search", Source: "index", Account: "one", State: "ok", Complete: true, Interval: time.Minute}
+	a := health.Sample{Stage: "search", Source: "index", Account: "one", State: "ok", Complete: true, Interval: time.Minute}
 	b := a
 	b.Account = "two"
 	if err := recordBusinessHealth(dir, base, a, b); err != nil {
@@ -103,7 +107,7 @@ func TestBusinessHealthFailuresAndRecovery(t *testing.T) {
 	if cli.State != "degraded" || len(cli.Stages) != 2 || !reflect.DeepEqual(cli.Stages, panel.Stages) {
 		t.Fatal(cli, panel)
 	}
-	idx := slices.IndexFunc(cli.Stages, func(s stageHealth) bool { return s.Account == "one" })
+	idx := slices.IndexFunc(cli.Stages, func(s health.Stage) bool { return s.Account == "one" })
 	if idx < 0 || cli.Stages[1-idx].ConsecutiveFailures != 0 {
 		t.Fatal("one failing account affected its peer", cli.Stages)
 	}
@@ -136,7 +140,7 @@ func TestBusinessHealthConcurrentWriters(t *testing.T) {
 	results := make(chan error, 4)
 	for _, name := range []string{"sync", "plan", "download"} {
 		go func(stage string) {
-			results <- recordBusinessHealth(dir, time.Now(), healthSample{
+			results <- recordBusinessHealth(dir, time.Now(), health.Sample{
 				Stage: stage, State: "ok", Complete: true, Interval: time.Minute,
 			})
 		}(name)
@@ -214,7 +218,7 @@ func TestBusinessHealthPrivateAndReadOnly(t *testing.T) {
 	if _, err := os.Stat(root); !os.IsNotExist(err) {
 		t.Fatal("status created a health directory", err)
 	}
-	s := healthSample{Stage: "search", State: "failed", Reason: "https://fake.example/item?value=private"}
+	s := health.Sample{Stage: "search", State: "failed", Reason: "https://fake.example/item?value=private"}
 	if err := recordBusinessHealth(dir, time.Now(), s); err == nil {
 		t.Fatal("accepted raw error")
 	}
@@ -244,5 +248,78 @@ func TestBusinessHealthPrivateAndReadOnly(t *testing.T) {
 	}
 	if raw, err := os.ReadFile(target); err != nil || string(raw) != "unchanged" {
 		t.Fatal("changed unrelated data", err)
+	}
+}
+
+func TestBusinessHealthUsesSamePrivateReport(t *testing.T) {
+	ctx := context.Background()
+	dir, _ := healthFixture(t)
+	if _, err := store.RegistrySnapshots(ctx, dir, false); err != nil {
+		t.Fatal(err)
+	}
+	c := newSaveController(&globalOptions{config: dir}, &serveOptions{})
+	app, err := newSetupApplication(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := newRoundHealth(dir, &config.Sources{}, time.Minute)
+	retry := time.Now().Add(10 * time.Minute)
+	h.index("index", bt.SearchResult{Status: bt.SearchPartial, Sources: []bt.SourceStatus{
+		{IndexerID: 4, Status: bt.SourceDisabled},
+		{IndexerID: 5, Status: bt.SearchFailed, Reason: "timeout", RetryAt: &retry},
+		{IndexerID: 6, Status: bt.SearchOK, Returned: 2},
+	}})
+	h.cloud("builtin", pan.SearchReport{Partial: true, Sources: []pan.SourceStatus{{ID: "plugin:sample", Status: "ok"}}}, nil)
+	h.finish("sync", stageStatus{Interval: time.Minute, Reason: "fntv_authorization_required"})
+	h.finish("plan", stageStatus{Reason: "download_interval_zero"})
+	h.finish("download", stageStatus{Interval: time.Minute, Reason: "transfer_unknown"})
+	admin := adminStatus(t, app)
+	agent, err := app.AgentStatus(ctx)
+	if err != nil || agent.BusinessHealth == nil || !agent.BusinessHealth.Safe() {
+		t.Fatal("missing limited health", err)
+	}
+	cli := cliHealth(t, dir)
+	want := map[string]string{"plan": "disabled", "sync": "unauthorized", "download": "pending_review", "bt_searchindex.4": "disabled", "bt_searchindex.5": "timeout", "bt_searchindex.6": "ok", "pan_searchbuiltin": "incomplete", "pan_searchplugin.sample": "ok"}
+	for _, report := range []health.Report{cli, admin.BusinessHealth, *agent.BusinessHealth} {
+		if report.State != "degraded" || report.Snapshot.Count != 1 || len(report.Stages) != len(want) {
+			t.Fatalf("summary %+v", report)
+		}
+		for _, row := range report.Stages {
+			if row.State != want[row.Stage+row.Source] || row.Source == "index.5" && row.NextRetryAt != retry.Unix() {
+				t.Fatalf("bad stage %+v", row)
+			}
+		}
+	}
+	agent.BusinessHealth.Stages[0].Reason = "https://bad.invalid/?private"
+	if agent.BusinessHealth.Safe() {
+		t.Fatal("untrusted raw diagnostic allowed")
+	}
+}
+
+func TestSchedulerRecordsOnlyFinishedChecks(t *testing.T) {
+	dir, _ := healthFixture(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	s := saveCycle{ops: newLoopingOps(), reports: &saveReports{}, health: newRoundHealth(dir, &config.Sources{}, time.Minute)}
+	s.status.Sync.block("auto_interval_zero")
+	s.status.Plan.block("auto_interval_zero")
+	s.status.Download.every(time.Minute, 0)
+	s.run(ctx, make(chan struct{}), func(status saveStatus) {
+		if status.Download.Last != 0 {
+			cancel()
+		}
+	})
+	h, err := loadHealth(dir)
+	if err != nil || len(h.Stages) != 3 {
+		t.Fatal(h, err)
+	}
+	for _, row := range h.Stages {
+		if row.Stage == "download" {
+			if !row.Complete || row.State != "ok" || row.LastSuccessAt == 0 {
+				t.Fatal("missing execution sample", row)
+			}
+		} else if row.State != "disabled" || row.LastAttemptAt != 0 {
+			t.Fatal("disabled stage appears active", row)
+		}
 	}
 }

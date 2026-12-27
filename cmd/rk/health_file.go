@@ -6,6 +6,7 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/zhinengfan/reelkeeper/internal/health"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 )
 
@@ -15,9 +16,9 @@ const (
 )
 
 type healthHistory struct {
-	Stages        []stageHealth   `json:"stages"`
-	Snapshot      snapshotAttempt `json:"snapshot"`
-	VerifiedFiles []string        `json:"verified_files,omitempty"`
+	Stages        []health.Stage         `json:"stages"`
+	Snapshot      health.SnapshotAttempt `json:"snapshot"`
+	VerifiedFiles []string               `json:"verified_files,omitempty"`
 }
 
 var errHealthHistory = errors.New("cannot read or save private health status")
@@ -49,11 +50,11 @@ func loadHealth(dir string) (healthHistory, error) {
 		return healthHistory{}, errHealthHistory
 	}
 	for _, row := range h.Stages {
-		if !row.valid() {
+		if !row.Valid() {
 			return healthHistory{}, errHealthHistory
 		}
 	}
-	if h.Snapshot.Reason != "" && !healthCode.MatchString(h.Snapshot.Reason) {
+	if h.Snapshot.Reason != "" && !health.ValidCode(h.Snapshot.Reason) {
 		return healthHistory{}, errHealthHistory
 	}
 	return h, nil

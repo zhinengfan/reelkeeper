@@ -211,6 +211,7 @@ func (c *saveController) start(ctx context.Context) <-chan struct{} {
 }
 
 type saveCycle struct {
+	health  *roundHealth
 	stack   *autoStack
 	ops     downloadOps
 	reports *saveReports
@@ -226,7 +227,7 @@ func (c *saveController) build() *saveCycle {
 		doc = &config.Sources{}
 	}
 	state := saveIntervals(doc, opts)
-	cycle := &saveCycle{reports: &c.reports, status: state}
+	cycle := &saveCycle{reports: &c.reports, status: state, health: newRoundHealth(resolveDataDir(c.global), doc, state.Download.Interval)}
 	block := func(reason string) *saveCycle {
 		for _, stage := range []*stageStatus{&cycle.status.Sync, &cycle.status.Plan, &cycle.status.Download} {
 			if stage.Interval > 0 {
@@ -275,7 +276,7 @@ func (c *saveController) build() *saveCycle {
 		return cycle
 	}
 	runner, _, err := buildDownloadRunner(downloadWiringDeps{
-		Policy: policy, Store: st, DataDir: dir, SourcesPath: path, MediaRoot: opts.autoMediaRoot,
+		Policy: policy, Store: st, DataDir: dir, SourcesPath: path, MediaRoot: opts.autoMediaRoot, Health: cycle.health,
 		SavePath: opts.downloadSavePath, Category: opts.downloadCategory,
 	})
 	if err != nil {
@@ -296,25 +297,31 @@ func (c *saveController) build() *saveCycle {
 
 func (s *saveCycle) run(ctx context.Context, check <-chan struct{}, publish func(saveStatus)) {
 	type stage struct {
+		name  string
 		state *stageStatus
 		next  time.Time
 		run   func(context.Context) (int, string)
 	}
 	stages := []stage{
-		{state: &s.status.Sync, run: s.sync},
-		{state: &s.status.Plan, run: func(ctx context.Context) (int, string) {
+		{name: "sync", state: &s.status.Sync, run: s.sync},
+		{name: "plan", state: &s.status.Plan, run: func(ctx context.Context) (int, string) {
 			result, err := s.reports.plan(ctx, s.ops, time.Now())
 			if err != nil || len(result.Errors) > 0 {
 				return len(result.Created), "plan_failed"
 			}
+			for _, w := range result.Waiting {
+				if w.Reason == "capacity" || w.Reason == "episode_date_pending" {
+					return len(result.Created), w.Reason
+				}
+			}
 			return len(result.Created), ""
 		}},
-		{state: &s.status.Download, run: func(ctx context.Context) (int, string) {
+		{name: "download", state: &s.status.Download, run: func(ctx context.Context) (int, string) {
 			result, err := s.ops.RunDue(ctx, 0)
 			if err != nil || len(result.Errors) > 0 {
 				return result.Advanced, "download_failed"
 			}
-			return result.Advanced, ""
+			return result.Advanced, downloadIssue(result)
 		}},
 	}
 	round, _ := rklog.EnsureRound(ctx)
@@ -326,6 +333,13 @@ func (s *saveCycle) run(ctx context.Context, check <-chan struct{}, publish func
 			publish(s.status)
 		} else {
 			log.Printf("rk serve: download recover ingests=%d reconciled=%d errors=%d", result.Ingests, result.Reconciled, len(result.Errors))
+		}
+	}
+	if ctx.Err() == nil {
+		for _, job := range stages {
+			if job.state.Interval <= 0 {
+				s.health.finish(job.name, *job.state)
+			}
 		}
 	}
 	force := true
@@ -346,6 +360,9 @@ func (s *saveCycle) run(ctx context.Context, check <-chan struct{}, publish func
 				state.Last, state.Running = finished.Unix(), false
 				job.next = finished.Add(state.Interval)
 				state.Next = job.next.Unix()
+				if ctx.Err() == nil {
+					s.health.finish(job.name, *state)
+				}
 				publish(s.status)
 				if state.Reason != "" {
 					log.Printf("rk serve: save round %s", state.Reason)

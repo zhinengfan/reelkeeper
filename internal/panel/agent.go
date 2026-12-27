@@ -6,6 +6,7 @@ import (
 	"net/http"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
+	"github.com/zhinengfan/reelkeeper/internal/health"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 )
 
@@ -35,19 +36,23 @@ type AgentDraft struct {
 
 // AgentReport carries identifiers and reason codes, never setup forms or raw diagnostics.
 type AgentReport struct {
-	Revision            string   `json:"revision"`
-	RunningRevision     string   `json:"running_revision,omitempty"`
-	DefaultDownloaderID string   `json:"default_downloader_id,omitempty"`
-	Downloaders         []string `json:"downloaders,omitempty"`
-	RestartRequired     bool     `json:"restart_required,omitempty"`
-	Reason              string   `json:"reason,omitempty"`
-	State               string   `json:"state,omitempty"`
-	JobID               int64    `json:"job_id,omitempty"`
-	Version             int64    `json:"version,omitempty"`
-	Count               int      `json:"count,omitempty"`
+	BusinessHealth      *health.Report `json:"business_health,omitempty"`
+	Revision            string         `json:"revision"`
+	RunningRevision     string         `json:"running_revision,omitempty"`
+	DefaultDownloaderID string         `json:"default_downloader_id,omitempty"`
+	Downloaders         []string       `json:"downloaders,omitempty"`
+	RestartRequired     bool           `json:"restart_required,omitempty"`
+	Reason              string         `json:"reason,omitempty"`
+	State               string         `json:"state,omitempty"`
+	JobID               int64          `json:"job_id,omitempty"`
+	Version             int64          `json:"version,omitempty"`
+	Count               int            `json:"count,omitempty"`
 }
 
 func (r AgentReport) safe() bool {
+	if !r.BusinessHealth.Safe() {
+		return false
+	}
 	for _, code := range []string{r.Revision, r.RunningRevision, r.Reason, r.State} {
 		if code != "" && !revisionID.MatchString(code) {
 			return false

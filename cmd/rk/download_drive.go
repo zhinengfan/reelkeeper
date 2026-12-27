@@ -88,7 +88,7 @@ type driveSearchSite struct {
 	client *pan.Client
 }
 
-func driveSearch(dir, path string, doc *config.Sources, timeout time.Duration) func(context.Context, string) ([]download.Share, bool, error) {
+func driveSearch(dir, path string, doc *config.Sources, timeout time.Duration, health *roundHealth) func(context.Context, string) ([]download.Share, bool, error) {
 	var sites []driveSearchSite
 	var setupErr error
 	if doc.BuiltinSearch {
@@ -116,6 +116,7 @@ func driveSearch(dir, path string, doc *config.Sources, timeout time.Duration) f
 		seen := map[string]bool{}
 		for _, site := range sites {
 			report, err := site.client.SearchWithStatus(ctx, title, 0)
+			health.cloud(site.key, report, err)
 			partial = partial || report.Partial || report.Remaining > 0 || err != nil
 			if err != nil {
 				continue

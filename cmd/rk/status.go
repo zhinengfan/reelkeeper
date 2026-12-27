@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/spf13/cobra"
+	"github.com/zhinengfan/reelkeeper/internal/health"
 
 	_ "modernc.org/sqlite" // Registers the pure-Go driver with database/sql.
 
@@ -83,7 +84,7 @@ type statusReport struct {
 	Queue          statusQueueCounts  `json:"queue"`
 	RecentEvents   []statusEvent      `json:"recent_events"`
 	FNTV           statusFNTV         `json:"fntv"`
-	BusinessHealth businessHealth     `json:"business_health"`
+	BusinessHealth health.Report      `json:"business_health"`
 	Warnings       []string           `json:"warnings,omitempty"`
 }
 

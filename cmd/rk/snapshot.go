@@ -9,34 +9,9 @@ import (
 	"syscall"
 	"time"
 
+	"github.com/zhinengfan/reelkeeper/internal/health"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
-
-type snapshotAttempt struct {
-	healthTimes
-	Reason      string `json:"reason,omitempty"`
-	NextRetryAt int64  `json:"next_retry_at,omitempty"`
-}
-
-type snapshotHealth struct {
-	snapshotAttempt
-	State           string `json:"state"`
-	Retryable       bool   `json:"retryable"`
-	NextStep        string `json:"next_step,omitempty"`
-	NextAt          int64  `json:"next_at,omitempty"`
-	AgeSeconds      *int64 `json:"age_seconds,omitempty"`
-	Missing         bool   `json:"missing"`
-	FirstCopyFailed bool   `json:"first_copy_failed"`
-	Overdue         bool   `json:"overdue"`
-	InventoryError  string `json:"inventory_error,omitempty"`
-	Count           int    `json:"count"`
-	UsedBytes       int64  `json:"used_bytes"`
-	BudgetBytes     int64  `json:"budget_bytes"`
-	AvailableBytes  int64  `json:"available_bytes"`
-	NextBytes       int64  `json:"next_bytes,omitempty"`
-	PeakBytes       int64  `json:"peak_bytes,omitempty"`
-	CapacityReason  string `json:"capacity_reason,omitempty"`
-}
 
 func snapshotReason(err error) string {
 	switch {
@@ -90,8 +65,8 @@ func snapshotBackoff(failures int) time.Duration {
 	return min(delay, 6*time.Hour)
 }
 
-func recordSnapshot(dir string, at time.Time, result store.SnapshotReport, failure error) (snapshotAttempt, error) {
-	var saved snapshotAttempt
+func recordSnapshot(dir string, at time.Time, result store.SnapshotReport, failure error) (health.SnapshotAttempt, error) {
+	var saved health.SnapshotAttempt
 	err := updateHealth(dir, func(h *healthHistory) {
 		s := &h.Snapshot
 		if failure == nil {
@@ -104,7 +79,7 @@ func recordSnapshot(dir string, at time.Time, result store.SnapshotReport, failu
 			saved = *s
 			return
 		}
-		s.observe(at.Unix(), failure == nil, failure == nil)
+		s.Observe(at.Unix(), failure == nil, failure == nil)
 		s.Reason = snapshotReason(failure)
 		s.NextRetryAt = 0
 		if failure != nil {
@@ -117,8 +92,8 @@ func recordSnapshot(dir string, at time.Time, result store.SnapshotReport, failu
 	return saved, err
 }
 
-func readSnapshotHealth(ctx context.Context, db *sql.DB, dir string, now time.Time, history healthHistory) snapshotHealth {
-	s := snapshotHealth{snapshotAttempt: history.Snapshot}
+func readSnapshotHealth(ctx context.Context, db *sql.DB, dir string, now time.Time, history healthHistory) health.Snapshot {
+	s := health.Snapshot{SnapshotAttempt: history.Snapshot}
 	r, err := store.SnapshotStatus(ctx, dir, history.VerifiedFiles)
 	if err != nil {
 		s.InventoryError = snapshotReason(err)
@@ -126,7 +101,7 @@ func readSnapshotHealth(ctx context.Context, db *sql.DB, dir string, now time.Ti
 			s.Reason = s.InventoryError
 		}
 	} else {
-		s.describeCapacity(ctx, db, now, r)
+		describeCapacity(&s, ctx, db, now, r)
 		s.Missing = len(r.Snapshots) == 0
 	}
 	latest := r.LatestTime()
@@ -134,7 +109,7 @@ func readSnapshotHealth(ctx context.Context, db *sql.DB, dir string, now time.Ti
 		s.LastSuccessAt = latest.Unix()
 		s.NextAt = latest.Add(store.SnapshotInterval).Unix()
 		if s.LastSuccessAt > s.LastAttemptAt {
-			s.observe(s.LastSuccessAt, true, true)
+			s.Observe(s.LastSuccessAt, true, true)
 			s.Reason, s.NextRetryAt = "", 0
 		}
 	} else if s.LastSuccessAt > 0 {
@@ -170,7 +145,7 @@ func readSnapshotHealth(ctx context.Context, db *sql.DB, dir string, now time.Ti
 	return s
 }
 
-func (s *snapshotHealth) describeCapacity(ctx context.Context, db *sql.DB, now time.Time, r store.SnapshotReport) {
+func describeCapacity(s *health.Snapshot, ctx context.Context, db *sql.DB, now time.Time, r store.SnapshotReport) {
 	s.Count, s.UsedBytes = len(r.Snapshots), r.UsedBytes
 	s.BudgetBytes, s.AvailableBytes = r.BudgetBytes, r.AvailableBytes
 	if db == nil {

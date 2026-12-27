@@ -306,6 +306,7 @@ type Hooks interface {
 }
 
 type Config struct {
+	ObserveIndex  func(string, bt.SearchResult)
 	Location      *time.Location
 	RefreshDates  func(context.Context, int64, int) string
 	Policy        Policy

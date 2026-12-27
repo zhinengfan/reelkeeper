@@ -172,6 +172,12 @@ func printAgentReport(cmd *cobra.Command, asJSON bool, report panel.AgentReport)
 			fmt.Fprintf(&text, "%s  %s\n", line.label, line.value)
 		}
 	}
+	if h := report.BusinessHealth; h != nil {
+		fmt.Fprintf(&text, "Business health  %s\nRegistry snapshots  %s (%d)\n", h.State, h.Snapshot.State, h.Snapshot.Count)
+		for _, s := range h.Stages {
+			fmt.Fprintf(&text, "%s  %s\n", strings.TrimSpace(s.Stage+" "+s.Source+" "+s.Account), strings.TrimSpace(s.State+" "+s.Reason))
+		}
+	}
 	if report.JobID != 0 {
 		fmt.Fprintf(&text, "Job  %d (version %d)\n", report.JobID, report.Version)
 	}
