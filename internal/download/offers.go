@@ -33,6 +33,22 @@ func (n searchNeed) packs() bool {
 	return n.auth.config.AllowPack.Allows(n.job.Authorization == registry.JobAuthorizationManual)
 }
 
+func (r *Runner) recordIndexResult(round *decision.Round, id string, result bt.SearchResult) {
+	if r.cfg.ObserveIndex != nil {
+		r.cfg.ObserveIndex(id, result)
+	}
+	if result.Status == bt.SearchFailed || result.Status == bt.SearchPartial {
+		round.Partial = true
+	}
+	for _, status := range result.Sources {
+		evidence := decision.Source{Instance: id, IndexerID: status.IndexerID, Stage: status.Stage, Status: string(status.Status), Reason: status.Reason, Returned: status.Returned, Aggregate: status.Aggregate}
+		if status.RetryAt != nil {
+			evidence.RetryAt = status.RetryAt.Unix()
+		}
+		round.Sources = append(round.Sources, evidence)
+	}
+}
+
 // Preview and execution share this plan. Only the latter may persist it.
 func (r *Runner) findSources(ctx context.Context, needs []searchNeed, titles []string) (searchPlan, error) {
 	first := needs[0]
@@ -51,23 +67,11 @@ func (r *Runner) findSources(ctx context.Context, needs []searchNeed, titles []s
 	if r.cfg.Indexer == nil {
 		return plan, errors.New("no BT indexer configured; import a torrent or enable an indexer")
 	}
-	ctx, cancel := context.WithTimeout(ctx, bt.SearchBudget)
+	searchCtx, cancel := context.WithTimeout(ctx, bt.SearchBudget)
 	defer cancel()
-	candidates, err := r.cfg.Indexer.Search(ctx, SearchQuery{Titles: titles, Attempt: job.AttemptNo, MediaType: job.MediaType, Season: *job.Season, Episode: *job.Episode, TargetQuality: job.TargetQuality, BySeason: first.packs() || len(needs) > 1,
+	candidates, err := r.cfg.Indexer.Search(searchCtx, SearchQuery{Titles: titles, Attempt: job.AttemptNo, MediaType: job.MediaType, Season: *job.Season, Episode: *job.Episode, TargetQuality: job.TargetQuality, BySeason: first.packs() || len(needs) > 1,
 		Receipt: func(id string, result bt.SearchResult) {
-			if r.cfg.ObserveIndex != nil {
-				r.cfg.ObserveIndex(id, result)
-			}
-			if result.Status == bt.SearchFailed || result.Status == bt.SearchPartial {
-				round.Partial = true
-			}
-			for _, status := range result.Sources {
-				evidence := decision.Source{Instance: id, IndexerID: status.IndexerID, Stage: status.Stage, Status: string(status.Status), Reason: status.Reason, Returned: status.Returned, Aggregate: status.Aggregate}
-				if status.RetryAt != nil {
-					evidence.RetryAt = status.RetryAt.Unix()
-				}
-				round.Sources = append(round.Sources, evidence)
-			}
+			r.recordIndexResult(round, id, result)
 		},
 		Observe: func(text string, count int, failure error) {
 			status := "ok"
@@ -99,11 +103,11 @@ func (r *Runner) findSources(ctx context.Context, needs []searchNeed, titles []s
 	}
 	sortCandidates(candidates, first.auth.quality)
 	eligible := plan.filterCandidates(needs, titles, candidates)
-	if err := r.assignFiles(ctx, &plan, needs, candidates, eligible, rejected); err != nil {
+	if err := r.assignFiles(searchCtx, &plan, needs, candidates, eligible, rejected); err != nil {
 		return plan, err
 	}
 	plan.conclude(needs)
-	return plan, nil
+	return plan, ctx.Err()
 }
 
 const (
@@ -165,17 +169,26 @@ func (r *Runner) assignFiles(ctx context.Context, p *searchPlan, needs []searchN
 	})
 	retained := 0
 	for rank, i := range eligible {
-		if err := ctx.Err(); err != nil {
-			return err
-		}
 		c := candidates[i]
 		d := &p.round.Candidates[i]
-		if rank >= maxManifests || retained >= maxRetainedMetadata {
+		if ctx.Err() != nil || rank >= maxManifests || retained >= maxRetainedMetadata {
 			d.Reason = "search_budget"
 			p.round.Partial = true
 			continue
 		}
-		if err := r.cfg.Indexer.Hydrate(ctx, &c); err != nil || normalizeHydratedCandidate(&c) != nil {
+		err := r.cfg.Indexer.Hydrate(ctx, &c)
+		if err != nil && !errors.Is(err, ErrUnknownHash) {
+			d.Reason = "search_failed"
+			if errors.Is(err, context.DeadlineExceeded) || errors.Is(err, bt.ErrTimeout) {
+				d.Reason = "timeout"
+			}
+			r.recordIndexResult(&p.round, c.Provider, bt.SearchResult{
+				Status:  bt.SearchPartial,
+				Sources: []bt.SourceStatus{{Stage: "torrent", Status: bt.SearchFailed, Reason: d.Reason}},
+			})
+			continue
+		}
+		if err != nil || normalizeHydratedCandidate(&c) != nil {
 			d.Reason = "hash_unknown"
 			continue
 		}
@@ -201,6 +214,11 @@ func (r *Runner) assignFiles(ctx context.Context, p *searchPlan, needs []searchN
 			continue
 		}
 		offer, err := r.manifestOffer(ctx, needs, &c, files, d, rejected, selectionSupported)
+		if errors.Is(err, context.DeadlineExceeded) {
+			d.Reason = "search_budget"
+			p.round.Partial = true
+			continue
+		}
 		if err != nil {
 			return err
 		}
@@ -250,6 +268,13 @@ func (r *Runner) manifestOffer(ctx context.Context, needs []searchNeed, c *Candi
 				break
 			}
 		}
+	}
+	if err := r.cfg.Store.CheckTorrentInstance(ctx, r.cfg.AdapterInstanceID, c.ExternalID); err != nil {
+		if errors.Is(err, store.ErrExists) {
+			d.Reason = "external_conflict"
+			return offer, nil
+		}
+		return offer, err
 	}
 	torrent, err := r.cfg.Store.GetDownloadTorrentByIdentity(ctx, r.cfg.AdapterKind, r.cfg.AdapterInstanceID, c.ExternalID)
 	if err != nil && !errors.Is(err, store.ErrNotFound) {
@@ -339,8 +364,11 @@ func (plan *searchPlan) conclude(needs []searchNeed) {
 			e.Outcome = "no_eligible"
 		}
 		for _, d := range round.Candidates {
-			if d.Reason == "hash_unknown" && d.Reasons[e.Episode] == "" {
-				e.Reason = "hash_unknown"
+			if d.Reasons[e.Episode] == "" {
+				switch d.Reason {
+				case "hash_unknown", "search_failed", "timeout", "external_conflict":
+					e.Reason = d.Reason
+				}
 			}
 			if d.Reasons[e.Episode] == "below_min_quality" || d.Reasons[e.Episode] == "below_target_quality" {
 				label, ok := d.FileQualities[e.Episode]

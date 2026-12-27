@@ -21,16 +21,24 @@ const unsettledAttempt = `a.submission_state IN ('submitted','unknown')
  OR a.failure_class IN ('selection_pending','action_open')
  OR EXISTS (SELECT 1 FROM library_ingest i WHERE i.attempt_id=a.id AND i.state IN ('prepared','published','rolling_back'))`
 
+func (s *Store) CheckTorrentInstance(ctx context.Context, instance, hash string) error {
+	return checkTorrentInstance(ctx, s.db, instance, hash)
+}
+
 func requireTorrentInstance(ctx context.Context, tx *sql.Tx, a registry.DownloadAttempt) error {
 	if a.DownloaderKind != "bt" || a.ExternalID == nil {
 		return nil
 	}
+	return checkTorrentInstance(ctx, tx, a.DownloaderInstanceID, *a.ExternalID)
+}
+
+func checkTorrentInstance(ctx context.Context, q queryer, instance, hash string) error {
 	var other string
-	err := tx.QueryRowContext(ctx, `SELECT a.downloader_instance_id FROM download_attempt a
+	err := q.QueryRowContext(ctx, `SELECT a.downloader_instance_id FROM download_attempt a
  JOIN download_job j ON j.id=a.job_id
  WHERE a.downloader_kind='bt' AND a.external_id=? AND a.downloader_instance_id!=?
  AND ((a.submission_state!='failed' AND j.state NOT IN ('completed','canceled','failed') AND a.generation=j.attempt_no)
-  OR a.submission_state='confirmed' OR `+unsettledAttempt+`) LIMIT 1`, *a.ExternalID, a.DownloaderInstanceID).Scan(&other)
+  OR a.submission_state='confirmed' OR `+unsettledAttempt+`) LIMIT 1`, hash, instance).Scan(&other)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}

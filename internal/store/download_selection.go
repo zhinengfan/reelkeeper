@@ -36,8 +36,8 @@ WHERE j.tmdb_id=? AND e.season=? AND e.state='rejected' AND a.external_id IS NOT
 	return out, rows.Err()
 }
 
-// Keep the original submission tag even when the submitting episode has
-// finished or been canceled. A sibling must never claim a user's torrent.
+// Keep the original tag for siblings even after completion or cancellation.
+// Failed attempts retain their send markers only in the audit history.
 type TorrentBinding struct {
 	Authorization             registry.JobAuthorization
 	Route                     string
@@ -59,7 +59,7 @@ func (s *Store) TorrentBindings(ctx context.Context, t registry.DownloadTorrent)
  FROM download_attempt a
  JOIN download_job j ON j.id=a.job_id
  JOIN download_attempt_episode e ON e.attempt_id=a.id AND e.season=j.season AND e.episode=j.episode
- WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND a.external_id=?
+ WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND a.external_id=? AND a.submission_state!='failed'
  ORDER BY a.id`, t.DownloaderKind, t.DownloaderInstanceID, t.Infohash)
 	if err != nil {
 		return nil, err
@@ -107,7 +107,7 @@ func (s *Store) SetTorrentSelection(ctx context.Context, t registry.DownloadTorr
 
 func markSelectionPending(ctx context.Context, tx *sql.Tx, job registry.DownloadJob) error {
 	_, err := tx.ExecContext(ctx, `UPDATE download_attempt AS a SET failure_class='selection_pending'
- WHERE a.job_id=? AND a.generation=? AND EXISTS (
+ WHERE a.job_id=? AND a.generation=? AND a.submission_state!='failed' AND EXISTS (
  SELECT 1 FROM download_torrent t WHERE t.downloader_kind=a.downloader_kind AND t.downloader_instance_id=a.downloader_instance_id
  AND t.infohash=a.external_id AND t.selection_state!='')`, job.ID, job.AttemptNo)
 	return err
@@ -146,6 +146,7 @@ func requireFreeBinding(ctx context.Context, tx *sql.Tx, job registry.DownloadJo
 	err := tx.QueryRowContext(ctx, `SELECT j.id FROM download_attempt a JOIN download_job j ON j.id=a.job_id
  JOIN download_attempt_episode e ON e.attempt_id=a.id
  WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND a.external_id=?
+ AND (a.downloader_kind!='bt' OR a.submission_state!='failed')
  AND (j.tmdb_id!=? OR e.season!=? OR (e.source_rel_path=? AND
  (e.episode!=? OR (j.state NOT IN ('canceled','failed','completed') AND j.attempt_no=a.generation AND e.state!='rejected'
  AND NOT EXISTS (SELECT 1 FROM library_ingest i WHERE j.id=? AND e.state IN ('verified','published')
@@ -193,6 +194,7 @@ func (s *Store) DownloadReservations(ctx context.Context, kind, instance, hash s
  FROM download_attempt a JOIN download_job j ON j.id=a.job_id AND j.attempt_no=a.generation
  JOIN download_attempt_episode e ON e.attempt_id=a.id
  WHERE e.state='planned' AND e.sha256 IS NULL AND j.state NOT IN ('completed','failed','canceled')
+ AND (a.downloader_kind!='bt' OR a.submission_state!='failed')
 ), reservations AS (
  SELECT CASE WHEN kind='bt' AND kind=?1 AND instance=?2 AND max(state!='verifying')
     THEN max(0,max(total)-sum(min(COALESCE(bytes,total),last_downloaded))) ELSE 0 END AS remaining,

@@ -115,15 +115,16 @@ func (r *Runner) resumableAttempt(ctx context.Context, job registry.DownloadJob)
 	if err != nil || len(attempts) == 0 {
 		return false, err
 	}
-	if attempts[0].Generation != job.AttemptNo {
+	a := attempts[0]
+	if a.Generation != job.AttemptNo || a.DownloaderKind == rules.SourceKindBT && a.SubmissionState == registry.SubmissionFailed {
 		return false, nil
 	}
-	ledger, err := r.ledgerFor(ctx, attempts[0].ID, job)
+	ledger, err := r.ledgerFor(ctx, a.ID, job)
 	if err != nil {
 		return false, err
 	}
 	if ledger.State == registry.AttemptEpisodeVerified || ledger.State == registry.AttemptEpisodePublished {
-		ingests, err := r.cfg.Store.ListIngests(ctx, store.IngestFilter{AttemptID: attempts[0].ID})
+		ingests, err := r.cfg.Store.ListIngests(ctx, store.IngestFilter{AttemptID: a.ID})
 		if err != nil || len(ingests) != 0 && ingests[0].State == registry.IngestRolledBack {
 			return false, err
 		}
@@ -199,6 +200,7 @@ func (r *Runner) queueSearch(ctx context.Context, needs []searchNeed, plan searc
 	primary := needs[0].job
 	reason := "queued"
 	var submissions []store.DownloadSubmission
+	var pending []registry.DownloadJob
 	payloads := map[string]StoredPayload{}
 	for i, n := range needs {
 		job := n.job
@@ -264,11 +266,25 @@ func (r *Runner) queueSearch(ctx context.Context, needs []searchNeed, plan searc
 			return primary, "candidate_snapshot", err
 		}
 		submissions = append(submissions, bundle)
+		pending = append(pending, job)
 	}
 	if len(submissions) == 0 {
 		return primary, reason, nil
 	}
 	bound, err := r.cfg.Store.CreateDownloadSubmissions(ctx, submissions)
+	if errors.Is(err, store.ErrExists) {
+		// The entire reservation rolled back. Replan each affected job after backoff.
+		for _, job := range pending {
+			out, waitErr := r.wait(ctx, job, "external_conflict", "download reservation changed during search", r.now().Add(r.backoff(job.AttemptNo+1)))
+			if waitErr != nil {
+				return primary, "submission_bundle", waitErr
+			}
+			if job.ID == primary.ID {
+				primary, reason = out, "external_conflict"
+			}
+		}
+		return primary, reason, nil
+	}
 	if err != nil {
 		return primary, "submission_bundle", err
 	}

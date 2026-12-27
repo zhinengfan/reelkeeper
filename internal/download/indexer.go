@@ -168,10 +168,15 @@ func (a ReleaseIndex) Hydrate(ctx context.Context, candidate *Candidate) error {
 			candidate.Payload = []byte(candidate.Attributes["magnet_url"])
 			candidate.ExternalID, err = bt.MagnetInfoHash(string(candidate.Payload))
 		case "torrent":
-			candidate.Payload, err = a.Client.Download(ctx, candidate.Attributes["download_url"])
-			if err == nil {
-				candidate.ExternalID, err = bt.InfoHashV1(candidate.Payload)
+			url := candidate.Attributes["download_url"]
+			if url == "" {
+				return ErrUnknownHash
 			}
+			candidate.Payload, err = a.Client.Download(ctx, url)
+			if err != nil {
+				return err
+			}
+			candidate.ExternalID, err = bt.InfoHashV1(candidate.Payload)
 		default:
 			err = errors.New("candidate has no magnet or torrent payload")
 		}

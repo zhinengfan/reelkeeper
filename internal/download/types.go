@@ -73,6 +73,7 @@ type Store interface {
 	ListAttempts(context.Context, int64) ([]registry.DownloadAttempt, error)
 	ListManagedTorrentSubmissions(context.Context, string, string, string) ([]store.TorrentSubmission, error)
 	GetDownloadTorrentByIdentity(context.Context, string, string, string) (registry.DownloadTorrent, error)
+	CheckTorrentInstance(context.Context, string, string) error
 	RejectedDownloads(context.Context, int64, int) ([]store.RejectedDownload, error)
 	TorrentBindings(context.Context, registry.DownloadTorrent) ([]store.TorrentBinding, error)
 	SetTorrentSelection(context.Context, registry.DownloadTorrent, string, string) error
