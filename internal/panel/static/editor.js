@@ -382,13 +382,30 @@ function instance(status, kind, original, onChange, authorize) {
   return box;
 }
 
-export function sourceFilter(text, sources, blocked) {
-  const ids = [...new Set(split(text.toLowerCase()))];
-  const batch = ids.length > 1;
+// Match inventory.add in tools/pansou. Upstream names stay in this page.
+export async function panSouNames(text) {
+  const line = /^(ENABLED_PLUGINS|CHANNELS)\s*=\s*(.+)$/i.exec(text.trim());
+  if (!line || text.length > 16384) return null;
+  const kind = line[1].toUpperCase() === "CHANNELS" ? "tg" : "plugin";
+  const names = [...new Set(line[2].toLowerCase().split(",").map(s => s.trim()))];
+  if (names.length > 256 || names.some(name => !/^[a-z0-9_-]+$/.test(name))) return null;
+  const encoder = new TextEncoder();
+  const entries = await Promise.all(names.map(async name => {
+    const hash = await crypto.subtle.digest("SHA-256", encoder.encode(kind + ":" + name));
+    const id = Array.from(new Uint8Array(hash, 0, 8), n => n.toString(16).padStart(2, "0")).join("");
+    return [kind + ":" + id, name];
+  }));
+  const sources = new Map(entries);
+  return sources.size === names.length ? sources : null;
+}
+
+export function sourceFilter(text, sources, blocked, names) {
+  const ids = names ? [...names.keys()] : [...new Set(split(text.toLowerCase()))];
+  const batch = !!names || ids.length > 1;
   const matches = sources.filter(({ id }) => batch ? ids.includes(id) : id.includes(ids[0] || ""));
   const missing = batch ? ids.length - matches.length : 0;
   const excluded = matches.filter(s => !s.selectable || blocked.has(s.id)).length;
-  return { matches, missing, excluded, batch, complete: batch && !missing && !excluded };
+  return { matches, missing, excluded, batch, complete: batch && ids.length > 0 && !missing && !excluded };
 }
 
 function searchEditor(status, onChange) {
@@ -412,27 +429,31 @@ function searchEditor(status, onChange) {
     toggle.disabled = !selectable;
     const details = [features[feature] || feature, policies[policy] || policy, methods.toUpperCase()].filter(Boolean);
     const state = element("span", "hint");
-    const row = element("label", "source", toggle, element("span", "", element("strong", "", id),
+    const label = element("strong", "", id);
+    const row = element("label", "source", toggle, element("span", "", label,
       element("small", "", details.join(" · "))), state);
     list.append(row);
-    return { id, toggle, state, row, selectable };
+    return { id, toggle, state, row, selectable, label };
   });
   if (!rows.length) list.append(element("p", "hint", "暂无可用清单，请检查内置搜索组件。"));
+  const query = $("#filter");
+  let names, note = "";
   function filter() {
-    const { matches, missing, excluded, batch, complete } = sourceFilter($("#filter").value, rows, blocked);
+    const { matches, missing, excluded, batch, complete } = sourceFilter(query.value, rows, blocked, names);
     const chosen = $("#selected").checked;
     let count = 0;
     let visible = 0;
     let newPermission = false;
     for (const entry of rows) {
-      const { id, toggle, row, state } = entry;
+      const { id, toggle, row, state, label } = entry;
+      label.textContent = names?.has(id) ? names.get(id) + " · " + id : id;
       row.hidden = !matches.includes(entry) || chosen && !toggle.checked;
       if (!row.hidden) visible++;
       if (toggle.checked) count++;
       if (toggle.checked && !current.has(id)) newPermission = true;
       state.textContent = toggle.disabled ? "不可选" : toggle.checked ? "已选" : blocked.has(id) || allowed.has(id) ? "停用" : "";
     }
-    $("#selection").textContent = "显示 " + visible + " 项 · 已选 " + count + " 项" +
+    $("#selection").textContent = note || "显示 " + visible + " 项 · 已选 " + count + " 项" +
       (batch && missing ? " · " + missing + " 项未找到" : "") +
       (batch && excluded ? " · " + excluded + " 项受限或已停用" : "");
     $("#source-batch").hidden = chosen || !complete;
@@ -449,7 +470,28 @@ function searchEditor(status, onChange) {
     $("#search summary span").textContent = enabled.checked ? "已选 " + count + " 项" : "搜索已关闭";
     $("#approval").hidden = !newPermission && !(enabled.checked && !status.draft.builtin_search && count);
   }
-  for (const node of [$("#filter"), $("#selected"), list, enabled]) {
+  query.oninput = async () => {
+    const text = query.value;
+    note = "";
+    names = null;
+    if (!text.includes("=")) return filter();
+    names = new Map();
+    note = "正在本地匹配…";
+    filter();
+    let result;
+    try {
+      result = await panSouNames(text);
+    } catch {
+      if (query.value !== text || !query.isConnected) return;
+      note = "浏览器无法匹配名称，请改用完整 ID。";
+      return filter();
+    }
+    if (query.value !== text || !query.isConnected) return;
+    if (result) names = result;
+    note = result ? "" : "每次只粘贴一行插件或频道名称，用英文逗号隔开。";
+    filter();
+  };
+  for (const node of [$("#selected"), list, enabled]) {
     node.oninput = () => {
       if (node === list || node === enabled) approval.checked = false;
       filter();

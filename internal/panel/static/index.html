@@ -159,7 +159,8 @@
             <summary>内置网盘搜索 <span>按来源授权</span></summary>
             <label class="check"><input type="checkbox" name="builtin_search">启用内置搜索</label>
             <p>只搜索你有权访问的来源。搜索无需登录网盘，也不会自动转存。</p>
-            <label>筛选来源或粘贴 ID
+            <p class="hint">从 PanSou 迁移时，可粘贴 <code>ENABLED_PLUGINS=</code> 或 <code>CHANNELS=</code> 开头的一行。名称只在浏览器中匹配。请勿粘贴完整配置或凭据。</p>
+            <label>筛选来源或粘贴清单
               <input type="search" id="filter" autocomplete="off" placeholder="粘贴完整 ID，用逗号或空格隔开">
             </label>
             <div class="row">

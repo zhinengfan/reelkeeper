@@ -98,7 +98,8 @@ func TestWizardInputs(t *testing.T) {
 	cmd.Stdin = strings.NewReader(`
 import assert from "node:assert/strict";
 import { officialURL } from "./drive.js";
-import { sourceFilter, validDriveFolder } from "./editor.js";
+import { createHash, webcrypto } from "node:crypto";
+import { panSouNames, sourceFilter, validDriveFolder } from "./editor.js";
 
 const rows = ["plugin:one", "tg:two", "tg:three", "tg:four"].map((id, i) => ({ id, selectable: i !== 3 }));
 const filter = term => sourceFilter(term, rows, new Set(["tg:three"]));
@@ -108,6 +109,23 @@ assert.deepEqual(accepted.matches, rows.slice(0, 2));
 assert.equal(filter("tg:").matches.length, 3);
 for (const term of ["", "tg:", "*", "tg:two,tg:two", "tg:two,unknown", "tg:two,tg:three", "tg:two,tg:four"]) {
   assert.ok(!filter(term).complete);
+}
+
+if (!globalThis.crypto) globalThis.crypto = webcrypto;
+const key = (kind, name) => kind + ":" + createHash("sha256").update(kind + ":" + name).digest("hex").slice(0,16);
+const first = key("plugin", "fictional-one");
+const second = key("plugin", "fictional_two");
+const byName = await panSouNames("ENABLED_PLUGINS=Fictional-One, fictional_two,fictional-one");
+assert.deepEqual([...byName.keys()], [first, second]);
+assert.deepEqual([...(await panSouNames("CHANNELS=Fictional-One")).keys()], [key("tg", "fictional-one")]);
+const fromNames = (extra, disabled) => sourceFilter("", [{id: first, selectable: true}, ...extra], new Set(disabled), byName);
+assert.ok(fromNames([{id: second, selectable: true}]).complete);
+assert.ok(!fromNames([]).complete);
+assert.ok(!fromNames([{id: second, selectable: false}]).complete);
+assert.ok(!fromNames([{id: second, selectable: true}], [second]).complete);
+assert.ok(!sourceFilter("", rows, new Set(), new Map()).complete);
+for (const term of ["CHANNELS=", "CHANNELS=*", "CHANNELS=https://share.example", "ENABLED_PLUGINS=x,y=z", "CHANNELS=x\\nTOKEN=no", "OTHER=demo"]) {
+  assert.equal(await panSouNames(term), null);
 }
 
 for (const [provider, domain] of [["baidu", "baidu.com"], ["quark", "quark.cn"]]) {
