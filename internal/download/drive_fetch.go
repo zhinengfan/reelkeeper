@@ -30,8 +30,7 @@ func (r *Runner) prepareDelivery(dir string) error {
 	if err != nil || root.Check() != nil || !libraryfile.WithinRoot(root.Lexical(), dir) {
 		return errDeliveryFile
 	}
-	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err := r.checkPrivateStageDir(dir); err != nil {
 		return errDeliveryFile
 	}
 	media, _, ok := libraryfile.DirectoryIdentity(r.cfg.MediaRoot)

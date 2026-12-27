@@ -318,3 +318,36 @@ func TestFNOSDeliveryAcceptsOnlyConfiguredCompletedFile(t *testing.T) {
 		t.Fatal("copy", err)
 	}
 }
+
+type cancelDuringVerification struct{ cancel context.CancelFunc }
+
+func (v cancelDuringVerification) Verify(ctx context.Context, path string, _ VerifyPolicy) (Verification, error) {
+	v.cancel()
+	return Verification{}, ctx.Err()
+}
+
+func TestDeliveryReloadDuringVerification(t *testing.T) {
+	f := driveFixture(t, "baidu", "pan")
+	original, data := handoffFixture(t, f.cfg.Drives[0], "1080p")
+	f.plan(t)
+	job := driveRun(t, f, registry.JobVerifying)
+	ctx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	r := f.runner(t)
+	r.cfg.Verifier = cancelDuringVerification{cancel}
+	if _, _, err := r.AdvanceJob(ctx, job.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("interrupted verification returned %v", err)
+	}
+	stage := filepath.Join(f.stagingDir, "job-1-attempt-1", "video.mkv")
+	if got, err := os.ReadFile(stage); err != nil || !bytes.Equal(got, data) {
+		t.Fatalf("reload dropped confirmed receipt file: %v", err)
+	}
+	if err := os.Remove(original); err != nil {
+		t.Fatal(err)
+	}
+	driveRun(t, f, registry.JobCompleted)
+	a, err := f.st.ListAttempts(f.ctx, job.ID)
+	if err != nil || len(a) != 1 || a[0].SubmitCount != 1 || f.scan.count() != 1 {
+		t.Fatal(a, err)
+	}
+}

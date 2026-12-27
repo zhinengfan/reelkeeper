@@ -52,7 +52,7 @@ func (r *Runner) upgradeArchivePath(job registry.DownloadJob, attemptID int64) s
 		fmt.Sprintf("upgrade-from-ingest-%d.rollback", *job.UpgradeFrom))
 }
 
-func (r *Runner) checkPrivateUpgradeDir(dir string) error {
+func (r *Runner) checkPrivateStageDir(dir string) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
@@ -77,7 +77,7 @@ func (r *Runner) upgradePredecessor(ctx context.Context, job registry.DownloadJo
 		filepath.Dir(next.StagingPath) != filepath.Dir(*next.RollbackArchivePath) || next.StagingPath == *next.RollbackArchivePath {
 		return old, errUpgradeChanged
 	}
-	if err := r.checkPrivateUpgradeDir(filepath.Dir(*next.RollbackArchivePath)); err != nil {
+	if err := r.checkPrivateStageDir(filepath.Dir(*next.RollbackArchivePath)); err != nil {
 		return old, err
 	}
 	old, err := r.cfg.Store.GetIngest(ctx, *job.UpgradeFrom)

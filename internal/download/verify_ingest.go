@@ -104,16 +104,11 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 	if err := os.MkdirAll(stageDir, 0o700); err != nil {
 		return job, "staging", err
 	}
-	if job.UpgradeFrom != nil {
-		if err := r.checkPrivateUpgradeDir(stageDir); err != nil {
-			if !errors.Is(err, errUpgradeChanged) {
-				return job, "staging", err
-			}
-			return r.failStep(ctx, job, "staging", "upgrade staging directory is not private")
+	if err := r.checkPrivateStageDir(stageDir); err != nil {
+		if !errors.Is(err, errUpgradeChanged) {
+			return job, "staging", err
 		}
-	}
-	if err := os.Chmod(stageDir, 0o700); err != nil {
-		return job, "staging", err
+		return r.failStep(ctx, job, "staging", "staging directory is not private")
 	}
 	mediaInfo, err := os.Stat(r.cfg.MediaRoot)
 	if err != nil {
@@ -162,6 +157,9 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 	}
 	policy := verifyPolicy(authorization.config.Verify, authorization.quality, episode, selected.Size, digest)
 	verification, err := r.cfg.Verifier.Verify(ctx, stagePath, policy)
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return job, "verification", ctxErr
+	}
 	if err == nil {
 		err = ValidateVerification(verification, policy)
 	}
@@ -190,7 +188,7 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 		}
 	}
 	if err != nil {
-		if attempt.IsDelivery() && toolUnavailable(err) {
+		if attempt.IsDelivery() && (toolUnavailable(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
 			return r.waitForVerifier(ctx, job, authorization.config)
 		}
 		if removeErr := removeExactFile(stagePath, dev, ino, selected.Size, digest); removeErr != nil {
