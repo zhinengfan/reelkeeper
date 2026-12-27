@@ -22,17 +22,26 @@ type ManualEpisode struct {
 	Season        int               `json:"season"`
 	Episode       int               `json:"episode"`
 	TargetQuality string            `json:"target_quality"`
+	MinQuality    string            `json:"min_quality"`
 	Titles        []string          `json:"trusted_titles,omitempty"`
 	AliasSources  map[string]string `json:"alias_sources,omitempty"`
 }
 
 type ManualRequest struct {
-	TMDBID   int64
-	Season   int
-	Episodes []int
-	All      bool
-	Upgrade  string
-	DryRun   bool
+	Source               string
+	DriveID              string
+	ShareRef             string `json:"-"`
+	File                 string `json:"-"`
+	LocalPreview         bool
+	RestrictedAgent      bool
+	Torrent              []byte `json:"-"`
+	AcceptUnknownSeeders bool
+	TMDBID               int64
+	Season               int
+	Episodes             []int
+	All                  bool
+	Upgrade              string
+	DryRun               bool
 }
 
 type ManualPlan struct {
@@ -49,6 +58,7 @@ type CandidateView struct {
 }
 
 type ManualBatch struct {
+	Files      []ImportFile
 	Plans      []ManualPlan
 	Candidates []CandidateView
 	Queries    []string
@@ -58,6 +68,42 @@ type ManualBatch struct {
 
 // All is a snapshot of registered episodes. It never creates a save intent.
 func (r *Runner) PlanEpisodes(ctx context.Context, now time.Time, req ManualRequest) (ManualBatch, error) {
+	if err := r.cfg.Store.CheckDispatch(); err != nil {
+		return ManualBatch{}, err
+	}
+	if req.Source != "" && req.Source != rules.SourceKindBT && req.Source != rules.SourceKindPan {
+		return ManualBatch{}, ErrUnsupported
+	}
+	if req.Source != "" {
+		local := *r
+		local.kinds = []string{req.Source}
+		r = &local
+	}
+	if req.ShareRef != "" {
+		if req.Source != rules.SourceKindPan || req.File != "" || req.Torrent != nil || req.AcceptUnknownSeeders {
+			return ManualBatch{}, ErrUnsupported
+		}
+		return r.planShare(ctx, now, req)
+	}
+	if req.File != "" || req.DriveID != "" {
+		if req.Torrent != nil || req.AcceptUnknownSeeders {
+			return ManualBatch{}, ErrUnsupported
+		}
+		return r.planHandoff(ctx, now, req)
+	}
+	if req.Torrent != nil {
+		if req.Source == rules.SourceKindPan {
+			return ManualBatch{}, ErrUnsupported
+		}
+		return r.importTorrent(ctx, now, req)
+	}
+	if req.AcceptUnknownSeeders {
+		return ManualBatch{}, errors.New("download: unknown seeder consent only applies to one provided torrent")
+	}
+	return r.planManual(ctx, now, req)
+}
+
+func (r *Runner) planManual(ctx context.Context, now time.Time, req ManualRequest) (ManualBatch, error) {
 	var batch ManualBatch
 	if req.TMDBID <= 0 || req.Season <= 0 || (req.All == (len(req.Episodes) > 0)) {
 		return batch, fmt.Errorf("%w: require a title, season and explicit episode selection", ErrUnsupported)
@@ -116,7 +162,7 @@ func (r *Runner) PlanEpisodes(ctx context.Context, now time.Time, req ManualRequ
 	}
 	route := auth.decision
 	blocked := false
-	jobs, err := r.cfg.Store.ListJobs(ctx, store.JobFilter{ActiveOnly: true, TMDBID: req.TMDBID})
+	jobs, err := r.cfg.Store.ListJobs(ctx, store.JobFilter{ReservingOnly: true, TMDBID: req.TMDBID})
 	if err != nil {
 		return batch, err
 	}
@@ -125,6 +171,13 @@ func (r *Runner) PlanEpisodes(ctx context.Context, now time.Time, req ManualRequ
 	if err != nil {
 		return batch, err
 	}
+	var intents []registry.LocalSaveIntent
+	if req.RestrictedAgent {
+		intents, err = r.cfg.Store.ListSaveIntents(ctx, req.TMDBID, false)
+		if err != nil {
+			return batch, err
+		}
+	}
 	var needs []searchNeed
 	var skipped []decision.Episode
 	for _, ep := range episodes {
@@ -132,24 +185,30 @@ func (r *Runner) PlanEpisodes(ctx context.Context, now time.Time, req ManualRequ
 		if err != nil {
 			return batch, err
 		}
-		quality := gate.quality
+		quality := gate.quality.Preferred
 		blocked = gate.blocked
-		item := ManualPlan{ManualEpisode: ManualEpisode{TMDBID: req.TMDBID, Season: req.Season, Episode: ep, TargetQuality: quality, Titles: titles, AliasSources: sources}, LocalQuality: gate.localQuality, SkipReason: gate.skip}
+		item := ManualPlan{ManualEpisode: ManualEpisode{TMDBID: req.TMDBID, Season: req.Season, Episode: ep, TargetQuality: quality, MinQuality: gate.quality.Minimum, Titles: titles, AliasSources: sources}, LocalQuality: gate.localQuality, SkipReason: gate.skip}
+		if req.RestrictedAgent && registry.BlocksAgentRequest(intents, req.TMDBID, req.Season, ep) {
+			item.SkipReason = "intent_not_active_on"
+		}
 		if item.SkipReason == "" {
 			job := registry.DownloadJob{
 				MediaType: "tv", TMDBID: req.TMDBID, Season: intPtr(req.Season), Episode: intPtr(ep),
-				TargetQuality: quality, UpgradeFrom: gate.upgrade, State: registry.JobRequested,
-				Authorization: auth.grant.Kind, CreatedAt: now.Unix(), UpdatedAt: now.Unix(),
+				UpgradeFrom: gate.upgrade, State: registry.JobRequested,
+				Route: r.snapshot(route), Authorization: auth.grant.Kind, CreatedAt: now.Unix(), UpdatedAt: now.Unix(),
 			}
+			snapshotQuality(&job, gate.quality)
 			if err := r.manualEpisode(ctx, req, job, &item, active[ep]); err != nil {
 				return batch, err
 			}
 		}
 		if item.SkipReason != "" {
-			skipped = append(skipped, decision.Episode{Episode: ep, TargetQuality: quality, MinQuality: route.MinQuality, LocalQuality: item.LocalQuality, Authorization: "manual", QualityUpgrade: "manual", UpgradeAllowed: gate.upgradeAllowed, Outcome: "not_searched", Reason: item.SkipReason})
+			skipped = append(skipped, decision.Episode{Episode: ep, TargetQuality: quality, MinQuality: gate.quality.Minimum, LocalQuality: item.LocalQuality, Authorization: "manual", QualityUpgrade: "manual", UpgradeAllowed: gate.upgradeAllowed, Outcome: "not_searched", Reason: item.SkipReason})
 		} else if req.DryRun {
 			auth.localQuality = item.LocalQuality
-			needs = append(needs, searchNeed{job: item.Job, auth: auth})
+			auth.quality = auth.currentQuality(item.Job, nil)
+			item.MinQuality = auth.quality.Minimum
+			needs = append(needs, searchNeed{job: item.Job, auth: auth, localPreview: req.RestrictedAgent})
 			item.Job = registry.DownloadJob{}
 		}
 		batch.Plans = append(batch.Plans, item)
@@ -172,7 +231,7 @@ func (r *Runner) PlanEpisodes(ctx context.Context, now time.Time, req ManualRequ
 			return batch, fmt.Errorf("%w: %s", ErrAuthorization, reason)
 		}
 	}
-	if len(needs) > 0 {
+	if len(needs) > 0 && !req.LocalPreview && len(r.availableKinds(route.DownloadKinds)) > 0 && r.availableKinds(route.DownloadKinds)[0] == rules.SourceKindBT {
 		plan, err := r.findSources(ctx, needs, titles)
 		batch.Partial = plan.round.Partial || err != nil
 		for _, q := range plan.round.Queries {
@@ -203,7 +262,11 @@ func (r *Runner) manualEpisode(ctx context.Context, req ManualRequest, job regis
 	from := job.UpgradeFrom
 	if len(existing) == 1 {
 		active := existing[0]
-		if !active.ValidGrant() || active.Authorization != registry.JobAuthorizationManual || !strings.EqualFold(active.TargetQuality, item.TargetQuality) ||
+		if active.State.ClosesCoordinate() {
+			item.SkipReason = "active_job"
+			return nil
+		}
+		if ((req.Torrent != nil || req.File != "" || req.Source != "") && !req.DryRun && active.Route != job.Route) || !active.ValidGrant() || active.Authorization != registry.JobAuthorizationManual || !strings.EqualFold(active.TargetQuality, item.TargetQuality) ||
 			(active.UpgradeFrom == nil) != (from == nil) || from != nil && *from != *active.UpgradeFrom {
 			item.SkipReason = "active_job"
 			return nil
@@ -216,8 +279,12 @@ func (r *Runner) manualEpisode(ctx context.Context, req ManualRequest, job regis
 		item.Job = job
 		return nil
 	}
+	create := r.cfg.Store.CreateJob
+	if req.RestrictedAgent {
+		create = r.cfg.Store.CreateAgentJob
+	}
 	var err error
-	item.Job, err = r.cfg.Store.CreateJob(ctx, job)
+	item.Job, err = create(ctx, job)
 	if errors.Is(err, store.ErrExists) {
 		item.SkipReason = "active_job"
 		return nil
@@ -265,14 +332,12 @@ func (r *Runner) trustedTitles(ctx context.Context, title *registry.Title) ([]st
 
 // AdvanceJob limits joint searches to the command's own jobs.
 func (r *Runner) AdvanceJob(ctx context.Context, jobID int64, batch ...int64) (registry.DownloadJob, JobStep, error) {
+	if err := r.cfg.Store.CheckDispatch(); err != nil {
+		return registry.DownloadJob{}, JobStep{}, err
+	}
 	if len(batch) == 0 {
 		batch = []int64{jobID}
 	}
-	unlock, err := r.cfg.Locks.LockScheduler(ctx)
-	if err != nil {
-		return registry.DownloadJob{}, JobStep{}, err
-	}
-	defer unlock()
 	job, err := r.cfg.Store.GetJob(ctx, jobID)
 	if err != nil {
 		return registry.DownloadJob{}, JobStep{}, err

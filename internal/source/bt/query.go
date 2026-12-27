@@ -2,6 +2,7 @@ package bt
 
 import (
 	"context"
+	"fmt"
 	"slices"
 	"strings"
 
@@ -21,10 +22,7 @@ func (c *ProwlarrClient) SearchQueries(ctx context.Context, queries []string, ca
 		return nil, nil
 	}
 
-	merged := make([]Release, 0, 32)
-	seenHash := make(map[string]int, 32)
-	hashedNames := make(map[string]bool, 32)
-	seenHashlessNames := make(map[string]int, 32)
+	var groups [][]Release
 	var failures []error
 	for _, query := range queries {
 		releases, err := c.Search(ctx, query, categories)
@@ -32,9 +30,23 @@ func (c *ProwlarrClient) SearchQueries(ctx context.Context, queries []string, ca
 			observe(query, len(releases), err)
 		}
 		if err != nil {
+			if len(query) <= 256 && !strings.ContainsAny(query, ":/=?&%\r\n") && !strings.Contains(query, c.cfg.APIKey) {
+				err = fmt.Errorf("query %q: %w", query, err)
+			}
 			failures = append(failures, err)
 			continue
 		}
+		groups = append(groups, releases)
+	}
+	return mergeReleases(groups), failures
+}
+
+func mergeReleases(groups [][]Release) []Release {
+	merged := make([]Release, 0, 32)
+	seenHash := make(map[string]int, 32)
+	hashedNames := make(map[string]bool, 32)
+	seenHashlessNames := make(map[string]int, 32)
+	for _, releases := range groups {
 		for _, release := range releases {
 			key := releaseNameKey(release)
 			if hash := releaseInfoHash(release); hash != "" {
@@ -66,7 +78,7 @@ func (c *ProwlarrClient) SearchQueries(ctx context.Context, queries []string, ca
 			return r.DownloadURL == "" && releaseInfoHash(r) == "" && hashedNames[releaseNameKey(r)]
 		})
 	}
-	return merged, failures
+	return merged
 }
 
 // releaseInfoHash is the release's infohash, or "" when it cannot be known from
@@ -86,7 +98,10 @@ func releaseInfoHash(release Release) string {
 // the same indexer. It is only a stand-in for a hash that cannot be determined,
 // never a stronger fact than a hash.
 func releaseNameKey(release Release) string {
-	return selector.Normalize(release.Title) + "|" + strings.ToLower(strings.TrimSpace(release.Indexer))
+	if release.IndexerID > 0 {
+		return fmt.Sprintf("%s|id:%d", selector.Normalize(release.Title), release.IndexerID)
+	}
+	return selector.Normalize(release.Title) + "|name:" + strings.ToLower(strings.TrimSpace(release.Indexer))
 }
 
 // normalizeQueries trims, drops empties, de-duplicates case-insensitively and

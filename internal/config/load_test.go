@@ -59,8 +59,19 @@ func TestLoadSourcesExample(t *testing.T) {
 	if len(doc.Pan) != 0 {
 		t.Error("example must not enable pan search")
 	}
-	if len(doc.BT) != 1 || doc.BT[0].Downloader.Kind != "qbittorrent" {
-		t.Errorf("bt = %+v, want one prowlarr/qbittorrent entry", doc.BT)
+	if len(doc.BT)+len(doc.Indexers)+len(doc.Downloaders)+len(doc.Drives) != 0 || doc.HasLegacyPanTransfer() || doc.BuiltinSearch || doc.Automation.Enabled {
+		t.Error("example must leave search, downloads and automatic saving opt-in")
+	}
+	optional := regexp.MustCompile(`(?m)^# drives:\n(?:# [^\n]*\n)+`).FindString(string(raw))
+	sample, err := ParseSources([]byte(regexp.MustCompile(`(?m)^# `).ReplaceAllString(optional, "")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := sample.Services.Validate(); err != nil {
+		t.Fatal(err)
+	}
+	if len(sample.Drives) != 1 || len(sample.Indexers) != 1 || len(sample.Downloaders) != 1 || sample.DefaultDownloaderID != sample.Downloaders[0].ID {
+		t.Fatal("incomplete optional service example")
 	}
 	// The shipped example is copied verbatim by new users, so its media root must
 	// be an absolute placeholder — never the reference deployment's NAS path

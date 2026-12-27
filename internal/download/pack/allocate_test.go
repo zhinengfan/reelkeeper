@@ -117,3 +117,17 @@ func TestAllocateRejectsConflictingHash(t *testing.T) {
 		t.Errorf("missing manifest hid torrent: %v", got)
 	}
 }
+
+func TestAllocateOnlyCountsBestQualityForEachEpisode(t *testing.T) {
+	a, b, c := offer("A", 1, 2, 3), offer("B", 1), offer("C", 2, 3)
+	a.Managed, a.Seeders = true, 99
+	a.Priority = map[int]int{1: 2, 2: 3, 3: 0}
+	b.Priority = map[int]int{1: 3}
+	c.Priority = map[int]int{2: 3, 3: 2}
+	want := map[int]string{1: "B", 2: "C", 3: "C"}
+	for _, offers := range [][]Offer{{a, b, c}, {c, b, a}} {
+		if got := Allocate([]int{1, 2, 3}, offers); !maps.Equal(got, want) {
+			t.Fatalf("allocation=%v", got)
+		}
+	}
+}

@@ -33,10 +33,11 @@ func TestCommitUpgradeRechecksOwnershipAndIsAtomic(t *testing.T) {
 			defer s.Close()
 			ctx := context.Background()
 			_, err = s.db.ExecContext(ctx, `
+INSERT INTO title(tmdb_id,media_type,state) VALUES(101,'tv','available');
 INSERT INTO episode(tmdb_id,season,episode,state) VALUES(101,1,1,'materialized');
 INSERT INTO download_job(media_type,tmdb_id,season,episode,target_quality,state,attempt_no,created_at,updated_at,authorization,upgrade_from)
 VALUES('tv',101,1,1,'1080p','completed',1,1,1,'manual',NULL),('tv',101,1,1,'2160p','ingesting',1,1,1,'manual',1);
-INSERT INTO download_attempt(job_id,generation,created_at,updated_at) VALUES(1,1,1,1),(2,1,1,1);
+INSERT INTO download_attempt(job_id,generation,created_at,updated_at,downloader_kind) VALUES(1,1,1,1,'bt'),(2,1,1,1,'bt');
 INSERT INTO artifact(tmdb_id,season,episode,path,kind,task_id,format,bytes) VALUES(101,1,1,'/old.mkv','mp4',1,'mkv',10);
 INSERT INTO download_attempt_episode(attempt_id,season,episode,state,library_path,bytes,sha256,artifact_id,updated_at,measured_quality)
 VALUES(1,1,1,'registered','/old.mkv',10,'old',1,1,'1080p'),(2,1,1,'published','/new.mkv',20,'new',NULL,1,'2160p');
@@ -49,8 +50,12 @@ VALUES(1,'tv',101,1,1,'committed','1:2','/stage/old',1,3,'old',10,'mkv','/old.mk
 				t.Fatal(err)
 			}
 			_, err = s.CommitDownloadIngest(ctx, 2, 1)
+			want := ErrArtifactConflict
+			if tc.name == "canceled" || tc.name == "excluded" || tc.name == "withdrawn" {
+				want = ErrRegistrationDenied
+			}
 			if tc.before == "" && err != nil || tc.before != "" && err == nil ||
-				tc.before != "" && tc.name != "event failure" && !errors.Is(err, ErrArtifactConflict) {
+				tc.before != "" && tc.name != "event failure" && !errors.Is(err, want) {
 				t.Fatalf("commit = %v", err)
 			}
 			a, err := s.GetArtifact(ctx, 1)

@@ -290,3 +290,37 @@ func TestSearchWithClosedRoundGate(t *testing.T) {
 		t.Errorf("closed gate returned %v", err)
 	}
 }
+
+func TestBackgroundPauseLeavesPlaybackAndOtherSitesAlone(t *testing.T) {
+	gates := NewSiteGateRegistry()
+	defer gates.Close()
+	gates.PauseBackground("slow")
+	var hits atomic.Int32
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		hits.Add(1)
+		w.Header().Set("Retry-After", "900")
+		w.WriteHeader(http.StatusServiceUnavailable)
+	}))
+	defer server.Close()
+	search := func(key string, purpose Purpose) error {
+		c := New(Config{Key: key, API: server.URL, Purpose: purpose}).ShareRoundState(nil, gates)
+		_, err := c.Search(context.Background(), key)
+		return err
+	}
+	if err := search("slow", PurposeBackground); !errors.Is(err, ErrEndpointsCoolingDown) || hits.Load() != 0 {
+		t.Fatalf("background request admitted: %v", err)
+	}
+	for _, tc := range []struct {
+		key     string
+		purpose Purpose
+	}{{"slow", PurposePlayback}, {"healthy", PurposeBackground}} {
+		start := time.Now()
+		err := search(tc.key, tc.purpose)
+		if until, pause := BackgroundSiteFailure(err); !pause || until.Before(start.Add(15*time.Minute)) {
+			t.Fatalf("lost the service deadline: %v (%v)", until, err)
+		}
+	}
+	if hits.Load() != 2 {
+		t.Fatalf("requests = %d, want two independent probes", hits.Load())
+	}
+}

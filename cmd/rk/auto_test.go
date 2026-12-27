@@ -617,10 +617,7 @@ func TestAutoFindSourcesScoresAcrossSites(t *testing.T) {
 		{Key: "site1", Name: "站一", API: stub.srv.URL + "/site1/api.php/provide/vod/", Referer: stub.srv.URL + "/", Alive: true},
 		{Key: "site2", Name: "站二", API: stub.srv.URL + "/site2/api.php/provide/vod/", Referer: stub.srv.URL + "/", Alive: true},
 	}
-	finder, err := newAutoSourceFinder(sites, nil, nil, nil, 5*time.Second, func(string, ...any) {})
-	if err != nil {
-		t.Fatalf("newAutoSourceFinder: %v", err)
-	}
+	finder := newAutoSourceFinder(sites, nil, 5*time.Second, func(string, ...any) {})
 
 	name, year, origin := "黑暗荣耀", 2022, "KR"
 	result, err := finder.FindSources(context.Background(), lifecycle.SourceRequest{
@@ -653,13 +650,10 @@ func TestAutoFindSourcesReportsTheSelectionTable(t *testing.T) {
 	sites := []config.CMSSource{
 		{Key: "site1", Name: "站一", API: stub.srv.URL + "/site1/api.php/provide/vod/", Referer: stub.srv.URL + "/", Alive: true},
 	}
-	finder, err := newAutoSourceFinder(sites, nil, nil, nil, 5*time.Second, func(string, ...any) {})
-	if err != nil {
-		t.Fatalf("newAutoSourceFinder: %v", err)
-	}
+	finder := newAutoSourceFinder(sites, nil, 5*time.Second, func(string, ...any) {})
 
 	name, year := "黑暗荣耀", 2022
-	_, err = finder.FindSources(context.Background(), lifecycle.SourceRequest{
+	_, err := finder.FindSources(context.Background(), lifecycle.SourceRequest{
 		Title: &registry.Title{NameZH: &name, Year: &year},
 		Year:  2022,
 	})

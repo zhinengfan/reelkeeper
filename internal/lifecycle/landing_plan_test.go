@@ -11,13 +11,7 @@ import (
 
 	"github.com/zhinengfan/reelkeeper/internal/download"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
-	"github.com/zhinengfan/reelkeeper/internal/rules"
 )
-
-// PR5 wiring: lifecycle is a strategy consumer of the already-merged planner.
-// The fake below records calls and returns a canned PlanReport; it never creates
-// a real download job, executes qB or writes a file. The counts in these tests
-// are the evidence that the seam is called once per Advance and not fanned out.
 
 const btPermitRules = `match:
   auto_accept_score: 0.85
@@ -33,13 +27,13 @@ lifecycle:
     enabled: false
 `
 
-type fakeLandingPlanner struct {
+type fixtureReports struct {
 	reports map[int64]download.PlanReport
 	errs    map[int64]error
 	calls   []int64
 }
 
-func (p *fakeLandingPlanner) PlanTitle(_ context.Context, _ time.Time, tmdbID int64) (download.PlanReport, error) {
+func (p *fixtureReports) ReportForTitle(tmdbID int64) (download.PlanReport, error) {
 	p.calls = append(p.calls, tmdbID)
 	if err := p.errs[tmdbID]; err != nil {
 		return download.PlanReport{}, err
@@ -50,7 +44,7 @@ func (p *fakeLandingPlanner) PlanTitle(_ context.Context, _ time.Time, tmdbID in
 	return download.PlanReport{}, nil
 }
 
-func (p *fakeLandingPlanner) count(tmdbID int64) int {
+func (p *fixtureReports) count(tmdbID int64) int {
 	count := 0
 	for _, id := range p.calls {
 		if id == tmdbID {
@@ -78,7 +72,7 @@ type intentAwarePlanner struct {
 	calls   []int64
 }
 
-func (p *intentAwarePlanner) PlanTitle(_ context.Context, _ time.Time, tmdbID int64) (download.PlanReport, error) {
+func (p *intentAwarePlanner) ReportForTitle(tmdbID int64) (download.PlanReport, error) {
 	p.calls = append(p.calls, tmdbID)
 	if p.allowed[tmdbID] {
 		return queuedReport(tmdbID), nil
@@ -115,15 +109,6 @@ func seedBTSource(t *testing.T, env *testEnv, tmdbID int64, season, episode int)
 	}
 }
 
-func loadTitle(t *testing.T, env *testEnv, tmdbID int64) *registry.Title {
-	t.Helper()
-	title, err := env.st.GetTitle(context.Background(), tmdbID)
-	if err != nil {
-		t.Fatal(err)
-	}
-	return title
-}
-
 func writeRealArtifact(t *testing.T, env *testEnv, tmdbID int64, season, episode int, path, kind string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {
@@ -146,8 +131,8 @@ func TestBTSourcedWithPlannerQueuesAndStaysSourced(t *testing.T) {
 	env.seedTitle(t, 700, registry.StateSourced, "BT剧")
 	seedBTSource(t, env, 700, 1, 1)
 
-	planner := &fakeLandingPlanner{reports: map[int64]download.PlanReport{700: queuedReport(700)}}
-	engine := env.newEngine(WithLandingPlanner(planner))
+	planner := &fixtureReports{reports: map[int64]download.PlanReport{700: queuedReport(700)}}
+	engine := env.newEngine(WithLandingReports(planner))
 
 	step, err := engine.Advance(ctx, 700)
 	if err != nil {
@@ -195,8 +180,8 @@ func TestBTSourcedWithoutPlannerKeepsChannelUnsupported(t *testing.T) {
 
 	engine := env.newEngine(WithMaterializer(failMaterializer(t)))
 	step, err := engine.Advance(ctx, 701)
-	if err == nil || !errors.Is(err, ErrNoDownloader) {
-		t.Fatalf("Advance error = %v, want ErrNoDownloader", err)
+	if err == nil || !errors.Is(err, ErrNoLandingReport) {
+		t.Fatalf("Advance error = %v, want ErrNoLandingReport", err)
 	}
 	if step.Reason != ReasonChannelUnsupported {
 		t.Fatalf("step = %+v, want channel_unsupported", step)
@@ -212,11 +197,11 @@ func TestBTSourcedWithoutSaveIntentKeepsChannelUnsupported(t *testing.T) {
 	env.seedTitle(t, 702, registry.StateSourced, "无保存意图")
 	seedBTSource(t, env, 702, 1, 1)
 
-	planner := &fakeLandingPlanner{}
-	engine := env.newEngine(WithMaterializer(failMaterializer(t)), WithLandingPlanner(planner))
+	planner := &fixtureReports{}
+	engine := env.newEngine(WithMaterializer(failMaterializer(t)), WithLandingReports(planner))
 	step, err := engine.Advance(ctx, 702)
-	if err == nil || !errors.Is(err, ErrNoDownloader) {
-		t.Fatalf("Advance error = %v, want ErrNoDownloader", err)
+	if err == nil || !errors.Is(err, ErrNoLandingReport) {
+		t.Fatalf("Advance error = %v, want ErrNoLandingReport", err)
 	}
 	if step.Reason != ReasonChannelUnsupported {
 		t.Fatalf("step = %+v, want channel_unsupported when no intent covers the title", step)
@@ -234,8 +219,8 @@ func TestBTSourcedMaterializesWhenEveryEpisodeHasALocalFile(t *testing.T) {
 	path := filepath.Join(env.dir, "media", "已落地BT (2020)", "已落地BT S01E01.mkv")
 	writeRealArtifact(t, env, 703, 1, 1, path, "mp4")
 
-	planner := &fakeLandingPlanner{}
-	engine := env.newEngine(WithMaterializer(failMaterializer(t)), WithLandingPlanner(planner))
+	planner := &fixtureReports{}
+	engine := env.newEngine(WithMaterializer(failMaterializer(t)), WithLandingReports(planner))
 	step, err := engine.Advance(ctx, 703)
 	if err != nil {
 		t.Fatalf("Advance: %v", err)
@@ -258,8 +243,8 @@ func TestSavePlansQueuedJobsPreserveAvailableAndWatching(t *testing.T) {
 		env := newTestEnv(t, defaultRules)
 		env.seedTitle(t, 710, registry.StateAvailable, "可播剧")
 		env.putUserState(t, 710, boolPtr(true), intPtr(1), int64Ptr(time.Now().Unix()))
-		planner := &fakeLandingPlanner{reports: map[int64]download.PlanReport{710: queuedReport(710)}}
-		engine := env.newEngine(WithLandingPlanner(planner))
+		planner := &fixtureReports{reports: map[int64]download.PlanReport{710: queuedReport(710)}}
+		engine := env.newEngine(WithLandingReports(planner))
 
 		step, err := engine.Advance(ctx, 710)
 		if err != nil {
@@ -281,10 +266,10 @@ func TestSavePlansQueuedJobsPreserveAvailableAndWatching(t *testing.T) {
 		env := newTestEnv(t, defaultRules)
 		env.seedTitle(t, 711, registry.StateWatching, "观看剧")
 		env.putUserState(t, 711, boolPtr(true), intPtr(8), int64Ptr(time.Now().Unix()))
-		planner := &fakeLandingPlanner{reports: map[int64]download.PlanReport{711: queuedReport(711)}}
+		planner := &fixtureReports{reports: map[int64]download.PlanReport{711: queuedReport(711)}}
 		engine := env.newEngine(
 			WithEpisodeTotal(func(context.Context, *registry.Title) (int, error) { return 8, nil }),
-			WithLandingPlanner(planner),
+			WithLandingReports(planner),
 		)
 
 		step, err := engine.Advance(ctx, 711)
@@ -306,8 +291,8 @@ func TestSavePlanErrorsSurfaceWithoutChangingStateDecision(t *testing.T) {
 	env := newTestEnv(t, defaultRules)
 	env.seedTitle(t, 720, registry.StateAvailable, "规划出错")
 	env.putUserState(t, 720, boolPtr(true), intPtr(2), int64Ptr(time.Now().Unix()))
-	planner := &fakeLandingPlanner{errs: map[int64]error{720: errors.New("planner boom")}}
-	engine := env.newEngine(WithLandingPlanner(planner))
+	planner := &fixtureReports{errs: map[int64]error{720: errors.New("planner boom")}}
+	engine := env.newEngine(WithLandingReports(planner))
 
 	step, err := engine.Advance(ctx, 720)
 	if err != nil {
@@ -344,7 +329,7 @@ func TestSavePlansOnlyForExplicitOnIntent(t *testing.T) {
 		env := newTestEnv(t, defaultRules)
 		env.seedTitle(t, tc.tmdbID, registry.StateAvailable, "意图"+tc.label)
 		env.putUserState(t, tc.tmdbID, boolPtr(true), nil, nil)
-		engine := env.newEngine(WithLandingPlanner(planner))
+		engine := env.newEngine(WithLandingReports(planner))
 		step, err := engine.Advance(ctx, tc.tmdbID)
 		if err != nil {
 			t.Fatalf("%s Advance: %v", tc.label, err)
@@ -363,68 +348,96 @@ func TestSavePlansOnlyForExplicitOnIntent(t *testing.T) {
 	}
 }
 
-// existingTaskStep: the old "any artifact row for the title" answer is gone.
-
-func TestExistingTaskStepRequiresExactCoordinateKindAndFile(t *testing.T) {
+func TestLandingRequiresRegisteredLocalVideoKindForMKV(t *testing.T) {
+	const id = 799
 	ctx := context.Background()
-	decision := rules.RouteDecision{Action: rules.ActionDownload, Download: true, DownloadKinds: []string{"bt"}}
+	env := newTestEnv(t, defaultRules)
+	env.seedTitle(t, id, registry.StateSourced, "本地视频")
+	env.seedCoordSource(t, id, "bt", "fixture", 1, 1, 10)
+	reports := &fixtureReports{reports: map[int64]download.PlanReport{id: {Considered: 1}}}
+	engine := env.newEngine(WithLandingReports(reports))
 
-	t.Run("one landed episode does not suppress another", func(t *testing.T) {
-		env := newTestEnv(t, defaultRules)
-		env.seedTitle(t, 800, registry.StateSourced, "逐集BT")
-		source := registry.Source{TMDBID: int64Ptr(800), Season: intPtr(1), Episode: intPtr(1), Kind: stringPtr("bt")}
-		other := filepath.Join(env.dir, "media", "逐集BT S01E02.mkv")
-		writeRealArtifact(t, env, 800, 1, 2, other, "mp4")
+	row := registry.Artifact{
+		TMDBID: int64Ptr(id), Season: intPtr(1), Episode: intPtr(1),
+		Path: stringPtr(filepath.Join(env.dir, "unknown.mkv")), Format: stringPtr("mkv"),
+	}
+	writeFile(t, *row.Path, "fixture")
+	if err := env.st.WriteArtifact(ctx, &row); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(env.dir, "S01E01.mkv")
+	writeFile(t, path, "fixture")
+	if step, err := engine.Advance(ctx, id); err != nil || step.Reason != ReasonDownloadWaiting || env.state(t, id) != registry.StateSourced {
+		t.Fatalf("missing kind or unregistered file counted as landed: step=%+v err=%v", step, err)
+	}
 
-		engine := env.newEngine()
-		if step := engine.existingTaskStep(ctx, loadTitle(t, env, 800), source, decision); step != nil {
-			t.Fatalf("step = %+v, want nil: E02 must not suppress planning for E01", step)
-		}
-		want := filepath.Join(env.dir, "media", "逐集BT S01E01.mkv")
-		writeRealArtifact(t, env, 800, 1, 1, want, "mp4")
-		if step := engine.existingTaskStep(ctx, loadTitle(t, env, 800), source, decision); step == nil || step.Reason != ReasonExistingTask {
-			t.Fatalf("step = %+v, want existing_task for the matching episode", step)
-		}
-	})
+	row.Path, row.Kind = &path, stringPtr(" Mp4 ")
+	if err := env.st.WriteArtifact(ctx, &row); err != nil {
+		t.Fatal(err)
+	}
+	if step, err := engine.Advance(ctx, id); err != nil || step.To != registry.StateMaterialized || env.state(t, id) != registry.StateMaterialized {
+		t.Fatalf("registered MKV did not land: step=%+v err=%v", step, err)
+	}
+}
 
-	t.Run("missing artifact file is not done", func(t *testing.T) {
-		env := newTestEnv(t, defaultRules)
-		env.seedTitle(t, 801, registry.StateSourced, "缺失文件")
-		source := registry.Source{TMDBID: int64Ptr(801), Season: intPtr(1), Episode: intPtr(1), Kind: stringPtr("bt")}
-		missing := filepath.Join(env.dir, "media", "缺失文件 S01E01.mkv")
-		if err := env.st.WriteArtifact(ctx, &registry.Artifact{
-			TMDBID: int64Ptr(801), Season: intPtr(1), Episode: intPtr(1),
-			Path: stringPtr(missing), Kind: stringPtr("mp4"),
-		}); err != nil {
-			t.Fatal(err)
-		}
-		if step := env.newEngine().existingTaskStep(ctx, loadTitle(t, env, 801), source, decision); step != nil {
-			t.Fatalf("step = %+v, want nil: a missing file is not done", step)
-		}
-	})
-
-	t.Run("kind is checked for both landing channels", func(t *testing.T) {
+func TestLandingRequiresVerifiedEpisodeFile(t *testing.T) {
+	for _, kind := range []string{"pan", "bt"} {
 		for _, tc := range []struct {
-			name, sourceKind, artifactKind string
-			wantExisting                   bool
+			name, ext, artifactKind string
+			unscoped                bool
+			change                  func(string) error
 		}{
-			{"bt with strm is not a landing copy", "bt", "strm", false},
-			{"bt with real local file is done", "bt", "mp4", true},
-			{"pan with real local file is done", "pan", "mp4", true},
+			{"title-level source", ".mkv", "mp4", true, nil},
+			{"stream", ".strm", "strm", false, nil},
+			{"mislabeled stream", ".strm", "mp4", false, nil},
+			{"stream with video extension", ".mp4", "strm", false, nil},
+			{"unknown registered kind", ".mkv", "other", false, nil},
+			{"missing file", ".mp4", "mp4", false, os.Remove},
+			{"empty file", ".mp4", "mp4", false, func(path string) error { return os.Truncate(path, 0) }},
+			{"directory", ".mp4", "mp4", false, func(path string) error {
+				if err := os.Remove(path); err != nil {
+					return err
+				}
+				return os.Mkdir(path, 0o700)
+			}},
+			{"symlink", ".mp4", "mp4", false, func(path string) error {
+				if err := os.Rename(path, path+".target"); err != nil {
+					return err
+				}
+				return os.Symlink(path+".target", path)
+			}},
 		} {
-			t.Run(tc.name, func(t *testing.T) {
+			t.Run(kind+"/"+tc.name, func(t *testing.T) {
+				ctx := context.Background()
+				const id = 800
 				env := newTestEnv(t, defaultRules)
-				env.seedTitle(t, 802, registry.StateSourced, "渠道种类")
-				source := registry.Source{TMDBID: int64Ptr(802), Season: intPtr(1), Episode: intPtr(1), Kind: stringPtr(tc.sourceKind)}
-				path := filepath.Join(env.dir, "media", "渠道种类 S01E01."+tc.artifactKind)
-				writeRealArtifact(t, env, 802, 1, 1, path, tc.artifactKind)
-				step := env.newEngine().existingTaskStep(ctx, loadTitle(t, env, 802), source, decision)
-				if got := step != nil && step.Reason == ReasonExistingTask; got != tc.wantExisting {
-					t.Fatalf("existing_task = %t, want %t (step %+v)", got, tc.wantExisting, step)
+				env.seedTitle(t, id, registry.StateSourced, "核对文件")
+				if tc.unscoped {
+					env.seedSource(t, id, kind, "private", 10)
+				} else {
+					env.seedCoordSource(t, id, kind, "private", 1, 1, 10)
+				}
+				path := filepath.Join(env.dir, "S01E01"+tc.ext)
+				writeRealArtifact(t, env, id, 1, 1, path, tc.artifactKind)
+				if tc.change != nil {
+					if err := tc.change(path); err != nil {
+						t.Fatal(err)
+					}
+				}
+				writeRealArtifact(t, env, id, 1, 2, filepath.Join(env.dir, "S01E02.mkv"), "mp4")
+				reports := &fixtureReports{reports: map[int64]download.PlanReport{id: {Considered: 1}}}
+				engine := env.newEngine(WithLandingReports(reports), WithMaterializer(failMaterializer(t)))
+				step, err := engine.Advance(ctx, id)
+				if err != nil || step.Reason != ReasonDownloadWaiting || step.To != registry.StateSourced || env.state(t, id) != registry.StateSourced {
+					t.Fatalf("unverified file counted as landed: step=%+v err=%v", step, err)
+				}
+				rows, err := env.aux.ListArtifactsByTitle(ctx, id)
+				if err != nil || len(rows) != 2 {
+					t.Fatalf("expected both original artifacts to remain, got %v err=%v", rows, err)
 				}
 			})
 		}
-	})
+	}
 }
 
 func TestMaterializeScopeLocalFirstAndConflicts(t *testing.T) {
@@ -532,4 +545,144 @@ func TestMaterializeScopeLocalFirstAndConflicts(t *testing.T) {
 			t.Fatalf("withdrawn = %+v, want only E01", withdrawn)
 		}
 	})
+}
+
+func TestLandingReportForEachSaveChannel(t *testing.T) {
+	for _, kind := range []string{"pan", "bt"} {
+		t.Run(kind, func(t *testing.T) {
+			const id = 771
+			ctx := context.Background()
+			env := newTestEnv(t, `routing:
+  - purpose: save
+    grant: intent
+    when: {}
+    action: download
+    prefer: [pan, bt]
+  - purpose: play
+    when: {}
+    prefer: [cms]
+download:
+  auto: true
+  kinds: [pan, bt]
+`)
+			env.seedTitle(t, id, registry.StateSourced, "两集")
+			for _, episode := range []int{1, 2} {
+				env.seedCoordSource(t, id, kind, "private-source", 2, episode, 10)
+			}
+			reports := &fixtureReports{reports: map[int64]download.PlanReport{}, errs: map[int64]error{}}
+			engine := env.newEngine(WithLandingReports(reports), WithMaterializer(failMaterializer(t)))
+			advance := func(report download.PlanReport, wantState registry.State, reason, contains string, failed bool) {
+				t.Helper()
+				reports.reports[id] = report
+				before := reports.count(id)
+				step, err := engine.Advance(ctx, id)
+				if (err != nil) != failed || step.To != wantState || env.state(t, id) != wantState ||
+					step.Reason != reason || !strings.Contains(step.Detail, contains) || strings.Contains(step.Detail, "private-source") {
+					t.Fatalf("step=%+v err=%v, want %s %q containing %q", step, err, wantState, reason, contains)
+				}
+				if reports.count(id) != before+1 {
+					t.Fatal("expected one lookup of the shared report")
+				}
+			}
+			advance(queuedReport(id), registry.StateSourced, ReasonDownloadQueued, "queued=1", false)
+			advance(download.PlanReport{Waiting: []download.PlanWait{{TMDBID: id, Season: 2, Episode: 2, Reason: "capacity", JobID: 42}}}, registry.StateSourced, ReasonDownloadQueued, "capacity", false)
+			reports.errs[id] = errors.New("report offline")
+			advance(download.PlanReport{}, registry.StateSourced, ReasonFailed, "report offline", true)
+			delete(reports.errs, id)
+			advance(download.PlanReport{Errors: []string{"executor unavailable"}}, registry.StateSourced, ReasonFailed, "executor unavailable", true)
+			writeRealArtifact(t, env, id, 2, 1, filepath.Join(env.dir, "S02E01.mkv"), "mp4")
+			writeRealArtifact(t, env, id, 1, 2, filepath.Join(env.dir, "S01E02.mkv"), "mp4")
+			writeRealArtifact(t, env, id, 2, 2, filepath.Join(env.dir, "S02E02.strm"), "strm")
+			waiting := download.PlanReport{Considered: 2, Skipped: []download.PlanSkip{
+				{TMDBID: id, Season: 2, Episode: 1, Reason: "local_present"},
+				{TMDBID: id, Season: 2, Episode: 2, Reason: "episode_dates_missing"},
+			}}
+			advance(waiting, registry.StateSourced, ReasonDownloadWaiting, "episode_dates_missing", false)
+			advance(waiting, registry.StateSourced, ReasonDownloadWaiting, "S02E02", false)
+			writeRealArtifact(t, env, id, 2, 2, filepath.Join(env.dir, "S02E02.mp4"), "mp4")
+			advance(download.PlanReport{Skipped: []download.PlanSkip{{TMDBID: id, Reason: "active_job"}}},
+				registry.StateSourced, ReasonExistingTask, "active", false)
+			advance(download.PlanReport{}, registry.StateMaterialized, "", "registered local file", false)
+		})
+	}
+}
+
+func TestCMSPlaybackSurvivesHigherPrioritySaveRows(t *testing.T) {
+	for _, kind := range []string{"pan", "bt"} {
+		t.Run(kind, func(t *testing.T) {
+			const id = 772
+			env := newTestEnv(t, `routing:
+  - when: {}
+    action: download
+    prefer: [pan, bt, cms]
+download:
+  auto: true
+  kinds: [pan, bt]
+`)
+			env.seedTitle(t, id, registry.StateSourced, "混合来源")
+			env.seedCoordSource(t, id, kind, "private", 1, 1, 100)
+			env.seedCoordSource(t, id, "cms", "demo|12", 1, 1, 10)
+			reports := &fixtureReports{errs: map[int64]error{id: errors.New("save failed")}}
+			engine := env.newEngine(WithLandingReports(reports), WithMaterializer(MaterializerFunc(func(ctx context.Context, req MaterializeRequest) (*MaterializeResult, error) {
+				if len(req.Sources) != 1 || sourceKind(req.Sources[0]) != "cms" || len(req.Episodes) != 1 {
+					t.Fatal("playback got non-CMS inputs")
+				}
+				return &MaterializeResult{Artifacts: []registry.Artifact{{
+					Season: intPtr(1), Episode: intPtr(1), Path: stringPtr(filepath.Join(env.dir, "play.strm")), Kind: stringPtr("strm"),
+				}}}, nil
+			})))
+			step, err := engine.Advance(context.Background(), id)
+			if err != nil || step.To != registry.StateMaterialized || env.state(t, id) != registry.StateMaterialized {
+				t.Fatalf("download blocked playback: %+v err=%v", step, err)
+			}
+			if reports.count(id) != 0 {
+				t.Fatal("CMS playback consulted a save report")
+			}
+		})
+	}
+}
+
+type unavailableArtifacts struct{ err error }
+
+func (s unavailableArtifacts) ListArtifactsByTitle(context.Context, int64) ([]registry.Artifact, error) {
+	return nil, s.err
+}
+
+func TestSaveEvidenceFailureIsVisibleAndRetryable(t *testing.T) {
+	const id = 773
+	ctx := context.Background()
+	env := newTestEnv(t, defaultRules)
+	env.seedTitle(t, id, registry.StateSourced, "已有任务")
+	env.seedCoordSource(t, id, "bt", "private", 1, 1, 20)
+	env.seedCoordSource(t, id, "pan", "private", 1, 1, 30)
+	reports := &fixtureReports{reports: map[int64]download.PlanReport{id: {Considered: 1}}}
+	failure := errors.New("artifact lookup unavailable")
+	engine := env.newEngine(WithLandingReports(reports), WithArtifacts(unavailableArtifacts{failure}))
+	step, err := engine.Advance(ctx, id)
+	if !errors.Is(err, failure) || step.Reason != ReasonFailed || !strings.Contains(step.Detail, failure.Error()) || env.state(t, id) != registry.StateSourced {
+		t.Fatalf("artifact failure was hidden: step=%+v err=%v", step, err)
+	}
+	reports.reports[id] = download.PlanReport{Skipped: []download.PlanSkip{{TMDBID: id, Reason: "active_job"}}}
+	step, err = engine.Advance(ctx, id)
+	if err != nil || step.Reason != ReasonExistingTask || step.To != registry.StateSourced {
+		t.Fatalf("active job did not suppress local checks: step=%+v err=%v", step, err)
+	}
+	reports.reports[id] = download.PlanReport{Skipped: []download.PlanSkip{{TMDBID: id, Season: 1, Episode: 1, Reason: "local_present"}}}
+	writeRealArtifact(t, env, id, 1, 1, filepath.Join(env.dir, "S01E01.mkv"), "mp4")
+	step, err = env.newEngine(WithLandingReports(reports)).Advance(ctx, id)
+	if err != nil || step.To != registry.StateMaterialized || reports.count(id) != 3 {
+		t.Fatalf("rechecking one episode with two historical sources failed: step=%+v err=%v", step, err)
+	}
+}
+
+func TestSaveSkipDoesNotHideWatchProgress(t *testing.T) {
+	const id = 774
+	env := newTestEnv(t, defaultRules)
+	env.seedTitle(t, id, registry.StateAvailable, "继续观看")
+	env.putUserState(t, id, boolPtr(true), intPtr(2), int64Ptr(time.Now().Unix()))
+	reports := &fixtureReports{reports: map[int64]download.PlanReport{id: {Skipped: []download.PlanSkip{{TMDBID: id, Reason: "route_permission"}}}}}
+	step, err := env.newEngine(WithLandingReports(reports)).Advance(context.Background(), id)
+	if err != nil || step.To != registry.StateWatching || !strings.Contains(step.Detail, "route_permission") {
+		t.Fatalf("watch progress or save reason lost: step=%+v err=%v", step, err)
+	}
 }

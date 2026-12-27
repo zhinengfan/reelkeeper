@@ -125,14 +125,9 @@ func CopyContext(ctx context.Context, dst io.Writer, src io.Reader) (int64, erro
 	return io.Copy(dst, contextReader{ctx, src})
 }
 
-func digest(ctx context.Context, src *os.File, dst io.Writer, size int64) (string, error) {
+func digest(ctx context.Context, src *os.File, size int64) (string, error) {
 	h := sha256.New()
-	if dst != nil {
-		dst = io.MultiWriter(dst, h)
-	} else {
-		dst = h
-	}
-	n, err := CopyContext(ctx, dst, src)
+	n, err := CopyContext(ctx, h, src)
 	if err != nil {
 		return "", err
 	}
@@ -180,7 +175,7 @@ func HashLocalFile(ctx context.Context, path string) (string, int64, error) {
 		return "", 0, err
 	}
 	defer f.Close()
-	hash, err := digest(ctx, f, nil, info.Size())
+	hash, err := digest(ctx, f, info.Size())
 	if err == nil {
 		current, statErr := os.Lstat(path)
 		if statErr != nil {
@@ -193,30 +188,16 @@ func HashLocalFile(ctx context.Context, path string) (string, int64, error) {
 	return hash, info.Size(), err
 }
 
-func PublishHardlinkOnly(ctx context.Context, guard *RootGuard, src, dst string, prepared PreparedFile) (PublishedFile, error) {
-	return publishCore(ctx, guard, src, dst, &prepared, false, false)
-}
-
-func PublishCopyIdempotent(ctx context.Context, guard *RootGuard, src, dst string, allowEmpty bool) (PublishedFile, error) {
-	return publishCore(ctx, guard, src, dst, nil, allowEmpty, false)
-}
-
-func CanReuseContent(ctx context.Context, guard *RootGuard, src, dst string) (bool, error) {
-	result, err := publishCore(ctx, guard, src, dst, nil, true, true)
-	return result.Adopted, err
-}
-
 type publication struct {
 	guard     *RootGuard
 	dest, dir string
 	parent    os.FileInfo
 	source    *os.File
 	info      os.FileInfo
-	prepared  *PreparedFile
-	probe     bool
+	prepared  PreparedFile
 }
 
-func publishCore(ctx context.Context, guard *RootGuard, src, dst string, prepared *PreparedFile, allowEmpty, probe bool) (PublishedFile, error) {
+func PublishHardlinkOnly(ctx context.Context, guard *RootGuard, src, dst string, prepared PreparedFile) (PublishedFile, error) {
 	if err := ctx.Err(); err != nil {
 		return PublishedFile{}, err
 	}
@@ -227,15 +208,8 @@ func publishCore(ctx context.Context, guard *RootGuard, src, dst string, prepare
 	if err != nil {
 		return PublishedFile{}, err
 	}
-	p := publication{guard: guard, dest: dest, dir: filepath.Dir(dest), prepared: prepared, probe: probe}
-	if probe {
-		p.parent, err = os.Stat(p.dir)
-		if os.IsNotExist(err) {
-			return PublishedFile{}, nil
-		}
-	} else {
-		_, p.parent, err = EnsureDirWithinRoot(guard, p.dir)
-	}
+	p := publication{guard: guard, dest: dest, dir: filepath.Dir(dest), prepared: prepared}
+	_, p.parent, err = EnsureDirWithinRoot(guard, p.dir)
 	if err != nil {
 		return PublishedFile{}, err
 	}
@@ -246,47 +220,21 @@ func publishCore(ctx context.Context, guard *RootGuard, src, dst string, prepare
 	if err != nil && !os.IsNotExist(err) {
 		return PublishedFile{}, err
 	}
-	if existing == nil && probe {
-		return PublishedFile{}, nil
+	if existing != nil {
+		return p.finish(ctx, existing, true)
 	}
-	if existing != nil && prepared != nil {
-		return p.finish(ctx, existing, true, prepared.SHA256)
-	}
-	p.source, p.info, err = openSource(src, allowEmpty)
+	p.source, p.info, err = openSource(src, false)
 	if err != nil {
 		return PublishedFile{}, err
 	}
 	defer p.source.Close()
-	if existing != nil {
-		return p.finish(ctx, existing, true, "")
+	if !prepared.matches(dest, p.info) {
+		return PublishedFile{}, ErrSourceInvalid
 	}
-	if prepared != nil {
-		if !prepared.matches(dest, p.info) {
-			return PublishedFile{}, ErrSourceInvalid
-		}
-		if err = publishSyncFile(p.source); err != nil {
-			return PublishedFile{}, err
-		}
-		return p.link(ctx, src, p.info, prepared.SHA256)
-	}
-	tmp, err := os.CreateTemp(p.dir, ".rk-publish-*")
-	if err != nil {
+	if err = publishSyncFile(p.source); err != nil {
 		return PublishedFile{}, err
 	}
-	reserved, err := tmp.Stat()
-	if err != nil {
-		tmp.Close()
-		return PublishedFile{}, err
-	}
-	defer removeIfSame(tmp.Name(), reserved)
-	hash, info, err := writeCopy(ctx, p.source, tmp, p.info.Size())
-	if closeErr := tmp.Close(); err == nil {
-		err = closeErr
-	}
-	if err != nil {
-		return PublishedFile{}, err
-	}
-	return p.link(ctx, tmp.Name(), info, hash)
+	return p.link(ctx)
 }
 
 func (f PreparedFile) matches(dest string, info os.FileInfo) bool {
@@ -294,17 +242,17 @@ func (f PreparedFile) matches(dest string, info os.FileInfo) bool {
 	return ok && f.Path == dest && f.Dev == dev && f.Ino == ino && f.Size > 0 && f.Size == info.Size()
 }
 
-func (p publication) link(ctx context.Context, path string, info os.FileInfo, hash string) (PublishedFile, error) {
+func (p publication) link(ctx context.Context) (PublishedFile, error) {
 	if err := p.guard.CheckDir(p.dir, p.parent); err != nil {
 		return PublishedFile{}, err
 	}
-	if !unchanged(path, info) || !unchanged(p.source.Name(), p.info) {
+	if !unchanged(p.source.Name(), p.info) {
 		return PublishedFile{}, ErrSourceInvalid
 	}
 	if err := ctx.Err(); err != nil {
 		return PublishedFile{}, err
 	}
-	if err := linkFile(path, p.dest); err != nil {
+	if err := linkFile(p.source.Name(), p.dest); err != nil {
 		if !os.IsExist(err) {
 			return PublishedFile{}, err
 		}
@@ -312,17 +260,17 @@ func (p publication) link(ctx context.Context, path string, info os.FileInfo, ha
 		if err != nil {
 			return PublishedFile{}, err
 		}
-		return p.finish(ctx, existing, true, hash)
+		return p.finish(ctx, existing, true)
 	}
-	result, err := p.finish(ctx, info, false, hash)
+	result, err := p.finish(ctx, p.info, false)
 	if err != nil {
-		removeIfSame(p.dest, info)
+		removeIfSame(p.dest, p.info)
 		_ = publishSyncDir(p.dir)
 	}
 	return result, err
 }
 
-func (p publication) finish(ctx context.Context, info os.FileInfo, adopted bool, hash string) (PublishedFile, error) {
+func (p publication) finish(ctx context.Context, info os.FileInfo, adopted bool) (PublishedFile, error) {
 	if err := p.guard.CheckDir(p.dir, p.parent); err != nil {
 		return PublishedFile{}, err
 	}
@@ -332,12 +280,8 @@ func (p publication) finish(ctx context.Context, info os.FileInfo, adopted bool,
 	if !info.Mode().IsRegular() {
 		return PublishedFile{}, conflict(p.guard, p.dest, "symlink or non-regular file", info.Mode())
 	}
-	if p.prepared != nil {
-		if !p.prepared.matches(p.dest, info) {
-			return PublishedFile{}, conflict(p.guard, p.dest, "prepared identity mismatch", info.Mode())
-		}
-	} else if info.Size() != p.info.Size() {
-		return PublishedFile{}, conflict(p.guard, p.dest, "content_mismatch", info.Mode())
+	if !p.prepared.matches(p.dest, info) {
+		return PublishedFile{}, conflict(p.guard, p.dest, "prepared identity mismatch", info.Mode())
 	}
 	file, err := p.guard.OpenRegular(p.dest)
 	if err != nil {
@@ -351,31 +295,20 @@ func (p publication) finish(ctx context.Context, info os.FileInfo, adopted bool,
 	if !sameFileSnapshot(info, opened) {
 		return PublishedFile{}, conflict(p.guard, p.dest, "destination changed", info.Mode())
 	}
-	if adopted && !p.probe {
+	if adopted {
 		if err = publishSyncFile(file); err != nil {
 			return PublishedFile{}, err
 		}
 	}
-	if adopted || p.prepared != nil {
-		if hash == "" && p.prepared == nil {
-			hash, err = digest(ctx, p.source, nil, p.info.Size())
-			if err != nil {
-				return PublishedFile{}, err
-			}
-		}
-		actual, err := digest(ctx, file, nil, info.Size())
-		if err != nil {
-			return PublishedFile{}, err
-		}
-		if !strings.EqualFold(actual, hash) {
-			return PublishedFile{}, conflict(p.guard, p.dest, "content_mismatch", info.Mode())
-		}
-		hash = actual
+	hash, err := digest(ctx, file, info.Size())
+	if err != nil {
+		return PublishedFile{}, err
 	}
-	if !p.probe {
-		if err = publishSyncDir(p.dir); err != nil {
-			return PublishedFile{}, err
-		}
+	if !strings.EqualFold(hash, p.prepared.SHA256) {
+		return PublishedFile{}, conflict(p.guard, p.dest, "content_mismatch", info.Mode())
+	}
+	if err = publishSyncDir(p.dir); err != nil {
+		return PublishedFile{}, err
 	}
 	if err = p.guard.CheckDir(p.dir, p.parent); err != nil {
 		return PublishedFile{}, err
@@ -395,19 +328,4 @@ func (p publication) finish(ctx context.Context, info os.FileInfo, adopted bool,
 	}
 	dev, ino, _ := rootDeviceInode(info)
 	return PublishedFile{PreparedFile: PreparedFile{Path: p.dest, Dev: dev, Ino: ino, Size: info.Size(), SHA256: hash}, Adopted: adopted}, nil
-}
-
-func writeCopy(ctx context.Context, source, tmp *os.File, size int64) (string, os.FileInfo, error) {
-	hash, err := digest(ctx, source, tmp, size)
-	if err != nil {
-		return "", nil, err
-	}
-	if err = tmp.Chmod(0o644); err != nil {
-		return "", nil, err
-	}
-	info, err := tmp.Stat()
-	if err != nil {
-		return "", nil, err
-	}
-	return hash, info, publishSyncFile(tmp)
 }

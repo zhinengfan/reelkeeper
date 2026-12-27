@@ -15,14 +15,16 @@ import (
 
 // SyncResult is the observable outcome of `rk library sync`.
 type SyncResult struct {
-	OK              bool     `json:"ok"`
-	TokenConfigured bool     `json:"token_configured"`
-	FeiniuReachable bool     `json:"feiniu_reachable"`
-	Records         int      `json:"records"`
-	UserStates      int      `json:"user_states"`
-	Watching        int      `json:"watching"`
-	Skipped         int      `json:"skipped"`
-	Warnings        []string `json:"warnings,omitempty"`
+	UserStateFeeds
+	OK              bool                  `json:"ok"`
+	TokenConfigured bool                  `json:"token_configured"`
+	FeiniuReachable bool                  `json:"feiniu_reachable"`
+	Records         int                   `json:"records"`
+	UserStates      int                   `json:"user_states"`
+	Watching        int                   `json:"watching"`
+	Skipped         int                   `json:"skipped"`
+	Warnings        []string              `json:"warnings,omitempty"`
+	Favorites       *store.FavoriteResult `json:"favorites,omitempty"`
 	// Notes are informational: a record resolved by scoring instead of a literal
 	// name, a season that was skipped, a favorite whose id is not in the registry.
 	Notes []string `json:"notes,omitempty"`
@@ -30,9 +32,8 @@ type SyncResult struct {
 
 // SyncLibrary pulls 飞牛 favorites and watch progress, writes user_state, and advances titles
 // that just started being watched from Available to Watching. Without FNTV_TOKEN it returns a
-// successful result with an explanatory warning and performs no network or database work —
-// the media library does not depend on this command (inotify is the primary path), so a
-// missing token is never an error. A record whose title is unknown, or in a state without a
+// successful result with an explanatory warning and suspends any active follow enrollment.
+// A playback record whose title is unknown, or in a state without a
 // legal edge to Watching, is skipped with a warning; its user_state row is still written
 // (useful for routing and pruning regardless).
 func SyncLibrary(ctx context.Context, engine *Engine, client *FeiniuClient) (*SyncResult, error) {
@@ -41,10 +42,26 @@ func SyncLibrary(ctx context.Context, engine *Engine, client *FeiniuClient) (*Sy
 		client = NewFeiniuClient(FeiniuConfig{})
 	}
 
-	fetched, err := client.FetchUserState(ctx)
+	var favoriteErr error
+	if engine != nil {
+		if st, ok := engine.store.(interface {
+			ReconcileFavorites(context.Context, store.FavoriteReader) (store.FavoriteResult, error)
+		}); ok {
+			sync, err := st.ReconcileFavorites(ctx, client.FetchFavoriteSnapshot)
+			if err != nil && !store.IsFavoriteReadError(err) {
+				return result, err
+			}
+			if sync.Reason != store.FavoriteDisabled {
+				result.Favorites = &sync
+				favoriteErr = err
+			}
+		}
+	}
+	fetched, err := client.fetchUserState(ctx, result.Favorites != nil, favoriteErr)
 	if fetched != nil {
 		result.TokenConfigured = client.TokenConfigured()
 		result.FeiniuReachable = fetched.Reachable
+		result.UserStateFeeds = fetched.UserStateFeeds
 		result.Warnings = append(result.Warnings, fetched.Warnings...)
 		result.Notes = append(result.Notes, fetched.Notes...)
 	}
@@ -118,17 +135,13 @@ func SyncLibrary(ctx context.Context, engine *Engine, client *FeiniuClient) (*Sy
 
 		switch title.State {
 		case registry.StateAvailable:
-			step, advanceErr := engine.Advance(ctx, record.TMDBID)
-			if advanceErr != nil || step == nil || step.Action == ActionBlocked {
+			// A progress sync may advance viewing state, never run a save planner.
+			step := engine.transition(ctx, title, registry.StateWatching, ActionWatch, fmt.Sprintf("watched_to=%d", *record.WatchedTo))
+			engine.logStep(ctx, step)
+			if step.Action == ActionBlocked {
 				result.Skipped++
-				message := "unknown error"
-				if advanceErr != nil {
-					message = advanceErr.Error()
-				} else if step != nil && step.Err != nil {
-					message = step.Err.Error()
-				}
 				result.Warnings = append(result.Warnings,
-					fmt.Sprintf("title %d has progress but cannot advance from Available to Watching: %s", record.TMDBID, message))
+					fmt.Sprintf("title %d has progress but cannot advance from Available to Watching: %v", record.TMDBID, step.Err))
 				continue
 			}
 			if step.To == registry.StateWatching {

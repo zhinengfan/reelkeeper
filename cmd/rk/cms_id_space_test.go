@@ -128,10 +128,7 @@ func TestAutoFinderDoesNotPersistACrossSpaceLocator(t *testing.T) {
 
 	nameZH := "谷雨"
 	title := &registry.Title{NameZH: &nameZH, MediaType: "tv", TMDBID: 1}
-	finder, err := newAutoSourceFinder(site.cmssources(false), nil, nil, nil, 2*time.Second, nil)
-	if err != nil {
-		t.Fatalf("newAutoSourceFinder: %v", err)
-	}
+	finder := newAutoSourceFinder(site.cmssources(false), nil, 2*time.Second, nil)
 	result, err := finder.FindSources(context.Background(), lifecycle.SourceRequest{
 		Title: title,
 		Year:  2017,
@@ -149,10 +146,7 @@ func TestAutoFinderDoesNotPersistACrossSpaceLocator(t *testing.T) {
 	}
 
 	// Control: a declared-shared mirror is a normal source.
-	sharedFinder, err := newAutoSourceFinder(site.cmssources(true), nil, nil, nil, 2*time.Second, nil)
-	if err != nil {
-		t.Fatalf("newAutoSourceFinder(shared): %v", err)
-	}
+	sharedFinder := newAutoSourceFinder(site.cmssources(true), nil, 2*time.Second, nil)
 	sharedResult, err := sharedFinder.FindSources(context.Background(), lifecycle.SourceRequest{
 		Title: title,
 		Year:  2017,

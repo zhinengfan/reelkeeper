@@ -187,7 +187,7 @@ func (e *Engine) LibraryCapacity(ctx context.Context, opts LibraryCapacityOption
 				}
 				evidence := prunedDeletionEvidence(facts)
 				if evidence.Eligible {
-					protected, err := saveIntentProtects(ctx, e.store, facts.TMDBID, facts.Season, facts.Episode)
+					protected, err := e.store.SaveProtected(ctx, facts.TMDBID, facts.Season, facts.Episode)
 					if err != nil {
 						return nil, fmt.Errorf("library capacity: %s: %w", ReasonSaveIntentLookupError, err)
 					}

@@ -301,3 +301,63 @@ download:
 		}
 	}
 }
+
+func TestFavoriteNeedsItsOwnGrantAndNeverChangesPlayback(t *testing.T) {
+	const existing = `  - when: {}
+    prefer: [cms]
+`
+	const save = `  - purpose: save
+    grant: follow_favorite
+    when: {}
+    prefer: [pan, bt]
+    action: download
+    target_quality: 2160p
+`
+	const enabled = "download: {auto: true, kinds: [bt]}\nrouting:\n"
+	title := &registry.Title{TMDBID: 1, MediaType: "tv"}
+	for _, tc := range []struct {
+		name, body string
+		allow      bool
+	}{
+		{"old playback rule still first", existing + save, false},
+		{"confirmed override", save + existing, true},
+		{"legacy download does not opt in", "  - when: {}\n    action: download\n    prefer: [bt]\n", false},
+		{"unscoped save does not opt in", strings.Replace(save, "grant: follow_favorite", "", 1), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			engine := loadTestEngine(t, enabled+tc.body, "corrections: []\n")
+			d := engine.RouteFor(title, true, RouteFavorite)
+			if d.Allows("bt") != tc.allow || d.Allows("pan") {
+				t.Fatalf("grant: %+v", d)
+			}
+			if tc.allow {
+				for _, mode := range []RouteMode{RouteAuto, RouteManual, RouteSave} {
+					other := engine.RouteFor(title, true, mode)
+					if other.Download || !other.Allows("cms") {
+						t.Fatalf("mode %v changed: %+v", mode, other)
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestPurposeSpecificRulesStayIndependent(t *testing.T) {
+	e := loadTestEngine(t, `download: {auto: false, kinds: [bt]}
+routing:
+  - purpose: play
+    when: {}
+    prefer: [cms]
+  - purpose: save
+    grant: manual
+    when: {}
+    action: download
+    prefer: [bt]
+`, "corrections: []\n")
+	for _, mode := range []RouteMode{RouteAuto, RouteManual, RouteSave, RouteFavorite} {
+		d := e.RouteFor(&registry.Title{}, false, mode)
+		if d.Allows("bt") != (mode == RouteManual) {
+			t.Fatalf("mode %d: %+v", mode, d)
+		}
+	}
+}

@@ -57,16 +57,13 @@ func newYearlyCMSStub(t *testing.T) *httptest.Server {
 func yearlySourceFinder(t *testing.T, srv *httptest.Server) *autoSourceFinder {
 	t.Helper()
 	t.Setenv("TMDB_API_KEY", "") // documented fallback: one S01E01, no network
-	finder, err := newAutoSourceFinder([]config.CMSSource{{
+	finder := newAutoSourceFinder([]config.CMSSource{{
 		Key:     "stub",
 		Name:    "测试站",
 		API:     srv.URL + "/api.php/provide/vod/",
 		Referer: srv.URL + "/",
 		Alive:   true,
-	}}, nil, nil, nil, 5*time.Second, func(string, ...any) {})
-	if err != nil {
-		t.Fatalf("newAutoSourceFinder: %v", err)
-	}
+	}}, nil, 5*time.Second, func(string, ...any) {})
 	return finder
 }
 

@@ -15,19 +15,24 @@ import (
 )
 
 type Runner struct {
-	cfg Config
+	service  *dispatch
+	input    *StoredPayload
+	handoff  *StoredPayload
+	shareRef string
+	kinds    []string
+	delivery *Drive
+	cfg      Config
 }
 
 func New(cfg Config) (*Runner, error) {
-	if cfg.Policy == nil || cfg.Store == nil || cfg.Adapter == nil {
-		return nil, errors.New("download: policy, store and downloader adapter are required")
+	if cfg.Policy == nil || cfg.Store == nil || cfg.Adapter == nil && len(cfg.Drives) == 0 && len(cfg.Instances) == 0 {
+		return nil, errors.New("download: policy, store and a delivery channel are required")
 	}
 	for name, path := range map[string]string{
-		"media root":         cfg.MediaRoot,
-		"private directory":  cfg.PrivateDir,
-		"staging directory":  cfg.StagingDir,
-		"lock directory":     cfg.LockDir,
-		"download save path": cfg.SavePath,
+		"media root":        cfg.MediaRoot,
+		"private directory": cfg.PrivateDir,
+		"staging directory": cfg.StagingDir,
+		"lock directory":    cfg.LockDir,
 	} {
 		if strings.TrimSpace(path) == "" || !filepath.IsAbs(path) {
 			return nil, fmt.Errorf("download: %s must be an absolute path", name)
@@ -36,20 +41,49 @@ func New(cfg Config) (*Runner, error) {
 	if libraryfile.WithinRoot(cfg.MediaRoot, cfg.StagingDir) || libraryfile.WithinRoot(cfg.MediaRoot, cfg.PrivateDir) {
 		return nil, errors.New("download: private payload/staging directories must be outside the media scan root")
 	}
-	if strings.TrimSpace(cfg.Category) == "" {
+	if cfg.Adapter != nil && !filepath.IsAbs(cfg.SavePath) {
+		return nil, errors.New("download: download save path must be an absolute path")
+	}
+	if cfg.Adapter != nil && strings.TrimSpace(cfg.Category) == "" {
 		return nil, errors.New("download: an explicit adapter category is required for exact reconciliation")
 	}
 	if err := rules.ValidateDownloadRules(cfg.Policy.DownloadConfig()); err != nil {
 		return nil, err
 	}
-	if cfg.AdapterKind == "" {
-		cfg.AdapterKind = cfg.Adapter.Kind()
+	if cfg.Adapter != nil {
+		if cfg.AdapterKind == "" {
+			cfg.AdapterKind = cfg.Adapter.Kind()
+		}
+		if cfg.AdapterInstanceID == "" {
+			cfg.AdapterInstanceID = cfg.Adapter.InstanceID()
+		}
+		if cfg.AdapterKind == "" || cfg.AdapterInstanceID == "" {
+			return nil, errors.New("download: adapter kind/instance are required")
+		}
+		if cfg.Indexer == nil {
+			cfg.Indexer, _ = cfg.Adapter.(BTIndexer)
+		}
 	}
-	if cfg.AdapterInstanceID == "" {
-		cfg.AdapterInstanceID = cfg.Adapter.InstanceID()
+	if err := validateDrives(&cfg); err != nil {
+		return nil, err
 	}
-	if cfg.AdapterKind == "" || cfg.AdapterInstanceID == "" {
-		return nil, errors.New("download: adapter kind/instance are required")
+	if len(cfg.Instances) != 0 {
+		instances := make(map[string]Instance, len(cfg.Instances))
+		for id, endpoint := range cfg.Instances {
+			if endpoint.Driver == nil || id == "" || endpoint.Driver.InstanceID() != id || endpoint.Driver.Kind() != "bt" ||
+				!filepath.IsAbs(endpoint.SavePath) || endpoint.Category == "" || endpoint.Identity == "" {
+				return nil, fmt.Errorf("download: incomplete downloader instance %q", id)
+			}
+			instances[id] = endpoint
+		}
+		cfg.Instances = instances
+		if cfg.Adapter != nil {
+			e, ok := instances[cfg.AdapterInstanceID]
+			if !ok || e.SavePath != cfg.SavePath || e.Category != cfg.Category {
+				return nil, errors.New("download: default target is not in the instance catalog")
+			}
+			cfg.Adapter, cfg.Identity = e.Driver, e.Identity
+		}
 	}
 	if cfg.Payloads == nil {
 		payloads, err := NewFilePayloadStore(cfg.PrivateDir)
@@ -92,7 +126,11 @@ func (r *Runner) adapterHandle(id string) ExternalHandle {
 }
 
 func (r *Runner) matchesAttemptTarget(attempt registry.DownloadAttempt) bool {
-	return attempt.DownloaderKind == r.cfg.AdapterKind && attempt.DownloaderInstanceID == r.cfg.AdapterInstanceID &&
+	if attempt.IsDelivery() {
+		d := r.delivery
+		return d != nil && attempt.DownloaderInstanceID == d.ID && attempt.Category != nil && *attempt.Category == d.Identity && attempt.SavePath != nil && *attempt.SavePath == r.deliveryRoot(*d)
+	}
+	return r.cfg.Adapter != nil && attempt.DownloaderKind == r.cfg.AdapterKind && attempt.DownloaderInstanceID == r.cfg.AdapterInstanceID &&
 		attempt.SavePath != nil && filepath.Clean(*attempt.SavePath) == filepath.Clean(r.cfg.SavePath) &&
 		attempt.Category != nil && *attempt.Category == r.cfg.Category
 }
@@ -184,25 +222,40 @@ func (r *Runner) wait(ctx context.Context, job registry.DownloadJob, reason, det
 
 func (r *Runner) fail(ctx context.Context, job registry.DownloadJob, class, detail string) (registry.DownloadJob, error) {
 	out, err := r.transition(ctx, job, registry.JobFailed, registry.JobTransition{ErrorClass: class, ErrorDetail: detail})
-	if err != nil || job.AttemptNo == 0 {
+	if err != nil {
 		return out, err
 	}
-	attempts, err := r.cfg.Store.ListAttempts(ctx, job.ID)
-	if err != nil || len(attempts) == 0 {
-		return out, err
-	}
-	a := attempts[0]
-	if a.Generation == job.AttemptNo && a.ExternalID != nil && a.FailureClass != nil && *a.FailureClass == "selection_pending" && r.matchesAttemptTarget(a) {
-		if err := r.releaseSelection(ctx, *a.ExternalID); err != nil {
-			return out, fmt.Errorf("%w: %s", ErrSelectionPending, selectionReason(err))
-		}
-	}
-	return out, nil
+	return out, r.releasePendingSelection(ctx, out)
 }
 
 func (r *Runner) failStep(ctx context.Context, job registry.DownloadJob, class, detail string) (registry.DownloadJob, string, error) {
 	out, err := r.fail(ctx, job, class, detail)
 	return out, class, err
+}
+
+func (r *Runner) waitForStep(ctx context.Context, job registry.DownloadJob, reason, review string) (registry.DownloadJob, string, error) {
+	failures := job.StepFailures + 1
+	var when int64
+	if failures >= r.policyConfig().MaxAttempts {
+		reason = review
+	} else {
+		when = r.now().Add(r.backoff(failures)).Unix()
+	}
+	out, err := r.transition(ctx, job, registry.JobWaiting, registry.JobTransition{
+		StepFailed: true, ResumeState: job.State, WaitReason: reason, NextAttemptAt: &when, ErrorClass: reason,
+	})
+	return out, reason, err
+}
+
+func (r *Runner) recheckAt(last *int64, checks int) time.Time {
+	if checks == 0 || last == nil {
+		return time.Time{}
+	}
+	return time.Unix(*last, 0).Add(r.backoff(checks)).Truncate(time.Second)
+}
+
+func (r *Runner) canRecheck(last *int64, checks int) bool {
+	return checks < r.policyConfig().MaxAttempts && !r.recheckAt(last, checks).After(r.now())
 }
 
 func (r *Runner) backoff(attempt int) time.Duration {

@@ -606,7 +606,7 @@ func (p *libraryRepairPlanner) planMissingArtifact(ctx context.Context, check Ar
 	}
 
 	if repairKeepsLocalEvidence(check.Kind) {
-		protected, err := saveIntentProtects(ctx, p.engine.store, key.tmdbID, key.season, key.episode)
+		protected, err := p.engine.store.SaveProtected(ctx, key.tmdbID, key.season, key.episode)
 		if check.downloadOwned || protected || err != nil {
 			detail := "keep missing local file registration for download repair"
 			if err != nil {

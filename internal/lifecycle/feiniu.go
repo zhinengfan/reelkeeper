@@ -33,6 +33,7 @@ const DefaultFeiniuBase = "http://127.0.0.1:8005"
 // (inotify still makes files appear) and turns every token endpoint into a
 // no-op, never an error.
 type FeiniuConfig struct {
+	Signing    *fntv.SigningConfig
 	BaseURL    string        // Defaults to DefaultFeiniuBase.
 	Token      string        // Empty = token features disabled.
 	Timeout    time.Duration // Per-request timeout; zero means 20s.
@@ -63,7 +64,13 @@ func NewFeiniuClient(cfg FeiniuConfig) *FeiniuClient {
 		}
 		hc = &http.Client{Timeout: timeout}
 	}
-	return &FeiniuClient{baseURL: base, token: strings.TrimSpace(cfg.Token), signing: fntv.SigningFromEnv(), hc: hc}
+	signing := fntv.SigningFromEnv()
+	if cfg.Signing != nil {
+		signing = *cfg.Signing
+	}
+	client := *hc
+	client.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	return &FeiniuClient{baseURL: base, token: strings.TrimSpace(cfg.Token), signing: signing, hc: &client}
 }
 
 // TokenConfigured reports whether FNTV_TOKEN was supplied.
@@ -98,7 +105,7 @@ func (c *FeiniuClient) Summary(ctx context.Context) (*FeiniuSummary, error) {
 		return nil, fmt.Errorf("feiniu: decode mediadb/sum: %w", err)
 	}
 	if summary.Code != 0 && summary.Code != 200 {
-		return summary, fmt.Errorf("feiniu: mediadb/sum code %d: %s", summary.Code, summary.Message)
+		return summary, fmt.Errorf("feiniu: mediadb/sum code %d", summary.Code)
 	}
 	return summary, nil
 }
@@ -117,10 +124,16 @@ type WatchRecord struct {
 	LastSeen  *int64 `json:"last_seen,omitempty"`
 }
 
+type UserStateFeeds struct {
+	FavoritesRead bool `json:"favorites_read"`
+	PlaybackRead  bool `json:"playback_read"`
+}
+
 // FetchResult is one library sync fetch. Notes are informational observations (a skipped
 // season, a name matched through scoring instead of a literal name) that must not look
 // like failures; Warnings are records that could not be used.
 type FetchResult struct {
+	UserStateFeeds
 	Records   []WatchRecord `json:"records,omitempty"`
 	Warnings  []string      `json:"warnings,omitempty"`
 	Notes     []string      `json:"notes,omitempty"`
@@ -132,6 +145,12 @@ type FetchResult struct {
 // empty result with an explanatory warning and a nil error: the media library keeps
 // working through inotify, and `rk library sync` is not a hard dependency.
 func (c *FeiniuClient) FetchUserState(ctx context.Context) (*FetchResult, error) {
+	return c.fetchUserState(ctx, false, nil)
+}
+
+// When following is enabled the store has already consumed the full
+// favorite snapshot. Only playback fields may enter the per-row write path.
+func (c *FeiniuClient) fetchUserState(ctx context.Context, following bool, favoriteErr error) (*FetchResult, error) {
 	result := &FetchResult{}
 	if c == nil || !c.TokenConfigured() {
 		result.Warnings = append(result.Warnings,
@@ -150,8 +169,12 @@ func (c *FeiniuClient) FetchUserState(ctx context.Context) (*FetchResult, error)
 		result.Reachable = true
 	}
 
-	favorites, favoriteErr := c.fetchFavorites(ctx)
+	var favorites []WatchRecord
+	if !following {
+		favorites, favoriteErr = c.fetchFavorites(ctx)
+	}
 	if favoriteErr == nil {
+		result.FavoritesRead = true
 		result.Reachable = true
 	} else {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("cannot read FNTV favorites: %v", favoriteErr))
@@ -162,6 +185,10 @@ func (c *FeiniuClient) FetchUserState(ctx context.Context) (*FetchResult, error)
 	// that owns the registry and therefore the only one that can map a name.
 	plays, playNotes, playErr := c.fetchPlays(ctx)
 	if playErr == nil {
+		result.PlaybackRead = true
+		for i := range plays {
+			plays[i].Favorited = nil
+		}
 		result.Reachable = true
 		result.Notes = append(result.Notes, playNotes...)
 	} else {
@@ -187,7 +214,10 @@ func (c *FeiniuClient) fetchFavorites(ctx context.Context) ([]WatchRecord, error
 	yes := true
 	records, err := decodeWatchRecords(body, &yes)
 	if err != nil {
-		return nil, fmt.Errorf("decode favorite/list: %w", err)
+		return nil, errors.New("invalid favorite/list response")
+	}
+	for i := range records {
+		records[i].WatchedTo, records[i].LastSeen = nil, nil
 	}
 	return records, nil
 }
@@ -199,7 +229,7 @@ func (c *FeiniuClient) fetchPlays(ctx context.Context) ([]WatchRecord, []string,
 	}
 	records, notes, err := decodeWatchRecordsShape(body, playRecordShape())
 	if err != nil {
-		return nil, notes, fmt.Errorf("decode play/list: %w", err)
+		return nil, notes, errors.New("invalid play/list response")
 	}
 	return records, notes, nil
 }
@@ -209,7 +239,7 @@ func (c *FeiniuClient) do(ctx context.Context, method, path string, body []byte)
 	target := c.baseURL + path
 	req, err := http.NewRequestWithContext(ctx, method, target, bytes.NewReader(body))
 	if err != nil {
-		return nil, fmt.Errorf("feiniu: build %s %s: %w", method, path, err)
+		return nil, fmt.Errorf("feiniu: invalid endpoint for %s %s", method, path)
 	}
 	req.Header.Set("User-Agent", "rk/1.0 (+reelkeeper)")
 	req.Header.Set("Accept", "application/json")
@@ -230,19 +260,27 @@ func (c *FeiniuClient) do(ctx context.Context, method, path string, body []byte)
 		req.Header.Set("authx", feiniuAuthx(c.signing, method, path, body))
 	}
 
-	resp, err := c.hc.Do(req)
+	hc := *c.hc
+	hc.CheckRedirect = func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }
+	resp, err := hc.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("feiniu: %s %s: %w", method, path, err)
+		if ctx.Err() != nil {
+			return nil, ctx.Err()
+		}
+		return nil, fmt.Errorf("feiniu: %s %s request failed", method, path)
 	}
 	defer resp.Body.Close()
 
-	raw, err := io.ReadAll(io.LimitReader(resp.Body, 8<<20))
-	if err != nil {
-		return nil, fmt.Errorf("feiniu: read %s %s: %w", method, path, err)
-	}
 	if resp.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("feiniu: %s %s: HTTP %d: %s",
-			method, path, resp.StatusCode, snippet(raw))
+		return nil, fmt.Errorf("feiniu: %s %s: HTTP %d", method, path, resp.StatusCode)
+	}
+	const maxBody = 8 << 20
+	raw, err := io.ReadAll(io.LimitReader(resp.Body, maxBody+1))
+	if err != nil {
+		return nil, fmt.Errorf("feiniu: read %s %s failed", method, path)
+	}
+	if len(raw) > maxBody {
+		return nil, errors.New("feiniu: response too large")
 	}
 	return raw, nil
 }

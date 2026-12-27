@@ -20,6 +20,9 @@ func TestSeasonFromIndexThroughFileSelectionAndIngest(t *testing.T) {
 	c := a.candidates[0]
 	e := &e2eServers{}
 	e.prowlarr = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		if serveIndexList(w, r) {
+			return
+		}
 		switch r.URL.Path {
 		case "/api/v1/search":
 			_ = json.NewEncoder(w).Encode([]map[string]any{{

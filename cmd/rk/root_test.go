@@ -71,7 +71,7 @@ func TestRootHelpCommands(t *testing.T) {
 		}
 	}
 	for _, name := range []string{
-		"artifact", "auto", "completion", "db", "discover", "doctor", "download",
+		"agent", "panel", "artifact", "auto", "completion", "db", "discover", "doctor", "download",
 		"episode", "events", "help", "library", "match", "queue", "rules", "scan",
 		"serve", "source", "status", "version",
 	} {

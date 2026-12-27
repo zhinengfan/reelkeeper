@@ -1,6 +1,7 @@
 package bt
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
@@ -15,19 +16,9 @@ import (
 	"time"
 )
 
-const (
-	// DefaultProwlarrTimeout bounds one search request when the config leaves
-	// Timeout at zero.
-	DefaultProwlarrTimeout = 30 * time.Second
-
-	// maxTorrentBytes caps a .torrent download. Real torrents are a few hundred
-	// KB; anything near this limit is a misbehaving indexer, not a torrent.
-	maxTorrentBytes = 16 << 20
-
-	// maxSearchBody caps the JSON search response. A 200 MB body would exhaust
-	// memory long before it decoded.
-	maxSearchBody = 8 << 20
-)
+// DefaultProwlarrTimeout bounds legacy requests. SearchWithStatus uses the
+// shorter of that timeout and the remaining per-source budget.
+const DefaultProwlarrTimeout = 30 * time.Second
 
 // DefaultCategories searches TV (5000) and movies (2000) in Prowlarr's
 // newznab-style category space. Callers may override them per search.
@@ -36,25 +27,27 @@ var DefaultCategories = []int{5000, 2000}
 // ProwlarrConfig is one Prowlarr endpoint. APIKey comes from an environment
 // variable (PROWLARR_API_KEY by default) and must never be written to disk.
 type ProwlarrConfig struct {
-	URL     string        // Base URL, e.g. http://prowlarr:9696.
-	APIKey  string        // X-Api-Key value; empty is rejected by NewProwlarr.
-	Timeout time.Duration // Whole-request timeout; zero means DefaultProwlarrTimeout.
+	IndexerIDs []int
+	URL        string        // Base URL, e.g. http://prowlarr:9696.
+	APIKey     string        `json:"-"` // X-Api-Key value; empty is rejected by NewProwlarr.
+	Timeout    time.Duration // Whole-request timeout; zero means DefaultProwlarrTimeout.
 }
 
 // Release is one search hit, already normalized to what selection needs.
 type Release struct {
-	GUID        string    // Prowlarr's stable release id when supplied.
+	GUID        string    `json:"-"` // Prowlarr's stable release id when supplied.
 	Title       string    // Torrent name, the only text later naming may use.
 	Size        int64     // Bytes reported by the indexer (an estimate, like seeders).
 	Seeders     int       // Indexer's estimate; qBittorrent's real swarm may differ.
-	Indexer     string    // Prowlarr indexer display name, for diagnostics.
-	DownloadURL string    // Prowlarr proxy or external .torrent URL.
-	MagnetURL   string    // Only a real magnet: URI; preferred because qB can fetch it directly.
+	Indexer     string    // Indexer display name, for diagnostics.
+	IndexerID   int       // Prowlarr ID within the configured instance.
+	DownloadURL string    `json:"-"` // Prowlarr proxy or external .torrent URL.
+	MagnetURL   string    `json:"-"` // Only a real magnet: URI; preferred because qB can fetch it directly.
 	PublishDate time.Time // Zero when the indexer omitted or malformed it.
 
 	// InfoURL is the indexer's human page. It is kept for diagnostics only and
 	// is never fetched.
-	InfoURL string
+	InfoURL string `json:"-"`
 
 	// Protocol is "torrent" or "usenet". qBittorrent only accepts torrents, so
 	// Search drops everything else.
@@ -70,17 +63,19 @@ type Release struct {
 // ProwlarrClient is a Prowlarr HTTP client. It reuses one *http.Client so
 // connections are pooled across searches.
 type ProwlarrClient struct {
-	cfg  ProwlarrConfig
-	base *url.URL
-	hc   *http.Client
+	cfg    ProwlarrConfig
+	base   *url.URL
+	hc     *http.Client
+	health indexerHealth
+	slots  chan struct{}
 }
 
 // NewProwlarr validates cfg and returns a client. A missing API key is a
 // configuration error, not a 401 later: the operator can fix it immediately.
 func NewProwlarr(cfg ProwlarrConfig) (*ProwlarrClient, error) {
 	base, err := parseBaseURL(cfg.URL)
-	if err != nil {
-		return nil, fmt.Errorf("prowlarr: %w", err)
+	if err != nil || base.User != nil || base.Hostname() == "" {
+		return nil, errors.New("prowlarr: invalid base URL")
 	}
 	if strings.TrimSpace(cfg.APIKey) == "" {
 		return nil, errors.New("prowlarr: API key is empty (set PROWLARR_API_KEY)")
@@ -89,34 +84,11 @@ func NewProwlarr(cfg ProwlarrConfig) (*ProwlarrClient, error) {
 		cfg.Timeout = DefaultProwlarrTimeout
 	}
 	return &ProwlarrClient{
-		cfg:  cfg,
-		base: base,
-		hc: &http.Client{
-			Timeout: cfg.Timeout,
-			Transport: &prowlarrTransport{
-				origin: prowlarrOrigin(base),
-				apiKey: cfg.APIKey,
-				next:   http.DefaultTransport,
-			},
-		},
+		cfg:   cfg,
+		base:  base,
+		hc:    newIndexerHTTP(base, cfg.APIKey, false, cfg.Timeout),
+		slots: make(chan struct{}, 2),
 	}, nil
-}
-
-type prowlarrTransport struct {
-	origin string
-	apiKey string
-	next   http.RoundTripper
-}
-
-// RoundTrip applies the key to each destination after the client resolves redirects.
-func (t *prowlarrTransport) RoundTrip(req *http.Request) (*http.Response, error) {
-	req = req.Clone(req.Context())
-	if prowlarrOrigin(req.URL) == t.origin {
-		req.Header.Set("X-Api-Key", t.apiKey)
-	} else {
-		req.Header.Del("X-Api-Key")
-	}
-	return t.next.RoundTrip(req)
 }
 
 func prowlarrOrigin(u *url.URL) string {
@@ -149,9 +121,13 @@ func prowlarrOrigin(u *url.URL) string {
 // Config returns the effective configuration, including defaults.
 func (c *ProwlarrClient) Config() ProwlarrConfig { return c.cfg }
 
-// Search queries Prowlarr's unified search endpoint. An empty result is a
-// successful search, not an error. A 401/403 becomes ErrUnauthorized.
+// Search is the legacy single endpoint call. Use SearchWithStatus for
+// per-indexer discovery, timeouts and diagnostics.
 func (c *ProwlarrClient) Search(ctx context.Context, query string, categories []int) ([]Release, error) {
+	return c.search(ctx, query, categories, 0)
+}
+
+func (c *ProwlarrClient) search(ctx context.Context, query string, categories []int, indexerID int) ([]Release, error) {
 	query = strings.TrimSpace(query)
 	if query == "" {
 		return nil, errors.New("prowlarr search: query is empty")
@@ -164,45 +140,33 @@ func (c *ProwlarrClient) Search(ctx context.Context, query string, categories []
 	params := endpoint.Query()
 	params.Set("query", query)
 	params.Set("type", "search")
+	if indexerID > 0 {
+		params.Set("indexerIds", strconv.Itoa(indexerID))
+	}
 	for _, category := range categories {
 		params.Add("categories", strconv.Itoa(category))
 	}
 	endpoint.RawQuery = params.Encode()
 
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint.String(), nil)
+	data, err := indexerGET(ctx, c.hc, endpoint, "application/json", maxSearchBody)
+	if errors.Is(err, ErrUnauthorized) {
+		return nil, fmt.Errorf("%w: prowlarr search, check PROWLARR_API_KEY", err)
+	}
 	if err != nil {
-		return nil, fmt.Errorf("prowlarr search %q: build request: %w", query, err)
+		return nil, fmt.Errorf("prowlarr search: %w", err)
 	}
-	req.Header.Set("Accept", "application/json")
-
-	resp, err := c.hc.Do(req)
+	if indexerID == 0 && len(bytes.TrimSpace(data)) == 0 {
+		return []Release{}, nil
+	}
+	payload, err := decodeList[prowlarrRelease](data)
 	if err != nil {
-		return nil, fmt.Errorf("prowlarr search %q: %w", query, classifyTransportError(err))
+		return nil, err
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("%w: prowlarr search %q returned HTTP %d; check PROWLARR_API_KEY",
-			ErrUnauthorized, query, resp.StatusCode)
-	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		body, _ := io.ReadAll(io.LimitReader(resp.Body, 512))
-		return nil, fmt.Errorf("prowlarr search %q: HTTP %d: %s",
-			query, resp.StatusCode, strings.TrimSpace(string(body)))
-	}
-
-	var payload []prowlarrRelease
-	decoder := json.NewDecoder(io.LimitReader(resp.Body, maxSearchBody))
-	if err := decoder.Decode(&payload); err != nil {
-		if errors.Is(err, io.EOF) {
-			// An empty body is an empty result set on some Prowlarr builds.
-			return []Release{}, nil
-		}
-		return nil, fmt.Errorf("prowlarr search %q: decode response: %w", query, err)
-	}
-
 	releases := make([]Release, 0, len(payload))
 	for _, item := range payload {
+		if indexerID > 0 && item.IndexerID != 0 && item.IndexerID != indexerID {
+			return nil, errIndexerResponse
+		}
 		protocol := strings.ToLower(strings.TrimSpace(item.Protocol))
 		if protocol != "" && protocol != "torrent" {
 			// Usenet releases cannot be added to qBittorrent; silently keeping
@@ -215,6 +179,7 @@ func (c *ProwlarrClient) Search(ctx context.Context, query string, categories []
 			Size:        item.Size,
 			Seeders:     item.Seeders,
 			Indexer:     strings.TrimSpace(item.Indexer),
+			IndexerID:   indexerID,
 			DownloadURL: strings.TrimSpace(item.DownloadURL),
 			InfoURL:     strings.TrimSpace(item.InfoURL),
 			Protocol:    protocol,
@@ -245,44 +210,38 @@ func (c *ProwlarrClient) Search(ctx context.Context, query string, categories []
 
 // Download fetches .torrent bytes for the caller to upload to qBittorrent.
 func (c *ProwlarrClient) Download(ctx context.Context, downloadURL string) ([]byte, error) {
-	downloadURL = strings.TrimSpace(downloadURL)
-	if downloadURL == "" {
-		return nil, errors.New("prowlarr download: URL is empty")
-	}
-	req, err := http.NewRequestWithContext(ctx, http.MethodGet, downloadURL, nil)
-	if err != nil {
-		return nil, fmt.Errorf("prowlarr download: build request: %w", err)
-	}
+	return downloadTorrent(ctx, c.hc, c.base, downloadURL)
+}
 
-	resp, err := c.hc.Do(req)
-	if err != nil {
-		return nil, fmt.Errorf("prowlarr download: %w", classifyTransportError(err))
+func decodeList[T any](data []byte) ([]T, error) {
+	decoder := json.NewDecoder(bytes.NewReader(data))
+	if tok, err := decoder.Token(); err != nil || tok != json.Delim('[') {
+		return nil, errIndexerResponse
 	}
-	defer resp.Body.Close()
-
-	if resp.StatusCode == http.StatusUnauthorized || resp.StatusCode == http.StatusForbidden {
-		return nil, fmt.Errorf("%w: prowlarr download returned HTTP %d; check PROWLARR_API_KEY",
-			ErrUnauthorized, resp.StatusCode)
+	var items []T
+	for decoder.More() {
+		var item *T
+		if len(items) == maxSearchItems {
+			return nil, errResponseSize
+		}
+		if decoder.Decode(&item) != nil || item == nil {
+			return nil, errIndexerResponse
+		}
+		items = append(items, *item)
 	}
-	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
-		return nil, fmt.Errorf("prowlarr download: HTTP %d", resp.StatusCode)
+	if tok, err := decoder.Token(); err != nil || tok != json.Delim(']') {
+		return nil, errIndexerResponse
 	}
-	data, err := io.ReadAll(io.LimitReader(resp.Body, maxTorrentBytes+1))
-	if err != nil {
-		return nil, fmt.Errorf("prowlarr download: read body: %w", err)
+	if _, err := decoder.Token(); err != io.EOF {
+		return nil, errIndexerResponse
 	}
-	if len(data) > maxTorrentBytes {
-		return nil, fmt.Errorf("prowlarr download: response exceeds %d bytes", maxTorrentBytes)
-	}
-	if len(data) == 0 {
-		return nil, errors.New("prowlarr download: empty response")
-	}
-	return data, nil
+	return items, nil
 }
 
 // prowlarrRelease mirrors the fields this adapter reads from the Prowlarr v1
 // search response. Unknown fields are ignored by encoding/json.
 type prowlarrRelease struct {
+	IndexerID   int           `json:"indexerId"`
 	GUID        string        `json:"guid"`
 	Title       string        `json:"title"`
 	Size        int64         `json:"size"`

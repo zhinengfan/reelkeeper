@@ -10,10 +10,6 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
-// TestSchemaInitLogsOneLine pins phase 2 minimal observability: initializing a
-// brand-new registry writes exactly one structured line (path, version, object
-// count) through the process-wide logger. Reopening an already-current
-// database is not an event and stays silent.
 func TestSchemaInitLogsOneLine(t *testing.T) {
 	original := rklog.Default()
 	t.Cleanup(func() { rklog.SetDefault(original) })
@@ -37,11 +33,11 @@ func TestSchemaInitLogsOneLine(t *testing.T) {
 	if line["msg"] != "store.schema_initialized" {
 		t.Errorf("msg = %v, want store.schema_initialized", line["msg"])
 	}
-	if line["path"] != dbPath {
-		t.Errorf("path = %v, want %q", line["path"], dbPath)
+	if _, exists := line["path"]; exists || strings.Contains(buf.String(), dbPath) {
+		t.Error("registry initialization disclosed the local path")
 	}
-	if line["version"] != float64(3) {
-		t.Errorf("version = %v, want the registry schema version 3", line["version"])
+	if line["version"] != float64(4) {
+		t.Errorf("version = %v, want the registry schema version 4", line["version"])
 	}
 	if objects, ok := line["objects"].(float64); !ok || objects <= 0 {
 		t.Errorf("objects = %v, want a positive object count", line["objects"])

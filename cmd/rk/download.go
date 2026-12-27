@@ -10,10 +10,12 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/download"
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
+	"github.com/zhinengfan/reelkeeper/internal/setup"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
@@ -30,6 +32,8 @@ type downloadOptions struct {
 // (no external service is ever contacted).
 type downloadJobStore interface {
 	GetJob(context.Context, int64) (registry.DownloadJob, error)
+	NeedsFavoriteSync(context.Context, int64) (bool, error)
+	ReconcileFavorites(context.Context, store.FavoriteReader) (store.FavoriteResult, error)
 	ListJobs(context.Context, store.JobFilter) ([]registry.DownloadJob, error)
 	ListAttempts(context.Context, int64) ([]registry.DownloadAttempt, error)
 	ListIngests(context.Context, store.IngestFilter) ([]registry.LibraryIngest, error)
@@ -72,6 +76,7 @@ func newDownloadCmdWithResolver(global *globalOptions, resolver downloadResolver
 		newDownloadListCmdWithResolver(global, opts, resolver),
 		newDownloadShowCmdWithResolver(global, opts, resolver),
 		newDownloadWhyCmd(global),
+		newDownloadResolveCmd(global),
 		newDownloadRetryCmdWithResolver(global, opts, resolver),
 		newDownloadCancelCmdWithResolver(global, opts, resolver),
 		newDownloadRunCmdWithResolver(global, opts, resolver),
@@ -103,9 +108,33 @@ func openExistingRegistry(global *globalOptions, command string, open func(strin
 	return s, nil
 }
 
-// resolveDownloadRuntime opens the real collaborators. needRunner is false
-// for read-only queries and retry, so those commands never read BT env vars
-// or construct HTTP clients.
+func (rt *downloadRuntime) refreshFavorites(ctx context.Context, global *globalOptions, retryID int64) error {
+	if rt.jobs == nil {
+		return nil
+	}
+	needed, err := rt.jobs.NeedsFavoriteSync(ctx, retryID)
+	if err != nil || !needed {
+		return err
+	}
+	path := resolveSourcesPath(global, "")
+	doc, err := config.LoadSources(path)
+	if err != nil {
+		return err
+	}
+	if doc.Automation.FavoriteRef == setup.FollowDisabled {
+		return nil
+	}
+	sync := roundSyncForSources(doc, path, nil)
+	if !sync.enabled || sync.skipReason != "" {
+		return nil
+	}
+	_, err = rt.jobs.ReconcileFavorites(ctx, sync.client.FetchFavoriteSnapshot)
+	if store.IsFavoriteReadError(err) {
+		return nil
+	}
+	return err
+}
+
 func resolveDownloadRuntime(global *globalOptions, needRunner bool, command string) (*downloadRuntime, error) {
 	var s *store.Store
 	var err error
@@ -147,7 +176,7 @@ func resolveDownloadRuntime(global *globalOptions, needRunner bool, command stri
 	if err != nil {
 		rt.shutdown()
 		if errors.Is(err, errNoBTSource) {
-			return nil, invalidArgument("%s: no BT source configured. Add bt[] to sources.yaml and run rk source check", command)
+			return nil, invalidArgument("%s: no BT source configured or drive available. Configure a downloader or drive, then run rk source check", command)
 		}
 		return nil, fmt.Errorf("%s: %w", command, err)
 	}
@@ -256,6 +285,9 @@ func executeDownloadShow(cmd *cobra.Command, rt *downloadRuntime, global *global
 		view.TargetQuality, view.State, view.Version)
 	fmt.Fprintf(out, "  intent=%s revision=%s attempt_no=%d next_attempt_at=%s\n",
 		formatInt64Ptr(view.IntentID), formatInt64Ptr(view.IntentRevision), view.AttemptNo, formatUnixPtr(view.NextAttemptAt))
+	if view.WaitReason != nil {
+		fmt.Fprintf(out, "  wait_reason=%s step_failures=%d\n", *view.WaitReason, view.StepFailures)
+	}
 	fmt.Fprintf(out, "  error_class=%s error_detail=%s\n", valueOrDash(view.ErrorClass), valueOrDash(view.ErrorDetail))
 	fmt.Fprintf(out, "  created=%s updated=%s finished=%s\n",
 		formatUnix(view.CreatedAt), formatUnix(view.UpdatedAt), formatUnixPtr(view.FinishedAt))
@@ -263,6 +295,7 @@ func executeDownloadShow(cmd *cobra.Command, rt *downloadRuntime, global *global
 		fmt.Fprintf(out, "  attempt %d gen=%d submission=%s external=%s state=%s failure=%s\n",
 			attempt.ID, attempt.Generation, attempt.SubmissionState, valueOrDash(attempt.ExternalID),
 			valueOrDash(attempt.ExternalState), valueOrDash(attempt.FailureClass))
+		fmt.Fprintf(out, "    instance=%s submitted=%s checks=%d\n", attempt.Instance, formatUnixPtr(attempt.SubmittedAt), attempt.Rechecks)
 	}
 	for _, ingest := range view.Ingests {
 		fmt.Fprintf(out, "  ingest %d attempt=%d state=%s version=%d final=%s sha256=%s\n",
@@ -275,7 +308,7 @@ func executeDownloadShow(cmd *cobra.Command, rt *downloadRuntime, global *global
 func newDownloadRetryCmdWithResolver(global *globalOptions, opts *downloadOptions, resolver downloadResolver) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "retry",
-		Short: "Return a failed job to requested if its version matches",
+		Short: "Retry a failure or resume a step after review",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runDownloadRetry(cmd, global, opts, resolver)
 		},
@@ -302,10 +335,16 @@ func executeDownloadRetry(cmd *cobra.Command, rt *downloadRuntime, global *globa
 	if err != nil {
 		return fmt.Errorf("download retry: %w", err)
 	}
-	if job.State != registry.JobFailed {
-		return fmt.Errorf("download retry: job %d is %s. Only failed jobs can be retried", job.ID, job.State)
+	to := registry.JobRequested
+	if job.Paused() && *job.WaitReason != registry.PausedByAgent {
+		to = registry.JobState(*job.ResumeState)
+	} else if job.State != registry.JobFailed {
+		return fmt.Errorf("download retry: job %d is %s. Only failed jobs or steps awaiting review can be retried", job.ID, job.State)
 	}
-	out, err := rt.jobs.TransitionJob(ctx, job.ID, job.Version, registry.JobRequested, registry.JobTransition{})
+	if err := rt.refreshFavorites(ctx, global, job.ID); err != nil {
+		return fmt.Errorf("download retry: refresh favorites: %w", err)
+	}
+	out, err := rt.jobs.TransitionJob(ctx, job.ID, job.Version, to, registry.JobTransition{})
 	if err != nil {
 		return fmt.Errorf("download retry: job %d version %d CAS: %w", job.ID, job.Version, err)
 	}
@@ -377,7 +416,7 @@ func executeDownloadCancel(cmd *cobra.Command, rt *downloadRuntime, global *glob
 		return encodeJSON(cmd.OutOrStdout(), result)
 	}
 	if pending {
-		fmt.Fprintln(cmd.ErrOrStderr(), "warn: Canceled locally. Check file selection in qBittorrent and review rk download why")
+		fmt.Fprintln(cmd.ErrOrStderr(), "warn: Canceled locally. Check file selection on the original downloader and review rk download why")
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "download cancel: job=%d state=%s version=%d (torrent and files retained)\n",
 		result.ID, result.State, result.Version)
@@ -417,6 +456,9 @@ func executeDownloadRun(cmd *cobra.Command, rt *downloadRuntime, global *globalO
 		return errors.New("download run: executor unavailable")
 	}
 	ctx := cmd.Context()
+	if err := rt.refreshFavorites(ctx, global, 0); err != nil {
+		return fmt.Errorf("download run: refresh favorites: %w", err)
+	}
 	report, err := rt.ops.RunDue(ctx, opts.limit)
 	return renderRunReport(cmd, global, report, err)
 }
@@ -450,6 +492,9 @@ func executeDownloadReconcile(cmd *cobra.Command, rt *downloadRuntime, global *g
 	// below share the id (Recover and RunDue only fill in a missing id, and the
 	// derived context never reaches back here).
 	ctx, _ = rklog.EnsureRound(ctx)
+	if err := rt.refreshFavorites(ctx, global, 0); err != nil {
+		return fmt.Errorf("download reconcile: refresh favorites: %w", err)
+	}
 	recovery, err := rt.ops.Recover(ctx)
 	if err != nil {
 		return fmt.Errorf("download reconcile: Recover: %w", err)
@@ -502,6 +547,9 @@ func renderRunReport(cmd *cobra.Command, global *globalOptions, report download.
 }
 
 type downloadAttemptView struct {
+	Instance        string  `json:"instance"`
+	Rechecks        int     `json:"rechecks"`
+	SubmittedAt     *int64  `json:"submitted_at,omitempty"`
 	ID              int64   `json:"id"`
 	JobID           int64   `json:"job_id"`
 	Generation      int     `json:"generation"`
@@ -529,6 +577,7 @@ type downloadIngestView struct {
 }
 
 type downloadJobView struct {
+	StepFailures   int                   `json:"step_failures,omitempty"`
 	ID             int64                 `json:"id"`
 	TMDBID         int64                 `json:"tmdb_id"`
 	MediaType      string                `json:"media_type"`
@@ -554,7 +603,8 @@ type downloadJobView struct {
 
 func buildJobView(ctx context.Context, rt *downloadRuntime, job registry.DownloadJob) (downloadJobView, error) {
 	view := downloadJobView{
-		ID: job.ID, TMDBID: job.TMDBID, MediaType: job.MediaType, Season: job.Season,
+		StepFailures: job.StepFailures,
+		ID:           job.ID, TMDBID: job.TMDBID, MediaType: job.MediaType, Season: job.Season,
 		Episode: job.Episode, TargetQuality: job.TargetQuality, State: job.State,
 		Version: job.Version, IntentID: job.IntentID, IntentRevision: job.IntentRevision,
 		AttemptNo: job.AttemptNo, NextAttemptAt: job.NextAttemptAt, ResumeState: job.ResumeState,
@@ -568,6 +618,7 @@ func buildJobView(ctx context.Context, rt *downloadRuntime, job registry.Downloa
 	}
 	for _, attempt := range attempts {
 		view.Attempts = append(view.Attempts, downloadAttemptView{
+			Instance: attempt.DownloaderInstanceID, Rechecks: attempt.Rechecks, SubmittedAt: attempt.SubmittedAt,
 			ID: attempt.ID, JobID: attempt.JobID, Generation: attempt.Generation,
 			SubmissionState: attempt.SubmissionState, ExternalID: attempt.ExternalID,
 			ExternalState: attempt.ExternalState, SavePath: attempt.SavePath,

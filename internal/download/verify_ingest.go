@@ -5,12 +5,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
+	"github.com/zhinengfan/reelkeeper/internal/mediaprobe"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/store"
@@ -34,6 +37,13 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 	}
 	if ledger.SourceRelPath == nil || ledger.Bytes == nil {
 		return r.failStep(ctx, job, "ledger", "selected source evidence missing")
+	}
+	if attempt.IsDelivery() {
+		spec, err := r.deliveryInput(ctx, job, attempt)
+		if err != nil || deliveryName(spec) != *ledger.SourceRelPath || spec.Bytes != *ledger.Bytes || ledger.SHA256 == nil {
+			return r.waitDelivery(ctx, job, "delivery_record", 1)
+		}
+		return r.verifySource(ctx, job, attempt, ledger, authorization, candidate, ExternalFile{Name: *ledger.SourceRelPath, Size: spec.Bytes}, "")
 	}
 	handle := r.adapterHandle(*attempt.ExternalID)
 	state, found, err := r.cfg.Adapter.Inspect(ctx, handle)
@@ -63,6 +73,10 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 	if err != nil {
 		return r.sourceFailure(ctx, job, err)
 	}
+	return r.verifySource(ctx, job, attempt, ledger, authorization, candidate, selected, source)
+}
+
+func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, ledger registry.DownloadAttemptEpisode, authorization jobAuthorization, candidate Candidate, selected ExternalFile, source string) (registry.DownloadJob, string, error) {
 	episode, err := r.cfg.Store.GetEpisode(ctx, job.TMDBID, *job.Season, *job.Episode)
 	if ctx.Err() != nil {
 		return job, "episode_metadata", ctx.Err()
@@ -74,20 +88,29 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 	if err != nil {
 		return r.failStep(ctx, job, "episode_metadata", err.Error())
 	}
+	if _, known := rules.QualityRank(candidate.Quality); !known && !attempt.IsDelivery() {
+		capacity, err := r.checkCapacity(ctx, authorization.config, selected.Size)
+		if err != nil {
+			return job, "capacity", err
+		}
+		if !capacity.Sufficient {
+			return r.waitForCandidateCapacity(ctx, job, authorization.config, selected.Size, capacity)
+		}
+		if checker, ok := r.cfg.Verifier.(interface{ CheckTools(context.Context) error }); ok {
+			if err := checker.CheckTools(ctx); err != nil {
+				return r.waitForVerifier(ctx, job, authorization.config)
+			}
+		}
+	}
 	stageDir := filepath.Join(r.cfg.StagingDir, fmt.Sprintf("job-%d-attempt-%d", job.ID, attempt.ID))
 	if err := os.MkdirAll(stageDir, 0o700); err != nil {
 		return job, "staging", err
 	}
-	if job.UpgradeFrom != nil {
-		if err := r.checkPrivateUpgradeDir(stageDir); err != nil {
-			if !errors.Is(err, errUpgradeChanged) {
-				return job, "staging", err
-			}
-			return r.failStep(ctx, job, "staging", "upgrade staging directory is not private")
+	if err := r.checkPrivateStageDir(stageDir); err != nil {
+		if !errors.Is(err, errUpgradeChanged) {
+			return job, "staging", err
 		}
-	}
-	if err := os.Chmod(stageDir, 0o700); err != nil {
-		return job, "staging", err
+		return r.failStep(ctx, job, "staging", "staging directory is not private")
 	}
 	mediaInfo, err := os.Stat(r.cfg.MediaRoot)
 	if err != nil {
@@ -103,22 +126,62 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 		return r.failStep(ctx, job, "staging_filesystem", "private staging and destination media root are on different filesystems")
 	}
 	stagePath := filepath.Join(stageDir, filepath.Base(selected.Name))
-	_, dev, ino, digest, err := copyToStaging(ctx, source, stagePath, selected.Size)
+	var dev, ino uint64
+	var digest string
+	if attempt.IsDelivery() {
+		step, err := r.cfg.Store.DeliveryStep(ctx, attempt.ID, registry.DeliveryFetch)
+		if err != nil {
+			return job, "delivery_receipt", err
+		}
+		receipt, err := r.stagedReceipt(ctx, step)
+		if err != nil {
+			return r.waitDelivery(ctx, job, "delivery_record", 1)
+		}
+		observed, err := stageEvidence(ctx, stagePath, selected.Size, *ledger.SHA256)
+		if err != nil || observed != receipt {
+			return r.waitDelivery(ctx, job, "staging_changed", 1)
+		}
+		dev, ino, digest = receipt.Dev, receipt.Ino, receipt.Digest
+	} else {
+		_, dev, ino, digest, err = copyToStaging(ctx, source, stagePath, selected.Size)
+	}
 	if errors.Is(err, os.ErrNotExist) {
 		return r.sourceFailure(ctx, job, err)
 	}
 	if err != nil {
 		return r.failStep(ctx, job, "staging", err.Error())
 	}
+	if ledger.SHA256 != nil && !strings.EqualFold(*ledger.SHA256, digest) {
+		return r.failStep(ctx, job, "staging", "retained staging file changed")
+	}
 	if err := r.hook(ctx, "staging", map[string]any{"job_id": job.ID, "attempt_id": attempt.ID, "path": stagePath, "dev": dev, "ino": ino, "sha256": digest}); err != nil {
 		return job, "staging", err
 	}
-	policy := verifyPolicy(authorization.config.Verify, job, episode, digest)
+	policy := verifyPolicy(authorization.config.Verify, authorization.quality, episode, selected.Size, digest)
 	verification, err := r.cfg.Verifier.Verify(ctx, stagePath, policy)
-	if err == nil {
+	if ctxErr := ctx.Err(); ctxErr != nil {
+		return job, "verification", ctxErr
+	}
+	probed := err == nil
+	if probed {
 		err = ValidateVerification(verification, policy)
 	}
 	ledger.MeasuredQuality = measuredQuality(verification)
+	ledger.MeasuredWidth, ledger.MeasuredHeight = max(0, verification.Width), max(0, verification.Height)
+	if mediaprobe.ClassOf(err) == mediaprobe.ClassInvalidDimensions || errors.Is(err, errQualityUnknown) || err == nil && ledger.MeasuredQuality == "" {
+		err = errQualityUnknown
+	}
+	if errors.Is(err, errBelowQuality) && (!authorization.quality.Legacy || authorization.quality.Minimum != job.MinQuality) &&
+		verification.Width >= job.MinWidth && verification.Height >= job.MinHeight {
+		err = errQualityChanged
+	}
+	if errors.Is(err, errQualityUnknown) || errors.Is(err, errQualityChanged) {
+		ledger.SHA256 = stringPtr(digest)
+		if saveErr := r.cfg.Store.UpsertAttemptEpisode(ctx, ledger); saveErr != nil {
+			return job, "ledger", saveErr
+		}
+		return r.holdQuality(ctx, job, err)
+	}
 	if job.UpgradeFrom != nil && err == nil {
 		old, oldKnown := rules.QualityRank(authorization.localQuality)
 		measured, known := rules.QualityRank(ledger.MeasuredQuality)
@@ -128,15 +191,42 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 		}
 	}
 	if err != nil {
+		if attempt.IsDelivery() && (toolUnavailable(err) || errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled)) {
+			return r.waitForVerifier(ctx, job, authorization.config)
+		}
+		reason := verificationRejection(verification, err, digest)
+		if (attempt.IsDelivery() && reason == "") || inconclusiveProbe(err) {
+			if ledger.SHA256 == nil {
+				ledger.SHA256 = stringPtr(digest)
+				if err := r.cfg.Store.UpsertAttemptEpisode(ctx, ledger); err != nil {
+					return job, "ledger", err
+				}
+			}
+			return r.waitForStep(ctx, job, "verification", registry.VerificationReview)
+		}
+		if probed && verification.Complete && verification.Bytes == selected.Size && strings.EqualFold(verification.SHA256, digest) &&
+			verification.VideoStreams > 0 && verification.AudioStreams > 0 && verification.DecodedFrames > 0 &&
+			verification.Duration > 0 && outsideRuntime(verification.Duration, policy) {
+			reason = durationPrefix + strconv.FormatInt(int64(verification.Duration), 10)
+		} else if attempt.DownloaderKind == rules.SourceKindPan && verification.Complete && !errors.Is(err, errBelowQuality) {
+			reason = "invalid_media"
+		}
 		if removeErr := removeExactFile(stagePath, dev, ino, selected.Size, digest); removeErr != nil {
 			return r.failStep(ctx, job, "staging_cleanup", removeErr.Error())
 		}
-		if reason := verificationRejection(verification, err, digest); reason != "" && (candidate.Manifest || job.UpgradeFrom != nil) {
-			return r.rejectFile(ctx, job, attempt, ledger.MeasuredQuality, reason, candidate.Manifest)
-		}
 		if toolUnavailable(err) {
-			out, err := r.wait(ctx, job, "verifier_unavailable", "ffmpeg or ffprobe unavailable", r.now().Add(authorization.config.PollInterval))
-			return out, "verifier_unavailable", err
+			return r.waitForVerifier(ctx, job, authorization.config)
+		}
+		if attempt.DownloaderKind == rules.SourceKindPan {
+			return r.rejectFile(ctx, job, attempt, ledger, reason, r.handoff == nil)
+		}
+		if reason != "" && !attempt.IsDelivery() && (candidate.Manifest || job.UpgradeFrom != nil) {
+			unplayable := verification.VideoStreams < 1 || verification.AudioStreams < 1 || verification.DecodedFrames < 1
+			if mediaprobe.ClassOf(err) == mediaprobe.ClassDecodeFailed ||
+				verification.Complete && verification.Bytes == selected.Size && unplayable {
+				reason = "invalid_media"
+			}
+			return r.rejectFile(ctx, job, attempt, ledger, reason, candidate.Manifest)
 		}
 		return r.failStep(ctx, job, "verification", err.Error())
 	}
@@ -149,15 +239,58 @@ func (r *Runner) advanceVerifying(ctx context.Context, job registry.DownloadJob)
 	return out, "ingesting", err
 }
 
-func verifyPolicy(cfg rules.DownloadVerifyRules, job registry.DownloadJob, episode registry.Episode, digest string) VerifyPolicy {
+func inconclusiveProbe(err error) bool {
+	switch mediaprobe.ClassOf(err) {
+	case mediaprobe.ClassProbeFailed, mediaprobe.ClassProbeMalformed:
+		return true
+	case mediaprobe.ClassDecodeFailed:
+		// A command killed at its own deadline may report only the signal.
+		var exit *exec.ExitError
+		var start *os.PathError
+		return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+			errors.As(err, &start) || errors.As(err, &exit) && exit.ExitCode() < 0
+	}
+	return false
+}
+
+// The v4 per-file rejection code carries the measured nanoseconds. A later
+// search must use the current runtime and tolerance, not the old verdict.
+const durationPrefix = "duration_ns_"
+
+func rejectedDuration(reason string) (time.Duration, bool) {
+	raw, ok := strings.CutPrefix(reason, durationPrefix)
+	if !ok {
+		return 0, false
+	}
+	ns, err := strconv.ParseInt(raw, 10, 64)
+	return time.Duration(ns), err == nil && ns > 0
+}
+
+func outsideRuntime(actual time.Duration, policy VerifyPolicy) bool {
+	if policy.ExpectedDuration <= 0 {
+		return actual < policy.MinDuration
+	}
+	expected := float64(policy.ExpectedDuration)
+	return actual < time.Duration(expected*(1-policy.DurationTolerance)) ||
+		actual > time.Duration(expected*(1+policy.DurationTolerance))
+}
+
+func (r *Runner) waitForVerifier(ctx context.Context, job registry.DownloadJob, cfg rules.DownloadRules) (registry.DownloadJob, string, error) {
+	out, err := r.wait(ctx, job, "verifier_unavailable", "ffmpeg or ffprobe unavailable", r.now().Add(cfg.PollInterval))
+	return out, "verifier_unavailable", err
+}
+
+func verifyPolicy(cfg rules.DownloadVerifyRules, quality rules.QualityPolicy, episode registry.Episode, size int64, digest string) VerifyPolicy {
 	expected := time.Duration(0)
 	if episode.RuntimeMinutes != nil && *episode.RuntimeMinutes > 0 {
 		expected = time.Duration(*episode.RuntimeMinutes) * time.Minute
 	}
 	return VerifyPolicy{
-		Probe: cfg.Probe, Decode: cfg.Decode, Hash: cfg.Hash,
-		EnforceQualityFloor: cfg.EnforceQualityFloor, MinWidth: cfg.MinWidth, MinHeight: cfg.MinHeight,
-		ResolutionTolerance: cfg.ResolutionTolerance, TargetQuality: job.TargetQuality,
+		floorResolved: true,
+		Probe:         cfg.Probe, Decode: cfg.Decode, Hash: cfg.Hash,
+		EnforceQualityFloor: cfg.EnforceQualityFloor, MinWidth: quality.MinWidth, MinHeight: quality.MinHeight,
+		ResolutionTolerance: cfg.ResolutionTolerance, TargetQuality: quality.Preferred,
+		MinQuality: quality.Minimum, ExpectedBytes: size,
 		MinDuration: cfg.MinDuration, ExpectedDuration: expected,
 		DurationTolerance: cfg.TMDBDurationTolerance, ExpectedSHA256: digest,
 	}
@@ -230,7 +363,7 @@ func (r *Runner) prepareIngest(ctx context.Context, job registry.DownloadJob, at
 	if err := verifyFileEvidence(stagePath, dev, ino, *ledger.Bytes, *ledger.SHA256); err != nil {
 		return r.failStep(ctx, job, "staging", err.Error())
 	}
-	finalPath, err := r.cfg.Library.ExpectedPath(title, *job.Season, *job.Episode, job.TargetQuality, filepath.Ext(*ledger.SourceRelPath))
+	finalPath, err := r.cfg.Library.ExpectedPath(title, *job.Season, *job.Episode, ledger.MeasuredQuality, filepath.Ext(*ledger.SourceRelPath))
 	if err != nil {
 		return r.failStep(ctx, job, "final_path", err.Error())
 	}
@@ -317,7 +450,7 @@ func (r *Runner) publishIngest(ctx context.Context, job registry.DownloadJob, at
 	if !finalExists && !os.IsNotExist(statErr) {
 		return job, "final_path", statErr
 	}
-	if !finalExists || job.UpgradeFrom != nil {
+	if !finalExists {
 		if err := checkIngestBytes(ingest.StagingPath, ingest); err != nil {
 			return r.ingestFailure(ctx, job, ingest, err)
 		}
@@ -337,6 +470,9 @@ func (r *Runner) publishIngest(ctx context.Context, job registry.DownloadJob, at
 			return r.ingestFailure(ctx, job, ingest, err)
 		}
 		if job.UpgradeFrom != nil {
+			if err := r.cfg.Store.CheckDispatch(); err != nil {
+				return job, "maintenance", err
+			}
 			if err := r.backupUpgrade(ctx, current, ingest); err != nil {
 				return r.ingestFailure(ctx, job, ingest, err)
 			}
@@ -350,15 +486,18 @@ func (r *Runner) publishIngest(ctx context.Context, job registry.DownloadJob, at
 	if finalExists {
 		source = ingest.FinalPath
 	}
+	if err := r.cfg.Store.CheckDispatch(); err != nil {
+		return job, "maintenance", err
+	}
 	file, err := r.cfg.Library.Publish(ctx, source, ingest.FinalPath, prepared)
 	if err != nil {
 		if errors.Is(err, libraryfile.ErrDestinationExists) {
-			return r.rollbackIngest(ctx, job, ingest)
+			return r.holdRegistration(ctx, job, "destination_conflict")
 		}
 		return job, "publish", err
 	}
 	if file.Path != prepared.Path || file.Dev != prepared.Dev || file.Ino != prepared.Ino || file.Size != prepared.Size || !strings.EqualFold(file.SHA256, prepared.SHA256) {
-		return r.rollbackIngest(ctx, job, ingest)
+		return r.holdRegistration(ctx, job, "publication_mismatch")
 	}
 	published, err := r.cfg.Store.TransitionIngest(ctx, ingest.ID, ingest.Version, registry.IngestPublished, "")
 	if err != nil {
@@ -370,55 +509,96 @@ func (r *Runner) publishIngest(ctx context.Context, job registry.DownloadJob, at
 	return job, "published", nil
 }
 
-func (r *Runner) commitIngest(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, ingest registry.LibraryIngest) (registry.DownloadJob, string, error) {
-	if job.UpgradeFrom == nil {
-		if err := checkIngestBytes(ingest.FinalPath, ingest); err != nil {
-			return r.ingestFailure(ctx, job, ingest, err)
+func (r *Runner) holdRegistration(ctx context.Context, job registry.DownloadJob, detail string) (registry.DownloadJob, string, error) {
+	const reason = "registration_review"
+	if job.State.ClosesCoordinate() || job.Paused() || job.State == registry.JobWaiting && job.WaitReason != nil &&
+		*job.WaitReason == reason && job.NextAttemptAt != nil && *job.NextAttemptAt > r.now().Unix() {
+		return job, reason, nil
+	}
+	out, err := r.wait(ctx, job, reason, detail, r.now().Add(max(time.Minute, r.policyConfig().PollInterval)))
+	return out, reason, err
+}
+
+func (r *Runner) checkPublished(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, ingest registry.LibraryIngest) error {
+	if err := checkLinks(ingest, ingest.FinalPath); err != nil {
+		return err
+	}
+	// Recheck the grant before reading a potentially large file on every recovery pass.
+	if _, _, err := r.authorizeAttemptForPath(ctx, job, attempt, ingest.FinalPath); err != nil {
+		return err
+	}
+	if job.UpgradeFrom != nil {
+		old, err := r.verifyUpgradeFiles(ctx, job, ingest)
+		if err != nil {
+			return err
 		}
+		if err := checkLinks(old, old.FinalPath); err != nil {
+			return err
+		}
+	} else if err := checkIngestBytes(ingest.FinalPath, ingest); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (r *Runner) commitIngest(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, ingest registry.LibraryIngest) (registry.DownloadJob, string, error) {
+	if job.State.ClosesCoordinate() || job.Paused() {
+		return job, "registration_review", nil
 	}
 	if err := r.hook(ctx, "transaction_b_before", map[string]any{"job_id": job.ID, "ingest_id": ingest.ID}); err != nil {
 		return job, "transaction_b_before", err
 	}
-	var unlock func()
-	var err error
-	if job.UpgradeFrom != nil {
-		unlock, err = r.cfg.Locks.LockLibrary(ctx)
-		if err != nil {
-			return job, "library_lock", err
+	if valid, err := r.validIngestPath(ingest); err != nil {
+		return job, "ingest_path", err
+	} else if !valid {
+		return r.holdRegistration(ctx, job, "media_root_changed")
+	}
+	if err := r.checkPublished(ctx, job, attempt, ingest); err != nil {
+		switch {
+		case errors.Is(err, errUpgradeChanged):
+			return r.holdRegistration(ctx, job, "file_changed")
+		case errors.Is(err, errFavoritePending), errors.Is(err, errEpisodePending):
+			return r.authorizationFailure(ctx, job, err)
+		case deniedGrant(err), errors.Is(err, errQualityChanged), errors.Is(err, errQualityUnknown):
+			return r.holdRegistration(ctx, job, "authorization_changed")
 		}
-		old, err := r.verifyUpgradeFiles(ctx, job, ingest)
+		return job, "ingest_check", err
+	}
+	unlock, err := r.cfg.Locks.LockLibrary(ctx)
+	if err != nil {
+		return job, "library_lock", err
+	}
+	err = checkLinks(ingest, ingest.FinalPath)
+	if err == nil && job.UpgradeFrom != nil {
+		var old registry.LibraryIngest
+		old, err = r.upgradePredecessor(ctx, job, ingest)
 		if err == nil {
-			err = checkLinks(old, old.FinalPath)
+			err = checkLinks(old, old.FinalPath, *ingest.RollbackArchivePath)
 		}
-		if err == nil {
-			_, _, err = r.authorizeAttempt(ctx, job, attempt)
+	}
+	if err != nil {
+		unlock()
+		if errors.Is(err, errUpgradeChanged) {
+			return r.holdRegistration(ctx, job, "file_changed")
 		}
-		if err != nil {
-			defer unlock()
-			return r.ingestFailure(ctx, job, ingest, err)
-		}
+		return job, "ingest_check", err
 	}
 	job, err = r.resumeIngest(ctx, job)
 	if err != nil {
-		if unlock != nil {
-			unlock()
-		}
+		unlock()
 		return job, "resume", err
 	}
 	committed, err := r.cfg.Store.CommitDownloadIngest(ctx, ingest.ID, ingest.Version)
-	if unlock != nil {
-		unlock()
-	}
-	if errors.Is(err, store.ErrArtifactConflict) {
-		return r.rollbackIngest(ctx, job, ingest)
-	}
+	unlock()
 	if err != nil {
-		// Commit result unknown: re-read SQLite before any replay/compensation.
 		current, readErr := r.cfg.Store.GetIngest(ctx, ingest.ID)
 		if readErr == nil && current.State == registry.IngestCommitted {
 			committed = current
+		} else if errors.Is(err, store.ErrArtifactConflict) || errors.Is(err, store.ErrRegistrationDenied) || errors.Is(err, store.ErrWithdrawn) {
+			return r.holdRegistration(ctx, job, "registration_conflict")
 		} else {
-			return job, "commit_unknown", err
+			out, waitErr := r.wait(ctx, job, "registration_retry", "registration_interrupted", r.now().Add(r.policyConfig().PollInterval))
+			return out, "commit_unknown", joinErrors(err, waitErr)
 		}
 	}
 	if err := r.hook(ctx, "transaction_b_after", map[string]any{"job_id": job.ID, "ingest_id": committed.ID}); err != nil {
@@ -455,6 +635,9 @@ func (r *Runner) finishCommitted(ctx context.Context, job registry.DownloadJob, 
 	// The ingest is only replaced when a mark actually lands: a failed mark
 	// returns a zero row, and overwriting the committed ingest with it would
 	// send the scan notification an empty path and mark it under id 0.
+	if err := r.cfg.Store.CheckDispatch(); err != nil {
+		return current, "maintenance", err
+	}
 	var tailErr error
 	if ingest.CleanedAt == nil {
 		if err := r.cleanupStaging(ingest); err != nil {
@@ -470,6 +653,9 @@ func (r *Runner) finishCommitted(ctx context.Context, job registry.DownloadJob, 
 		}
 	}
 	if ingest.ScanNotifiedAt == nil && r.cfg.ScanNotifier != nil {
+		if err := r.cfg.Store.CheckDispatch(); err != nil {
+			return current, "maintenance", err
+		}
 		if err := r.cfg.ScanNotifier.Notify(ctx, ingest.FinalPath); err != nil {
 			return current, "scan", joinErrors(tailErr, err)
 		}
@@ -543,7 +729,7 @@ func (r *Runner) rollbackIngest(ctx context.Context, job registry.DownloadJob, i
 	if ingest.State == registry.IngestRolledBack {
 		// Only cleanup and the job transition remain. The library path may
 		// already belong to someone else after a restart.
-		return r.finishRollback(ctx, job, ingest, reason, nil)
+		return r.finishRollback(ctx, job, ingest, reason)
 	}
 	if ingest.State != registry.IngestRollingBack {
 		var err error
@@ -555,25 +741,8 @@ func (r *Runner) rollbackIngest(ctx context.Context, job registry.DownloadJob, i
 	if err := r.hook(ctx, "rolling_back", map[string]any{"job_id": job.ID, "ingest_id": ingest.ID}); err != nil {
 		return job, "rolling_back", err
 	}
-	// tailErr collects the secondary facts after the rollback decision lands
-	// (directory fsync, staging cleanup). The rollback itself continues — state
-	// advancement matters more than cleanup — but lost facts are reported
-	// through the return value.
-	var tailErr error
 	if _, err := os.Lstat(ingest.FinalPath); err == nil {
-		if job.UpgradeFrom != nil {
-			if valid, err := r.validUpgradePath(ingest); err != nil {
-				return job, "rollback", err
-			} else if !valid {
-				return job, "rollback", errors.New("download: refusing to roll back outside the original media root")
-			}
-		}
-		if removeErr := removeExactFile(ingest.FinalPath, uint64(ingest.StagedDev), uint64(ingest.StagedIno), ingest.StagedBytes, ingest.StagedSHA256); removeErr != nil {
-			return job, "rollback", fmt.Errorf("refusing to remove non-identical final path: %w", removeErr)
-		}
-		if err := libraryfile.SyncDir(filepath.Dir(ingest.FinalPath)); err != nil {
-			tailErr = fmt.Errorf("final path removed but directory sync failed: %w", err)
-		}
+		return r.holdRegistration(ctx, job, "destination_conflict")
 	} else if !os.IsNotExist(err) {
 		return job, "rollback", err
 	}
@@ -581,12 +750,13 @@ func (r *Runner) rollbackIngest(ctx context.Context, job registry.DownloadJob, i
 	if err != nil {
 		return job, "rollback_state", err
 	}
-	return r.finishRollback(ctx, job, ingest, reason, tailErr)
+	return r.finishRollback(ctx, job, ingest, reason)
 }
 
-func (r *Runner) finishRollback(ctx context.Context, job registry.DownloadJob, ingest registry.LibraryIngest, reason string, tailErr error) (registry.DownloadJob, string, error) {
+func (r *Runner) finishRollback(ctx context.Context, job registry.DownloadJob, ingest registry.LibraryIngest, reason string) (registry.DownloadJob, string, error) {
+	var tailErr error
 	if err := r.cleanupStaging(ingest); err != nil {
-		tailErr = joinErrors(tailErr, fmt.Errorf("staging cleanup: %w", err))
+		tailErr = fmt.Errorf("staging cleanup: %w", err)
 	}
 	current, err := r.cfg.Store.GetJob(ctx, job.ID)
 	if err != nil {

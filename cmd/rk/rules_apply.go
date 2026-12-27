@@ -10,7 +10,6 @@ package main
 
 import (
 	"fmt"
-	"os"
 	"path/filepath"
 	"strings"
 	"text/tabwriter"
@@ -67,14 +66,15 @@ func runRulesApply(cmd *cobra.Command, opts *rulesApplyOptions) error {
 	}
 
 	report := rulesApplyReport{
-		OK:      true,
-		DryRun:  !apply,
-		Applied: false,
-		File:    plan.File,
-		Dir:     plan.Dir,
-		Exists:  plan.Exists,
-		Changed: plan.Changed,
-		Diff:    plan.Diff,
+		OK:             true,
+		DryRun:         !apply,
+		Applied:        false,
+		File:           plan.File,
+		Dir:            plan.Dir,
+		Exists:         plan.Exists,
+		Changed:        plan.Changed,
+		Diff:           plan.Diff,
+		QualityChanges: plan.QualityChanges,
 
 		CurrentSHA256:   plan.CurrentSHA256,
 		CandidateSHA256: plan.CandidateSHA256,
@@ -91,11 +91,10 @@ func runRulesApply(cmd *cobra.Command, opts *rulesApplyOptions) error {
 	// Validate the candidate exactly the way `rk rules validate` would see it:
 	// stage the real directory with the candidate swapped in. Rollback uses the
 	// same helper, so a bad backup is refused exactly like a bad candidate.
-	issues, cleanup, err := validateStaged(plan, plan.File, plan.CandidateBytes(), plan.RestoresMissing)
+	issues, err := validateStaged(plan)
 	if err != nil {
 		return fmt.Errorf("rules apply: %w", err)
 	}
-	defer cleanup()
 	report.Issues = issues
 	report.Errors = rules.ErrorCount(issues)
 	report.Warnings = len(issues) - report.Errors
@@ -164,21 +163,22 @@ func runRulesApply(cmd *cobra.Command, opts *rulesApplyOptions) error {
 
 // rulesApplyReport is the --json document of "rk rules apply".
 type rulesApplyReport struct {
-	OK          bool          `json:"ok"`
-	DryRun      bool          `json:"dry_run"`
-	Applied     bool          `json:"applied"`
-	File        string        `json:"file"`
-	Dir         string        `json:"dir"`
-	Exists      bool          `json:"exists"`
-	Changed     bool          `json:"changed"`
-	Errors      int           `json:"errors"`
-	Warnings    int           `json:"warnings"`
-	Issues      []rules.Issue `json:"issues,omitempty"`
-	Diff        string        `json:"diff,omitempty"`
-	Backup      string        `json:"backup,omitempty"`
-	PreviousSHA string        `json:"previous_sha256,omitempty"`
-	WrittenSHA  string        `json:"written_sha256,omitempty"`
-	History     string        `json:"history,omitempty"`
+	OK             bool                  `json:"ok"`
+	DryRun         bool                  `json:"dry_run"`
+	Applied        bool                  `json:"applied"`
+	File           string                `json:"file"`
+	Dir            string                `json:"dir"`
+	Exists         bool                  `json:"exists"`
+	Changed        bool                  `json:"changed"`
+	Errors         int                   `json:"errors"`
+	Warnings       int                   `json:"warnings"`
+	Issues         []rules.Issue         `json:"issues,omitempty"`
+	QualityChanges []rules.QualityChange `json:"quality_changes,omitempty"`
+	Diff           string                `json:"diff,omitempty"`
+	Backup         string                `json:"backup,omitempty"`
+	PreviousSHA    string                `json:"previous_sha256,omitempty"`
+	WrittenSHA     string                `json:"written_sha256,omitempty"`
+	History        string                `json:"history,omitempty"`
 	// CurrentSHA256/CandidateSHA256 let a caller detect a stale base without a
 	// second command; CommitPlan refuses when the base moved.
 	CurrentSHA256   string `json:"current_sha256,omitempty"`
@@ -193,6 +193,9 @@ func printApplyReport(cmd *cobra.Command, report rulesApplyReport) {
 	out := cmd.OutOrStdout()
 	if report.Diff != "" {
 		fmt.Fprint(out, report.Diff)
+	}
+	for _, example := range report.QualityChanges {
+		fmt.Fprintf(out, "routing[%d] %d x %d accepted %t -> %t\n", example.RuleIndex, example.Width, example.Height, example.Before, example.After)
 	}
 	for _, issue := range report.Issues {
 		fmt.Fprintln(cmd.ErrOrStderr(), issue.String())
@@ -303,11 +306,10 @@ func runRulesRollback(cmd *cobra.Command, opts *rulesRollbackOptions) error {
 			plan.File, filepath.Base(opts.to))
 		return nil
 	}
-	issues, cleanup, err := validateStaged(plan, plan.File, plan.CandidateBytes(), plan.RestoresMissing)
+	issues, err := validateStaged(plan)
 	if err != nil {
 		return fmt.Errorf("rules rollback: %w", err)
 	}
-	defer cleanup()
 	if rules.HasErrors(issues) {
 		for _, issue := range issues {
 			fmt.Fprintln(cmd.ErrOrStderr(), issue.String())
@@ -352,64 +354,17 @@ func shortSHA(digest string) string {
 	return digest[:12]
 }
 
-// stagedCandidateDir is a scratch copy of the config directory with one document
-// replaced. Validation runs against it, so a rejected candidate never touches
-// the real documents.
-type stagedCandidateDir struct {
-	dir string
-}
-
-func (s *stagedCandidateDir) cleanup() {
-	if s != nil && s.dir != "" {
-		_ = os.RemoveAll(s.dir)
+func validateStaged(plan *rules.Plan) ([]rules.Issue, error) {
+	candidate := &rules.Snapshot{Files: plan.SnapshotFiles()}
+	if plan.RestoresMissing {
+		delete(candidate.Files, plan.File)
+	} else {
+		candidate.Files[plan.File] = plan.CandidateBytes()
 	}
-}
-
-// validateStaged is the one pre-publish validation path for apply and rollback.
-//
-// It stages the plan's own snapshot — the exact bytes the plan's digests were
-// computed from — with one entry replaced (or removed, when the change restores
-// "the document did not exist"), then runs the same validator `rk rules validate`
-// uses. Staging from the snapshot (instead of re-reading the directory here)
-// is what keeps "what was validated" and "what the commit refuses to overwrite"
-// from being two different reads.
-func validateStaged(plan *rules.Plan, file string, candidate []byte, remove bool) ([]rules.Issue, func(), error) {
-	staged, err := stageCandidateDir(plan, file, candidate, remove)
-	if err != nil {
-		return nil, func() {}, err
-	}
-	return validateRulesDir(staged.dir), staged.cleanup, nil
-}
-
-// stageCandidateDir materialises the plan's snapshot plus the candidate in a temp
-// directory. The candidate name is one of the seven, so the copy is simply
-// "overwrite that name" — or "drop that name" for a restore-to-missing.
-func stageCandidateDir(plan *rules.Plan, file string, candidate []byte, remove bool) (*stagedCandidateDir, error) {
-	stage, err := os.MkdirTemp("", "rk-rules-apply-")
-	if err != nil {
-		return nil, err
-	}
-	staged := &stagedCandidateDir{dir: stage}
-	files := plan.SnapshotFiles()
-	for _, name := range rules.DocumentNames {
-		if remove && name == file {
-			continue
-		}
-		body, ok := files[name]
-		if !ok {
-			continue
-		}
-		if err := os.WriteFile(filepath.Join(stage, name), body, 0o600); err != nil {
-			staged.cleanup()
-			return nil, err
-		}
-	}
-	if remove {
-		return staged, nil
-	}
-	if err := os.WriteFile(filepath.Join(stage, file), candidate, 0o600); err != nil {
-		staged.cleanup()
-		return nil, err
-	}
-	return staged, nil
+	var issues []rules.Issue
+	err := candidate.Validate(func(dir string) error {
+		issues = validateRulesDir(dir)
+		return nil
+	})
+	return issues, err
 }

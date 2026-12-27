@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -20,6 +19,8 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/source/pan"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
+
+const legacyPanTransferHint = "Automatic transfers via transfer.qas and pan[].mount_root are disabled. Configure a drives[] instance. For a completed file, use rk episode fetch --source pan --tmdb-id TMDB_ID --season N --episodes N --instance ID --file RELATIVE_PATH."
 
 const (
 	// defaultCheckTimeout bounds one connectivity probe.
@@ -45,24 +46,23 @@ type sourceCheckOptions struct {
 	timeout time.Duration
 }
 
-// sourceCheckEntry is one probe result. A BT source yields two entries
-// (indexer and downloader) so a half-broken setup is visible at a glance; a
-// pan source yields one search entry, plus one shared mount probe.
 type sourceCheckEntry struct {
-	Site      string `json:"site"`
-	Kind      string `json:"kind"` // cms | bt-indexer | bt-downloader | pan-search | pan-mount
-	URL       string `json:"url,omitempty"`
-	OK        bool   `json:"ok"`
-	LatencyMS int64  `json:"latency_ms"`
-	Detail    string `json:"detail,omitempty"`
-	Error     string `json:"error,omitempty"`
+	Search    *searchSummary    `json:"search,omitempty"`
+	Sources   []bt.SourceStatus `json:"sources,omitempty"`
+	Selection bool              `json:"selection_supported,omitempty"`
+	Site      string            `json:"site"`
+	Kind      string            `json:"kind"` // cms | bt-indexer | bt-downloader | pan-search
+	URL       string            `json:"url,omitempty"`
+	OK        bool              `json:"ok"`
+	LatencyMS int64             `json:"latency_ms"`
+	Detail    string            `json:"detail,omitempty"`
+	Error     string            `json:"error,omitempty"`
 }
 
 // sourceCheckResult is the --json document of "rk source check".
 type sourceCheckResult struct {
 	OK       bool               `json:"ok"`
 	Checks   []sourceCheckEntry `json:"checks"`
-	Mounts   []pan.Mount        `json:"mounts,omitempty"`
 	Warnings []string           `json:"warnings,omitempty"`
 }
 
@@ -72,7 +72,7 @@ func newSourceCmd() *cobra.Command {
 		Use:   "source",
 		Short: "Check source availability",
 	}
-	cmd.AddCommand(newSourceCheckCmd())
+	cmd.AddCommand(newSourceCheckCmd(), newSourceCatalogCmd(), newSourceSearchCmd())
 	return cmd
 }
 
@@ -81,14 +81,17 @@ func newSourceCheckCmd() *cobra.Command {
 	opts := &sourceCheckOptions{}
 	cmd := &cobra.Command{
 		Use:   "check",
-		Short: "Test CMS, PanSou, rclone, Prowlarr and qBittorrent connectivity",
-		Long:  "Probe sources from sources.yaml. BT checks search Prowlarr for test and read the qBittorrent version without adding torrents. Credentials come from the environment.\n\nUse --site pan to search all PanSou sources and check rclone mounts on Linux. No files are transferred.",
+		Short: "Check CMS, cloud search, BT indexers and downloaders",
+		Long: `Probe configured sources by key or service ID. Use --site bt for indexers and
+downloaders, or --site pan for built-in and external PanSou searches. The checks
+can send a test query and read downloader state. They do not add downloads or
+transfer files. Check drive accounts and delivery folders in the setup panel.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runSourceCheck(cmd.Context(), cmd, opts)
 		},
 	}
-	cmd.Flags().StringVar(&opts.site, "site", "", "Source key from sources.yaml or pan for all cloud drives")
-	cmd.Flags().BoolVar(&opts.all, "all", false, "Check all CMS, cloud drive and BT sources")
+	cmd.Flags().StringVar(&opts.site, "site", "", "Source key, service ID, bt or pan")
+	cmd.Flags().BoolVar(&opts.all, "all", false, "Check all CMS, cloud search and BT services")
 	cmd.Flags().StringVar(&opts.sources, "sources", "", sourcesHelp)
 	cmd.Flags().DurationVar(&opts.timeout, "timeout", defaultCheckTimeout, "Timeout per probe")
 	return cmd
@@ -164,11 +167,14 @@ func collectSourceChecks(ctx context.Context, cmd *cobra.Command, opts *sourceCh
 		return nil, invalidArgument("source check: --site is required (or use --all)")
 	}
 
-	result := &sourceCheckResult{Checks: make([]sourceCheckEntry, 0, len(sources.CMS)+2*len(sources.BT)+len(panSites)+1)}
+	result := &sourceCheckResult{Checks: make([]sourceCheckEntry, 0, len(sources.CMS)+2*len(sources.BT)+len(sources.Indexers)+len(sources.Downloaders)+len(panSites)+1)}
 	matched := false
 
-	if site == "pan" && len(panSites) == 0 {
-		return nil, invalidArgument("source check: --site pan: sources.yaml %q has no pan entries", sourcesPath)
+	if site == "pan" && len(panSites) == 0 && !sources.BuiltinSearch {
+		if sources.HasLegacyPanTransfer() {
+			return nil, invalidArgument("source check: no PanSou search service configured. %s", legacyPanTransferHint)
+		}
+		return nil, invalidArgument("source check: no pan entries or built-in search configured. Check drive accounts and delivery folders in the setup panel")
 	}
 
 	if opts.all || site != "" {
@@ -181,7 +187,7 @@ func collectSourceChecks(ctx context.Context, cmd *cobra.Command, opts *sourceCh
 		}
 	}
 	for _, btSite := range sources.BT {
-		if site != "" && btSite.Key != site {
+		if site != "" && site != "bt" && btSite.Key != site {
 			continue
 		}
 		matched = true
@@ -190,33 +196,57 @@ func collectSourceChecks(ctx context.Context, cmd *cobra.Command, opts *sourceCh
 		result.Warnings = append(result.Warnings, warnings...)
 	}
 
-	// site == "pan" is a kind selector (roughly like --source pan); any other
-	// value is a concrete pan[].key. --all matches every configured entry.
-	matchedPanSites := make([]pan.Site, 0, len(panSites))
+	vault := config.Credentials{DataDir: resolveDataDir(global)}
+	for _, index := range sources.Indexers {
+		if site != "" && site != "bt" && site != index.ID {
+			continue
+		}
+		matched = true
+		result.Checks = append(result.Checks, checkIndex(ctx, index, vault, opts.timeout))
+	}
+	for _, driver := range sources.Downloaders {
+		if site != "" && site != "bt" && site != driver.ID {
+			continue
+		}
+		matched = true
+		result.Checks = append(result.Checks, checkDriver(ctx, driver, vault, opts.timeout))
+	}
+	if sources.BuiltinSearch && (site == "" || site == "pan" || site == pan.BuiltinBase) {
+		matched = true
+		result.Checks = append(result.Checks, probeSearch(ctx, sources, opts.timeout))
+	}
+	checkPan := site == "" || site == "pan"
 	for _, panSite := range panSites {
 		if site != "" && site != "pan" && panSite.Key != site {
 			continue
 		}
 		matched = true
-		matchedPanSites = append(matchedPanSites, panSite)
-		entry, warnings := checkPanSource(ctx, panSite, opts.timeout)
-		result.Checks = append(result.Checks, entry)
-		result.Warnings = append(result.Warnings, warnings...)
+		checkPan = true
+		result.Checks = append(result.Checks, checkPanSource(ctx, panSite, opts.timeout))
 	}
-	if len(matchedPanSites) > 0 {
-		entry, mounts, warnings := checkPanMounts(matchedPanSites)
-		result.Checks = append(result.Checks, entry)
-		result.Mounts = mounts
-		result.Warnings = append(result.Warnings, warnings...)
+	if checkPan && sources.HasLegacyPanTransfer() {
+		if !matched {
+			return nil, invalidArgument("source check: no supported sources configured. %s", legacyPanTransferHint)
+		}
+		result.Warnings = append(result.Warnings, legacyPanTransferHint)
 	}
 
 	if !matched {
-		available := make([]string, 0, len(sources.CMS)+len(sources.BT)+len(panSites))
+		if site == "" {
+			return nil, invalidArgument("source check: no CMS, cloud search or BT services configured. Check drive accounts and delivery folders in the setup panel")
+		}
+		available := make([]string, 0, len(sources.CMS)+len(sources.BT)+len(sources.Indexers)+len(sources.Downloaders)+len(panSites))
 		for _, cmsSite := range sources.CMS {
 			available = append(available, "cms:"+cmsSite.Key)
 		}
 		for _, btSite := range sources.BT {
 			available = append(available, "bt:"+btSite.Key)
+		}
+		for _, i := range sources.Indexers {
+			available = append(available, "indexer:"+i.ID)
+		}
+		for _, d := range sources.Downloaders {
+			available = append(available, "downloader:"+d.ID)
 		}
 		for _, panSite := range panSites {
 			available = append(available, "pan:"+panSite.Key)
@@ -259,6 +289,13 @@ func renderSourceCheck(result *sourceCheckResult, asJSON bool) error {
 	}
 
 	for _, check := range result.Checks {
+		for _, src := range check.Sources {
+			fmt.Printf("%s #%d %s %s %s results=%d", check.Site, src.IndexerID, src.Stage, src.Status, src.Reason, src.Returned)
+			if src.RetryAt != nil {
+				fmt.Printf(" retry=%s", src.RetryAt.Format(time.RFC3339))
+			}
+			fmt.Println()
+		}
 		if check.OK {
 			continue
 		}
@@ -268,7 +305,7 @@ func renderSourceCheck(result *sourceCheckResult, asJSON bool) error {
 		}
 		fmt.Fprintf(os.Stderr, "error: %-12s %-14s %6dms  %s\n", check.Kind, check.Site, check.LatencyMS, detail)
 	}
-	fmt.Printf("source check: passed=%d failed=%d mounts=%d\n", len(result.Checks)-failures, failures, len(result.Mounts))
+	fmt.Printf("source check: passed=%d failed=%d\n", len(result.Checks)-failures, failures)
 	if failures > 0 {
 		return reportedError{fmt.Errorf("source check: %d of %d checks failed", failures, len(result.Checks))}
 	}
@@ -379,7 +416,7 @@ func probeCMSEndpoint(ctx context.Context, siteKey, api, referer string, timeout
 // checkPanSource probes one PanSou endpoint with a harmless keyword. It does
 // not transfer anything: a search hit proves the instance and the configured
 // cloud_types are reachable, nothing more.
-func checkPanSource(ctx context.Context, site pan.Site, timeout time.Duration) (sourceCheckEntry, []string) {
+func checkPanSource(ctx context.Context, site pan.Site, timeout time.Duration) sourceCheckEntry {
 	base := site.Base
 	types := site.CloudTypes()
 	entry := sourceCheckEntry{Site: site.Key, Kind: "pan-search", URL: base}
@@ -390,12 +427,12 @@ func checkPanSource(ctx context.Context, site pan.Site, timeout time.Duration) (
 	entry.LatencyMS = time.Since(start).Milliseconds()
 	if err != nil {
 		entry.Error = err.Error()
-		return entry, nil
+		return entry
 	}
 	entry.OK = true
 	entry.Detail = fmt.Sprintf("search OK (query=%s, cloud_types=%s, results=%d%s)",
 		defaultProbeQuery, strings.Join(types, "/"), len(results), truncatedNote(len(results), 5))
-	return entry, nil
+	return entry
 }
 
 // truncatedNote makes it obvious that the probe capped the result list.
@@ -404,60 +441,6 @@ func truncatedNote(returned, limit int) string {
 		return ", truncated"
 	}
 	return ""
-}
-
-// checkPanMounts reads /proc/mounts once for every matched pan[] entry and
-// compares the declared mount points. Missing mounts are warnings, not check
-// failures: this dev machine legitimately has none, and a pan[] entry can be
-// configured before 飞牛 mounts the drive.
-func checkPanMounts(matched []pan.Site) (sourceCheckEntry, []pan.Mount, []string) {
-	entry := sourceCheckEntry{Site: "rclone", Kind: "pan-mount", OK: true}
-	warnings := make([]string, 0, len(matched))
-
-	mounts, err := pan.DetectMounts()
-	switch {
-	case errors.Is(err, pan.ErrMountsUnsupported):
-		entry.Detail = "/proc/mounts requires Linux"
-		warnings = append(warnings, "skipped rclone mount check (Linux only)")
-		return entry, mounts, warnings
-	case err != nil:
-		entry.OK = false
-		entry.Error = err.Error()
-		return entry, nil, warnings
-	}
-
-	if len(mounts) == 0 {
-		entry.Detail = "no fuse.rclone mounts found"
-		warnings = append(warnings, "no fuse.rclone mounts. Only PanSou search links are available")
-	} else {
-		paths := make([]string, 0, len(mounts))
-		for _, mount := range mounts {
-			paths = append(paths, mount.Path)
-		}
-		entry.Detail = fmt.Sprintf("found %d fuse.rclone mounts: %s", len(mounts), strings.Join(paths, ", "))
-	}
-
-	for _, site := range matched {
-		if site.MountRoot == "" {
-			continue
-		}
-		if !mountCovers(mounts, site.MountRoot) {
-			warnings = append(warnings, fmt.Sprintf(
-				"pan[%s].mount=%q is missing from fuse.rclone mounts. Check with mount | grep fuse.rclone",
-				site.Key, site.MountRoot))
-		}
-	}
-	return entry, mounts, warnings
-}
-
-// mountCovers reports whether path lives under one of the rclone mounts.
-func mountCovers(mounts []pan.Mount, path string) bool {
-	for _, mount := range mounts {
-		if isUnder(path, mount.Path) {
-			return true
-		}
-	}
-	return false
 }
 
 // checkBTSource probes Prowlarr and qBittorrent for one bt[] entry. Neither
@@ -471,32 +454,13 @@ func checkBTSource(ctx context.Context, site config.BTSource, timeout time.Durat
 	if keyEnv == "" {
 		keyEnv = defaultProwlarrKeyEnv
 	}
-	prowlarrEntry := sourceCheckEntry{Site: site.Key, Kind: "bt-indexer", URL: site.URL}
-	apiKey := os.Getenv(keyEnv)
-	switch {
-	case apiKey == "":
-		prowlarrEntry.Error = fmt.Sprintf("environment variable %s is unset", keyEnv)
-	case strings.TrimSpace(site.URL) == "":
-		prowlarrEntry.Error = "missing bt[].url in sources.yaml"
-	default:
-		client, err := bt.NewProwlarr(bt.ProwlarrConfig{URL: site.URL, APIKey: apiKey, Timeout: timeout})
-		if err != nil {
-			prowlarrEntry.Error = err.Error()
-			break
-		}
-		start := time.Now()
-		releases, err := client.Search(ctx, defaultProbeQuery, nil)
-		prowlarrEntry.LatencyMS = time.Since(start).Milliseconds()
-		if err != nil {
-			prowlarrEntry.Error = err.Error()
-			break
-		}
-		prowlarrEntry.OK = true
-		prowlarrEntry.Detail = fmt.Sprintf("search OK (query=%s, results=%d)", defaultProbeQuery, len(releases))
+	index := config.Indexer{ID: site.Key, URL: site.URL, APIKeyEnv: keyEnv, Driver: "prowlarr"}
+	if index.ID == "" {
+		index.ID = "bt"
 	}
-	entries = append(entries, prowlarrEntry)
+	entries = append(entries, checkIndex(ctx, index, config.Credentials{}, timeout))
 
-	qbEntry := sourceCheckEntry{Site: "qbittorrent", Kind: "bt-downloader", URL: site.Downloader.URL}
+	qbEntry := sourceCheckEntry{Site: site.Key, Kind: "bt-downloader", URL: site.Downloader.URL}
 	userEnv := strings.TrimSpace(site.Downloader.UsernameEnv)
 	if userEnv == "" {
 		userEnv = defaultQBUserEnv

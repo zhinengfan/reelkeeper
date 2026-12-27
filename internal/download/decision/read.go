@@ -39,6 +39,7 @@ type Current struct {
 	IntentState    string `json:"intent_state,omitempty"`
 	IntentEnabled  bool   `json:"intent_enabled"`
 	TargetQuality  string `json:"target_quality,omitempty"`
+	MinQuality     string `json:"min_quality,omitempty"`
 	NextStep       string `json:"next_step"`
 }
 
@@ -138,7 +139,8 @@ func Read(ctx context.Context, s *store.Store, f Filter) (Report, error) {
 	for i := range r.Jobs {
 		j := &r.Jobs[i]
 		j.State, j.Authorization = safe.code(j.State), safe.code(j.Authorization)
-		j.TargetQuality = safe.quality(j.TargetQuality)
+		j.TargetQuality, j.MinQuality = safe.quality(j.TargetQuality), safe.quality(j.MinQuality)
+		j.QualityUpgrade = safe.code(j.QualityUpgrade)
 		j.WaitReason, j.ErrorClass = safe.code(j.WaitReason), safe.code(j.ErrorClass)
 		for k := range j.Attempts {
 			a := &j.Attempts[k]
@@ -177,7 +179,7 @@ func Read(ctx context.Context, s *store.Store, f Filter) (Report, error) {
 		r.Current.IntentID, r.Current.IntentRevision = plan.ID, plan.Revision
 		r.Current.IntentScope, r.Current.IntentState = safe.code(plan.Scope), safe.code(plan.State)
 		r.Current.IntentEnabled = registry.SaveIntentProtecting(&plan)
-		r.Current.TargetQuality = safe.quality(plan.TargetQuality)
+		r.Current.TargetQuality, r.Current.MinQuality = safe.quality(plan.TargetQuality), safe.quality(plan.MinQuality)
 	}
 	r.JobsRedacted = safe.Redacted
 	r.Current.NextStep = r.nextStep()
@@ -187,6 +189,7 @@ func Read(ctx context.Context, s *store.Store, f Filter) (Report, error) {
 func (e event) forEpisode(number int, id, at int64) Entry {
 	entry := Entry{RoundID: id, At: at, Episode: e.Episodes[number], Details: e.Details}
 	if entry.Outcome == "not_searched" {
+		entry.Sources = nil
 		entry.Queries, entry.Candidates = []QueryResult{}, []Candidate{}
 		entry.QueriesOmitted, entry.CandidatesOmitted = 0, 0
 	}
@@ -201,13 +204,42 @@ func (e event) forEpisode(number int, id, at int64) Entry {
 		} else if slices.Contains(c.Selected, number) {
 			c.Reason = ""
 		}
-		c.Reasons = nil
+		if label, ok := c.FileQualities[number]; ok {
+			c.Quality = label
+		}
+		c.FileQualities, c.Reasons = nil, nil
 	}
 	return entry
 }
 
+// JobNextStep excludes recovery evidence from other jobs and older generations.
+func (r Report) JobNextStep(job store.DownloadJobStatus) string {
+	current := job
+	current.Attempts, current.Ingests = nil, nil
+	for _, a := range job.Attempts {
+		if a.ID == job.AttemptID {
+			current.Attempts = []store.DownloadAttemptStatus{a}
+		}
+	}
+	for _, i := range job.Ingests {
+		if i.AttemptID == job.AttemptID {
+			current.Ingests = append(current.Ingests, i)
+		}
+	}
+	r.Jobs = []store.DownloadJobStatus{current}
+	return r.nextStep()
+}
+
 func (r Report) nextStep() string {
 	for _, job := range r.Jobs {
+		if job.WaitReason == "registration_review" || job.WaitReason == "registration_retry" {
+			return "check_registration"
+		}
+		for _, ingest := range job.Ingests {
+			if ingest.State == string(registry.IngestPublished) && job.State == "canceled" {
+				return "check_registration"
+			}
+		}
 		for _, a := range job.Attempts {
 			if a.FailureClass == "selection_pending" {
 				return "check_downloader"
@@ -226,15 +258,20 @@ func (r Report) nextStep() string {
 			return "review_plan"
 		}
 		switch j.WaitReason {
+		case "quality_policy_changed":
+			return "review_plan"
 		case "episode_conflict":
 			return "review_conflict"
-		case "manual_pause", "selection_changed", "external_conflict", "torrent_missing", "add_unknown":
+		case registry.SubmissionReview, "manual_pause", "selection_changed", "external_conflict", "torrent_missing", "add_unknown":
 			return "check_downloader"
-		case "capacity", "capacity_candidate", "verifier_unavailable", "file_not_ready":
+		case registry.VerificationReview, "capacity", "capacity_candidate", "verifier_unavailable", "file_not_ready", "quality_unknown":
 			return "check_environment"
 		}
 		switch j.State {
 		case "completed":
+			if len(j.Ingests) > 0 && j.Ingests[0].ScanState == "awaiting_confirmation" {
+				return "await_scan_confirmation"
+			}
 			return "no_action"
 		case "failed":
 			if j.ErrorClass == "staging_filesystem" || j.ErrorClass == "verifier_unavailable" {

@@ -44,7 +44,6 @@ func newPanEpisodeEnv(t *testing.T, body string) *panEpisodeEnv {
   - key: quark
     provider: quark
     base: %s
-    mount_root: /mnt/example-drive
 `, server.URL)
 	if err := os.WriteFile(sources, []byte(content), 0o644); err != nil {
 		t.Fatalf("write sources.yaml: %v", err)
@@ -94,8 +93,8 @@ func TestFetchPanLinksRecordsAndDedupes(t *testing.T) {
 	if first.Recorded != 3 {
 		t.Errorf("Recorded = %d, want 3 unique URLs", first.Recorded)
 	}
-	if first.Transferred != 0 || first.Warning != panTransferWarning {
-		t.Errorf("Transferred/Warning = %d/%q, want 0/%q", first.Transferred, first.Warning, panTransferWarning)
+	if first.NextStep != panDeliveryHint {
+		t.Errorf("next step = %q", first.NextStep)
 	}
 	if len(first.Links) != 3 {
 		t.Fatalf("Links = %+v, want 3", first.Links)
@@ -156,7 +155,7 @@ func TestFetchPanLinksRecordsAndDedupes(t *testing.T) {
 	var season, episode sql.NullInt64
 	if err := db.QueryRow(`
 SELECT quality, priority, tmdb_id, season, episode
-FROM source WHERE locator = 'https://drive.example/s/aaa'`).
+FROM source WHERE id=? AND locator LIKE 'share:%'`, first.Links[0].SourceID).
 		Scan(&quality, &priority, &tmdbID, &season, &episode); err != nil {
 		t.Fatalf("read recorded row: %v", err)
 	}
@@ -174,7 +173,7 @@ FROM source WHERE locator = 'https://drive.example/s/aaa'`).
 	}
 
 	var unknownQuality sql.NullString
-	if err := db.QueryRow(`SELECT quality FROM source WHERE locator = 'https://drive.example/s/ccc'`).
+	if err := db.QueryRow(`SELECT quality FROM source WHERE id=? AND locator LIKE 'share:%'`, first.Links[2].SourceID).
 		Scan(&unknownQuality); err != nil {
 		t.Fatalf("read unknown-quality row: %v", err)
 	}
@@ -257,7 +256,7 @@ func TestRejectPanFlags(t *testing.T) {
 		{"wait", episodeFetchOptions{wait: true}, "only valid with --source bt"},
 		{"media root", episodeFetchOptions{mediaRoot: "/data"}, "only valid with --source cms or bt"},
 		{"query", episodeFetchOptions{query: "x"}, "only valid with --source bt"},
-		{"episodes", episodeFetchOptions{episodes: "1-3"}, "--episodes is not supported"},
+		{"episodes", episodeFetchOptions{episodes: "1-3"}, "omit --episodes to search for shares"},
 		{"media type", episodeFetchOptions{mediaType: "movie"}, "only valid with --source bt"},
 		{"year", episodeFetchOptions{year: 2024}, "only valid with --source bt"},
 	}
@@ -322,41 +321,44 @@ func TestPanCLIJSON(t *testing.T) {
 	if result.Source != "pan" || result.Site != "quark" {
 		t.Errorf("result = %+v", result)
 	}
-	if result.Recorded != 3 || result.Transferred != 0 || result.Warning != panTransferWarning {
-		t.Errorf("recorded/transferred/warning = %d/%d/%q, want 3/0/%q",
-			result.Recorded, result.Transferred, result.Warning, panTransferWarning)
+	if result.Recorded != 3 || result.NextStep != panDeliveryHint {
+		t.Errorf("unexpected search receipt: %d %q", result.Recorded, result.NextStep)
 	}
-	if !strings.Contains(output, `"recorded": 3`) || !strings.Contains(output, `"transferred": 0`) {
-		t.Errorf("JSON output missing required counters:\n%s", output)
+	if strings.Contains(output, "drive.example") || strings.Contains(output, "password") {
+		t.Fatal("private share fields in command output")
+	}
+	if !strings.Contains(output, `"recorded": 3`) || !strings.Contains(output, `"next_step":`) {
+		t.Errorf("JSON output missing delivery hint or count:\n%s", output)
 	}
 }
 
-func TestPrintPanFetchResultTextMentionsTransferNotImplemented(t *testing.T) {
+func TestPrintPanFetchResultHidesPrivateInputs(t *testing.T) {
 	result := &panFetchResult{
-		Source:     "pan",
-		Site:       "quark",
-		Title:      "黑暗荣耀",
-		Query:      "黑暗荣耀",
-		Base:       "https://search.example",
+		Source: "pan",
+		Site:   "quark",
+		Title:  "黑暗荣耀",
+		Query:  "黑暗荣耀",
+
 		CloudTypes: []string{"quark"},
 		Recorded:   3,
-		Warning:    panTransferWarning,
+		NextStep:   panDeliveryHint,
 		Links: []panFetchLink{
-			{URL: "https://drive.example/s/aaa", Note: "黑暗荣耀 4K", Quality: pan.Quality2160p, Priority: pan.Priority2160p},
-			{URL: "https://drive.example/s/bbb", Note: "黑暗荣耀 1080p", Quality: pan.Quality1080p, Priority: pan.Priority1080p},
-			{URL: "https://drive.example/s/ccc", Note: "黑暗荣耀", Priority: pan.PriorityUnknown},
+			{URL: "https://drive.example/s/aaa", Quality: pan.Quality2160p, Priority: pan.Priority2160p},
+			{URL: "https://drive.example/s/bbb", Quality: pan.Quality1080p, Priority: pan.Priority1080p},
+			{URL: "https://drive.example/s/ccc", Priority: pan.PriorityUnknown},
 		},
 	}
 	output, err := captureMainStdout(t, func() error { return printPanFetchResult(result, false) })
 	if err != nil {
 		t.Fatalf("printPanFetchResult: %v", err)
 	}
+	if strings.Contains(output, "drive.example") {
+		t.Fatal("share leaked to terminal")
+	}
 	for _, want := range []string{
 		"registered=3",
-		"transferred=0",
-		"transfer.qas",
-		"Manual fetch saves links only",
-		"https://drive.example/s/aaa",
+		"--share-id",
+		"--season N --episodes N",
 	} {
 		if !strings.Contains(output, want) {
 			t.Errorf("output missing %q:\n%s", want, output)
@@ -425,7 +427,7 @@ func TestFetchPanLinksDedupesWhenNoteQualityChanges(t *testing.T) {
 	defer db.Close()
 	var quality sql.NullString
 	var priority int
-	if err := db.QueryRow(`SELECT quality, priority FROM source WHERE locator = 'https://drive.example/s/same'`).
+	if err := db.QueryRow(`SELECT quality, priority FROM source WHERE id=? AND locator LIKE 'share:%'`, firstID).
 		Scan(&quality, &priority); err != nil {
 		t.Fatalf("read row: %v", err)
 	}
@@ -434,5 +436,48 @@ func TestFetchPanLinksDedupesWhenNoteQualityChanges(t *testing.T) {
 	}
 	if priority != pan.PriorityUnknown {
 		t.Errorf("priority = %d, want %d after the note lost its 4K keyword", priority, pan.PriorityUnknown)
+	}
+}
+
+func TestPanShareStoredOutsideRegistryAndDiagnostics(t *testing.T) {
+	const input = `{"code":0,"data":{"total":1,"merged_by_type":{"quark":[{"url":"https://drive.example/s/private123","password":"samplephrase","note":"黑暗荣耀 4K sensitive-note","source":"plugin:private-name"}]}}}`
+	env := newPanEpisodeEnv(t, input)
+	result, err := fetchPanLinks(context.Background(), &globalOptions{config: env.dir}, env.opts())
+	if err != nil || result.Recorded != 1 {
+		t.Fatal("search", err)
+	}
+	db, err := sql.Open("sqlite", filepath.Join(env.dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	var locator string
+	if err = db.QueryRow("SELECT locator FROM source WHERE id=?", result.Links[0].SourceID).Scan(&locator); err != nil || !strings.HasPrefix(locator, "share:") {
+		t.Fatal("missing private reference")
+	}
+	file := filepath.Join(env.dir, "downloads", "private", strings.TrimPrefix(locator, "share:")+".payload")
+	body, err := os.ReadFile(file)
+	if err != nil || !strings.Contains(string(body), "samplephrase") || !strings.Contains(string(body), "private123") {
+		t.Fatal("missing private payload")
+	}
+	info, err := os.Lstat(file)
+	if err != nil || info.Mode().Perm() != 0600 {
+		t.Fatal("insecure payload")
+	}
+	for _, formatted := range []bool{false, true} {
+		out, err := captureMainStdout(t, func() error { return printPanFetchResult(result, formatted) })
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, secret := range []string{"drive.example", "private123", "samplephrase", "sensitive-note", "private-name"} {
+			if strings.Contains(out, secret) || strings.Contains(locator, secret) {
+				t.Fatal("share input in public output")
+			}
+		}
+	}
+	hidden := newPanEpisodeEnv(t, strings.Replace(input, "4K", "竖屏短剧", 1))
+	_, err = fetchPanLinks(context.Background(), &globalOptions{config: hidden.dir}, hidden.opts())
+	if err == nil || strings.Contains(err.Error(), "private123") || strings.Contains(err.Error(), "samplephrase") || strings.Contains(err.Error(), "sensitive-note") {
+		t.Fatal("private selection failure")
 	}
 }

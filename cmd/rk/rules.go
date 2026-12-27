@@ -74,6 +74,8 @@ func validateRulesDir(dir string) []rules.Issue {
 		issues = append(issues, rules.Issue{
 			File: rules.SourcesFile, Severity: rules.SeverityError, Message: err.Error(),
 		})
+	} else if err := sources.Services.Validate(); err != nil {
+		issues = append(issues, rules.Issue{File: rules.SourcesFile, Severity: rules.SeverityError, Message: err.Error()})
 	} else if warning := resolveServeURL("", sources.PlaybackSettings()).rejection("rules validate"); warning != "" {
 		issues = append(issues, rules.Issue{File: rules.SourcesFile, Severity: rules.SeverityWarning, Message: warning})
 	}

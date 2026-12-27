@@ -505,6 +505,17 @@ func searchQueries(work *WorkRef, target cms.EpisodeTarget) []selector.Query {
 	return queries
 }
 
+// SeasonSearchTitles gives the source finder the same season-specific
+// spellings that stable playback will try for a series.
+func SeasonSearchTitles(name string, season int) []string {
+	queries := searchQueries(&WorkRef{NameZH: name, MediaType: "tv"}, cms.EpisodeTarget{Season: season})
+	titles := make([]string, len(queries))
+	for i, q := range queries {
+		titles[i] = q.Title
+	}
+	return titles
+}
+
 // targetYearsOfAirDate turns the request's broadcast date into the one year that
 // is evidence for this request. It normalizes through cms.NormalizeAirDate — the
 // same parser the date-coordinate locator uses — so a malformed date is rejected

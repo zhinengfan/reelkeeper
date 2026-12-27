@@ -85,10 +85,6 @@ func TestIngestStateTransitions(t *testing.T) {
 		{IngestPrepared, IngestRollingBack}:   true,
 		{IngestPrepared, IngestRolledBack}:    true,
 		{IngestPublished, IngestCommitted}:    true,
-		{IngestPublished, IngestRollingBack}:  true,
-		{IngestPublished, IngestRolledBack}:   true,
-		{IngestCommitted, IngestRollingBack}:  true,
-		{IngestCommitted, IngestRolledBack}:   true,
 		{IngestRollingBack, IngestRolledBack}: true,
 	}
 	states := []IngestState{

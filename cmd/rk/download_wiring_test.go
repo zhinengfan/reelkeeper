@@ -72,7 +72,9 @@ func newWiringEnv(t *testing.T) *wiringEnv {
 
 	e.prowlarr = httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		e.mu.Lock()
-		e.prowlarrCalls++
+		if r.URL.Path == "/api/v1/search" {
+			e.prowlarrCalls++
+		}
 		key := r.Header.Get("X-Api-Key")
 		e.mu.Unlock()
 		if key != wiringProwlarrKey {
@@ -80,6 +82,10 @@ func newWiringEnv(t *testing.T) *wiringEnv {
 			return
 		}
 		w.Header().Set("Content-Type", "application/json")
+		if r.URL.Path == "/api/v1/indexer" {
+			_, _ = w.Write([]byte(`[{"id":1,"enable":true}]`))
+			return
+		}
 		_, _ = w.Write([]byte(`[]`))
 	}))
 	t.Cleanup(e.prowlarr.Close)
@@ -325,6 +331,10 @@ func TestEnabledWiringRunsDueOnceAgainstHttptestServices(t *testing.T) {
 	if err := s.CreateTitle(ctx, &registry.Title{TMDBID: 501, MediaType: "tv", NameZH: &name, NameEN: &english, Year: &year, State: registry.StateAvailable}); err != nil {
 		t.Fatalf("CreateTitle: %v", err)
 	}
+	aired := "20240101"
+	if err := s.UpsertEpisode(ctx, &registry.Episode{TMDBID: 501, Season: 1, Episode: 1, AirDate: &aired}); err != nil {
+		t.Fatal(err)
+	}
 	intent, err := s.CreateSaveIntent(ctx, registry.LocalSaveIntent{
 		TMDBID: 501, MediaType: "tv", Scope: registry.SaveScopeEpisode,
 		Season: intPtrCLI(1), Episode: intPtrCLI(1), Mode: registry.SaveModeOn, TargetQuality: "1080p",
@@ -369,7 +379,7 @@ func TestEnabledWiringRunsDueOnceAgainstHttptestServices(t *testing.T) {
 	if err != nil {
 		t.Fatalf("GetJob: %v", err)
 	}
-	if runtime.GOOS == "linux" {
+	if runtime.GOOS == "linux" || runtime.GOOS == "darwin" {
 		if report.Advanced != 1 || prowlarrCalls < 1 || qbCalls["/api/v2/torrents/delete"] != 0 {
 			t.Fatalf("search: report=%+v prowlarr=%d qb=%v", report, prowlarrCalls, qbCalls)
 		}
@@ -398,17 +408,13 @@ func TestEnabledWiringRunsDueOnceAgainstHttptestServices(t *testing.T) {
 
 func TestBTAdapterCancelDoesNotDeleteOrTouchExternalState(t *testing.T) {
 	e := newWiringEnv(t)
-	prowlarr, err := bt.NewProwlarr(bt.ProwlarrConfig{URL: e.prowlarr.URL, APIKey: wiringProwlarrKey, Timeout: time.Second})
-	if err != nil {
-		t.Fatalf("NewProwlarr: %v", err)
-	}
 	qb, err := bt.NewQB(bt.QBConfig{URL: e.qb.URL, Username: wiringQBUser, Password: wiringQBPass, Timeout: time.Second})
 	if err != nil {
 		t.Fatalf("NewQB: %v", err)
 	}
-	adapter, err := download.NewBTAdapter(download.BTAdapterConfig{Prowlarr: prowlarr, QB: qb, InstanceID: "test-instance"})
+	adapter, err := download.NewQBDownloader("test-instance", qb)
 	if err != nil {
-		t.Fatalf("NewBTAdapter: %v", err)
+		t.Fatalf("NewQBDownloader: %v", err)
 	}
 	if adapter.Capabilities().Delete {
 		t.Fatal("BT adapter advertises Delete; qB tasks/data must be retained")
@@ -500,5 +506,77 @@ func TestAutoDownloadAcceptsRelativeConfigDir(t *testing.T) {
 	defer stack.Close()
 	if stack.downloadRunner == nil {
 		t.Fatal("no download runner")
+	}
+}
+
+func TestDownloaderCanRunWithoutSearchService(t *testing.T) {
+	e := newWiringEnv(t)
+	e.sourcesYAML(t, fmt.Sprintf(`downloaders:
+  - id: selected
+    driver: qbittorrent
+    url: %s
+    username_env: WIRING_QB_USER
+    password_env: WIRING_QB_PASS
+    save_path: %s
+    category: rk-tv
+default_downloader_id: selected
+`, e.qb.URL, e.savePath))
+	e.writeRules(t, "download:\n  kinds: [bt]\n")
+	_, result, err := buildDownloadRunner(e.deps(t))
+	if err != nil || result.InstanceID != "selected" || !strings.Contains(result.Summary, "indexers=0") {
+		t.Fatal(result, err)
+	}
+	if calls, requests := e.counts(); calls != 0 || len(requests) > 0 {
+		t.Fatal("setup started a network operation")
+	}
+}
+
+func TestDriveOnlyAndNamedDevices(t *testing.T) {
+	for _, kind := range []string{"pan", "fnos", "transmission"} {
+		t.Run(kind, func(t *testing.T) {
+			e := newWiringEnv(t)
+			entry := fmt.Sprintf("downloaders:\n  - {id: test, driver: %s, save_path: %q, category: rk-tv, url: %q}\ndefault_downloader_id: test\n", kind, e.savePath, e.qb.URL)
+			if kind == "pan" {
+				entry = fmt.Sprintf("drives:\n  - {id: test, provider: aliyun, root: %q}\n", e.savePath)
+			}
+			e.sourcesYAML(t, entry)
+			e.writeRules(t, "download:\n  kinds: [bt, pan]\n")
+			r, result, err := buildDownloadRunner(e.deps(t))
+			if err != nil || r == nil {
+				t.Fatal(result, err)
+			}
+			switch kind {
+			case "pan":
+				if result.Kind != "pan" || !strings.Contains(result.Summary, "drives=1") {
+					t.Fatal(result)
+				}
+			case "fnos":
+				if result.InstanceID != "test" || !strings.Contains(result.Summary, "manual") {
+					t.Fatal(result)
+				}
+			default:
+				if result.InstanceID != "test" || !strings.Contains(result.Summary, "indexers=0") {
+					t.Fatal(result)
+				}
+			}
+			if calls, requests := e.counts(); calls != 0 || len(requests) > 0 {
+				t.Fatal("construction contacted a service")
+			}
+		})
+	}
+}
+
+func TestLegacyBTRequiresUnambiguousKeysBeforeDispatch(t *testing.T) {
+	e := newWiringEnv(t)
+	e.writeRules(t, "download:\n  auto: true\n  kinds: [bt]\n")
+	deps := e.deps(t)
+	for _, key := range []string{"''", "'  '", "broken-first"} {
+		e.sourcesYAML(t, strings.Replace(e.goodBTEntries(), "key: good-second", "key: "+key, 1))
+		if r, _, err := buildDownloadRunner(deps); err == nil || r != nil || !strings.Contains(err.Error(), "bt[") {
+			t.Fatalf("key %q: runner=%v err=%v", key, r != nil, err)
+		}
+	}
+	if searches, calls := e.counts(); searches != 0 || len(calls) != 0 {
+		t.Fatal("ambiguous bt[] contacted a service")
 	}
 }

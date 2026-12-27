@@ -44,7 +44,7 @@ func newLibrarySyncCmd() *cobra.Command {
 		Use:   "sync",
 		Short: "Sync favorites and watch progress from FNTV",
 		Long: `Sync FNTV favorites and progress into user_state. Progress moves Available titles to Watching.
-Without FNTV_TOKEN the command skips sync and exits successfully.
+Use the panel or set FNTV_TOKEN, FNTV_AUTHX_SALT and FNTV_AUTHX_API_KEY. Without a token, sync is skipped.
 Set the API address with --base, FNTV_BASE or fntv.base in sources.yaml, in that order.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runLibrarySync(cmd, opts)
@@ -67,9 +67,14 @@ func runLibrarySync(cmd *cobra.Command, opts *librarySyncOptions) error {
 		return baseErr
 	}
 
+	settings, err := fntvSettings(resolveDataDir(global), sourceDocument(resolveSourcesPath(global, "")), base)
+	if err != nil {
+		return err
+	}
 	client := lifecycle.NewFeiniuClient(lifecycle.FeiniuConfig{
 		BaseURL: base,
-		Token:   token,
+		Token:   settings.Token,
+		Signing: settings.Signing,
 		Timeout: opts.timeout,
 	})
 
@@ -139,27 +144,16 @@ func runLibrarySync(cmd *cobra.Command, opts *librarySyncOptions) error {
 	return nil
 }
 
-// resolveLibraryBase implements the address precedence:
-// --base > FNTV_BASE > sources.yaml fntv.base > error. It deliberately has no
-// loopback default: inside a container 127.0.0.1 is the container itself, which
-// is why every real deployment used to need a hand-exported FNTV_BASE.
-//
-// Without a token nothing is ever sent (the sync is a local no-op), so a missing
-// address is only an error when a request will actually be made.
 func resolveLibraryBase(flagBase, token string, global *globalOptions) (string, []string, error) {
-	if base := strings.TrimSpace(flagBase); base != "" {
+	if base := fntvBase(flagBase, nil); base != "" {
 		return base, nil, nil
 	}
 	var warnings []string
-	if base := fntv.BaseFromEnv(); base != "" {
-		return base, nil, nil
-	}
-
 	sourcesPath := resolveSourcesPath(global, "")
 	sources, err := config.LoadSources(sourcesPath)
 	switch {
 	case err == nil:
-		if base := strings.TrimSpace(sources.FNTv.Base); base != "" {
+		if base := fntvBase("", sources); base != "" {
 			return base, warnings, nil
 		}
 		if strings.TrimSpace(token) != "" {

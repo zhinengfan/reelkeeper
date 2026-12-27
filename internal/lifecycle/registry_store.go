@@ -44,8 +44,9 @@ type SourceStore interface {
 // RegistryStore is the SQLite implementation of the three interfaces above.
 // Close it before closing the matching store.Store.
 type RegistryStore struct {
-	db   *sql.DB
-	path string
+	db             *sql.DB
+	path           string
+	favoriteSchema bool
 }
 
 // OpenRegistry opens path for the auxiliary tables. The caller must run
@@ -66,7 +67,12 @@ func OpenRegistry(path string) (*RegistryStore, error) {
 		db.Close()
 		return nil, fmt.Errorf("lifecycle: open registry %q: %w", path, err)
 	}
-	return &RegistryStore{db: db, path: path}, nil
+	var favoriteSchema bool
+	if err := db.QueryRow("SELECT EXISTS(SELECT 1 FROM sqlite_schema WHERE type='table' AND name='favorite_sync')").Scan(&favoriteSchema); err != nil {
+		db.Close()
+		return nil, err
+	}
+	return &RegistryStore{db: db, path: path, favoriteSchema: favoriteSchema}, nil
 }
 
 // Close closes the auxiliary handle.
@@ -137,9 +143,15 @@ func (r *RegistryStore) PutUserState(ctx context.Context, state *registry.UserSt
 	if state.TMDBID == 0 {
 		return errors.New("lifecycle: put user_state: tmdb_id is zero")
 	}
+	// A display-only response may arrive after enrollment. Check ownership
+	// in the same statement as the write, including the first insert.
+	favorite := "?"
+	if r.favoriteSchema && state.Favorited != nil {
+		favorite = "CASE WHEN NOT EXISTS (SELECT 1 FROM favorite_sync WHERE closed_at IS NULL) THEN ? END"
+	}
 	_, err := r.db.ExecContext(ctx, `
 INSERT INTO user_state (tmdb_id, favorited, watched_to, last_seen)
-VALUES (?, ?, ?, ?)
+VALUES (?, `+favorite+`, ?, ?)
 ON CONFLICT(tmdb_id) DO UPDATE SET
   favorited  = COALESCE(excluded.favorited, user_state.favorited),
   watched_to = COALESCE(excluded.watched_to, user_state.watched_to),

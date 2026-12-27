@@ -44,6 +44,14 @@ func LoadSources(path string) (*Sources, error) {
 	if err != nil {
 		return nil, fmt.Errorf("load sources %q: %w", path, err)
 	}
+	return parseSources(path, text)
+}
+
+func ParseSources(raw []byte) (*Sources, error) {
+	return parseSources("sources.yaml", ExpandEnv(string(raw)))
+}
+
+func parseSources(path, text string) (*Sources, error) {
 	if err := strictDiscoverFields(text); err != nil {
 		return nil, fmt.Errorf("load sources %q: %w", path, err)
 	}
@@ -319,7 +327,15 @@ func readConfigText(path string) (string, error) {
 	if strings.TrimSpace(path) == "" {
 		return "", errors.New("empty config path")
 	}
+	dir := filepath.Dir(path)
+	generation, err := Generation(dir)
+	if err != nil {
+		return "", err
+	}
 	raw, err := os.ReadFile(path)
+	if check := CheckGeneration(dir, generation); check != nil {
+		return "", check
+	}
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return "", fmt.Errorf("%w: %s", ErrNotFound, path)
@@ -551,16 +567,13 @@ func ExpandEnv(text string) string {
 // validate checks the parts of sources.yaml that would otherwise fail much
 // later with a confusing HTTP error.
 func (s *Sources) validate() error {
+	if s.FNTv.ScanOnIngest && !ValidServiceID(s.FNTv.TVLibraryGUID) {
+		return errors.New("fntv.scan_on_ingest requires a tv_library_guid")
+	}
 	if root := s.FNTv.StrmZeroModeRoot; root != "" && (!filepath.IsAbs(root) || filepath.Clean(root) != root || root == string(filepath.Separator)) {
 		return errors.New("fntv.strm_zero_mode_root must be a clean absolute media directory path other than the filesystem root")
 	}
 	if err := s.Playback.Validate(); err != nil {
-		return err
-	}
-	// a half-configured transfer channel (base without save_root, or the
-	// reverse) cannot map a task onto the mount, so it is rejected at load time
-	// instead of assembling a handoff that always fails at the first share.
-	if err := s.Transfer.QAS.Validate(); err != nil {
 		return err
 	}
 	seen := make(map[string]int, len(s.CMS))

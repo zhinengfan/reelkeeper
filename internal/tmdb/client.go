@@ -1,7 +1,6 @@
 // Package tmdb is a tiny TMDB v3 client for title matching.
 //
-// The API key is read from TMDB_API_KEY (or Config.APIKey for tests) and is
-// never written to a file, a log line, or an error message. Search results are
+// The API key comes from Config.APIKey or TMDB_API_KEY. Search results are
 // deliberately not cached: matching is a low-frequency operation and TMDB's
 // rate limit is generous enough.
 package tmdb
@@ -37,8 +36,7 @@ const (
 
 // Config configures a Client.
 type Config struct {
-	// APIKey is optional and exists for tests. When empty, New reads
-	// TMDB_API_KEY from the environment.
+	// An empty APIKey uses TMDB_API_KEY.
 	APIKey string
 	// Language defaults to zh-CN.
 	Language string
@@ -197,6 +195,14 @@ func retryableTransportError(err error) bool {
 	return strings.Contains(strings.ToLower(err.Error()), "stream error: stream id")
 }
 
+var errMissingAPIKey = errors.New("TMDB_API_KEY is not set")
+
+// RequiresAuthorization identifies configuration failures that retrying
+// the same credentials cannot fix.
+func RequiresAuthorization(err error) bool {
+	return errors.Is(err, errMissingAPIKey) || errors.Is(err, httpStatusError(http.StatusUnauthorized)) || errors.Is(err, httpStatusError(http.StatusForbidden))
+}
+
 type httpStatusError int
 
 func (s httpStatusError) Error() string {
@@ -205,7 +211,7 @@ func (s httpStatusError) Error() string {
 
 func (c *Client) get(ctx context.Context, endpoint string, extra url.Values, out any) error {
 	if c.apiKey == "" {
-		return fmt.Errorf("tmdb %s: TMDB_API_KEY is not set", endpoint)
+		return fmt.Errorf("tmdb %s: %w", endpoint, errMissingAPIKey)
 	}
 	requestURL, err := c.endpointURL(endpoint, extra)
 	if err != nil {

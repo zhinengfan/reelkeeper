@@ -2,10 +2,6 @@
 set -euo pipefail
 cd "$(dirname "$0")/.."
 export GOTOOLCHAIN=local
-# Darwin rejects Go 1.22 test binaries without LC_UUID.
-case "$(go env GOOS)/$(go env GOVERSION)" in
-  darwin/go1.22*) export GOFLAGS="${GOFLAGS:-} -ldflags=-linkmode=external" ;;
-esac
 make fmt-check
 go mod verify
 go build -mod=readonly ./...

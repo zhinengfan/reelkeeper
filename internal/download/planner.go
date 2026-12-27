@@ -23,25 +23,45 @@ type coordinate struct{ season, episode int }
 // Plan only reads policy/metadata/filesystem facts and writes Registry rows. It
 // never calls the downloader, payload store, publisher, verifier or scan hook.
 func (r *Runner) Plan(ctx context.Context, now time.Time) (PlanReport, error) {
-	return r.plan(ctx, now, 0)
+	return r.plan(ctx, now, planScope{})
 }
 
-// PlanTitle runs the same planner for one title only. Lifecycle uses it as a
-// strategy: it needs the policy, withdrawal/exclusion and local-file gates of
-// Plan without creating jobs for any other title in the same round. A non-positive
-// tmdbID is not accepted here; callers that want every title call Plan.
 func (r *Runner) PlanTitle(ctx context.Context, now time.Time, tmdbID int64) (PlanReport, error) {
 	if tmdbID <= 0 {
 		return PlanReport{Now: now.Unix()}, fmt.Errorf("download: PlanTitle requires a positive tmdb_id, got %d", tmdbID)
 	}
-	return r.plan(ctx, now, tmdbID)
+	return r.plan(ctx, now, planScope{tmdb: tmdbID})
+}
+
+type planScope struct {
+	tmdb            int64
+	season, episode int
+	preview         bool
+	takeover        *store.FavoritePreview
+}
+
+// PlanSelection narrows an existing grant to one registered episode or season.
+// A preview never refreshes metadata, creates jobs or records telemetry.
+func (r *Runner) PlanSelection(ctx context.Context, now time.Time, key registry.EpisodeKey, preview bool) (PlanReport, error) {
+	if key.MediaType != "tv" || key.TMDBID <= 0 || key.Season <= 0 || key.Episode < 0 {
+		return PlanReport{}, ErrUnsupported
+	}
+	local := *r
+	local.cfg.RefreshDates = nil
+	return local.plan(ctx, now, planScope{tmdb: key.TMDBID, season: key.Season, episode: key.Episode, preview: preview})
 }
 
 // plan is the single planner implementation. onlyTMDBID == 0 means the full
 // round; a positive value narrows the intent set (and therefore every job write)
 // to that one title. Everything else — permission, save-mode, withdrawal,
 // exclusion, aired/quality checks and active-job de-duplication — is shared.
-func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (PlanReport, error) {
+func (r *Runner) plan(ctx context.Context, now time.Time, scope planScope) (PlanReport, error) {
+	if !scope.preview {
+		if err := r.cfg.Store.CheckDispatch(); err != nil {
+			return PlanReport{}, err
+		}
+	}
+	onlyTMDBID := scope.tmdb
 	report := PlanReport{Now: now.Unix()}
 	if now.IsZero() {
 		now = r.now()
@@ -72,21 +92,24 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 		}
 		intents = filtered
 	}
-	activeJobs, err := r.cfg.Store.ListJobs(ctx, store.JobFilter{ActiveOnly: true})
+	reserved, err := r.cfg.Store.ListJobs(ctx, store.JobFilter{TMDBID: onlyTMDBID, ReservingOnly: true})
 	if err != nil {
-		return report, fmt.Errorf("download: plan active jobs: %w", err)
+		return report, fmt.Errorf("download: plan episode reservations: %w", err)
 	}
-	active := make(map[string]registry.DownloadJob, len(activeJobs))
-	for _, job := range activeJobs {
-		active[jobCoordinateKey(job)] = job
+	active := make(map[registry.EpisodeKey]bool, len(reserved))
+	for _, job := range reserved {
+		if job.Season != nil && job.Episode != nil {
+			active[registry.EpisodeKey{MediaType: job.MediaType, TMDBID: job.TMDBID, Season: *job.Season, Episode: *job.Episode}] = true
+		}
 	}
 
-	type seasonKey struct {
-		tmdb   int64
-		season int
+	targets := intents
+	if scope.takeover != nil {
+		targets = proposedIntents(scope.takeover)
 	}
+	checks := map[seasonKey]string{}
 	plans := map[seasonKey][]trace.Episode{}
-	for _, intent := range intents {
+	for _, intent := range targets {
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
@@ -102,29 +125,62 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 			report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Scope: intent.Scope, Reason: "intent_title_type_mismatch"})
 			continue
 		}
-		grant := AuthGrant{Kind: registry.JobAuthorizationIntent, IntentID: intent.ID, IntentRevision: intent.Revision}
-		auth, err := r.route(ctx, policy, title, grant)
-		if err != nil {
-			report.Errors = append(report.Errors, err.Error())
-			continue
+		grant := AuthGrant{FollowFavorite: intent.Mode == registry.SaveModeFollowFavorite, Kind: registry.JobAuthorizationIntent, IntentID: intent.ID, IntentRevision: intent.Revision}
+		var auth jobAuthorization
+		if scope.takeover != nil {
+			auth = routeFor(policy, title, grant, true)
+			auth.proposed = &scope.takeover.Policy
+		} else {
+			auth, err = r.route(ctx, policy, title, grant)
+			if err != nil {
+				report.Errors = append(report.Errors, err.Error())
+				continue
+			}
 		}
-		decision := auth.decision
 		if title.MediaType != "tv" {
 			report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Scope: intent.Scope, Reason: "unsupported_media_type", Detail: "BT plans require TV episodes"})
 			continue
 		}
-		episodes, err := r.episodesForIntent(ctx, intent)
+		episodes, err := r.planEpisodes(ctx, now, auth, intent, intents, checks)
 		if err != nil {
 			report.Errors = append(report.Errors, err.Error())
 			continue
 		}
+		if len(episodes) == 0 && registry.SaveIntentProtecting(&intent) {
+			key := intent.Key()
+			reason := "episode_dates_missing"
+			detail := checks[seasonKey{intent.TMDBID, key.Season}]
+			if key.Season == 0 {
+				detail = "season_required"
+			}
+			if !cfg.Auto || !auth.decision.Download {
+				reason = "route_permission"
+				detail = auth.decision.Denial
+			}
+			report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Season: key.Season, Episode: key.Episode, Scope: intent.Scope, Reason: reason, Detail: detail})
+		}
 		for _, episode := range episodes {
+			if scope.season != 0 && scope.season != episode.Season || scope.episode != 0 && scope.episode != episode.Episode {
+				continue
+			}
 			report.Considered++
 			coord := coordinate{season: episode.Season, episode: episode.Episode}
 			selected, ok := registry.ResolveSaveIntent(intents, title.MediaType, title.TMDBID, coord.season, coord.episode)
-			if !ok || selected.ID != intent.ID {
-				// A broader intent may enumerate an episode governed by a more
-				// specific intent. That specific row performs the decision once.
+			switch {
+			case scope.takeover != nil && ok:
+				if selected.Mode != registry.SaveModeFollowFavorite {
+					report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Season: coord.season, Episode: coord.episode, Scope: selected.Scope, Reason: "manual_decision"})
+				}
+				continue
+			case scope.takeover != nil:
+				selected, ok = intent, registry.SaveIntentCovers(&intent, title.TMDBID, coord.season, coord.episode)
+			case ok && selected.ID != intent.ID:
+				continue
+			}
+			if !ok {
+				if grant.FollowFavorite {
+					report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Season: coord.season, Episode: coord.episode, Scope: intent.Scope, Reason: "favorite_season_not_allowed"})
+				}
 				continue
 			}
 			candidate := registry.DownloadJob{
@@ -132,20 +188,19 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 				State: registry.JobRequested, Authorization: grant.Kind, IntentID: &grant.IntentID, IntentRevision: &grant.IntentRevision,
 				CreatedAt: now.Unix(), UpdatedAt: now.Unix(),
 			}
-			key := jobCoordinateKey(candidate)
-			_, exists := active[key]
-			gate, err := r.evaluateGate(ctx, auth, gateInput{coord: coord, target: selected.TargetQuality, intent: &selected, episode: &episode, now: now, active: exists})
+			key := registry.EpisodeKey{MediaType: title.MediaType, TMDBID: title.TMDBID, Season: coord.season, Episode: coord.episode}
+			gate, err := r.evaluateGate(ctx, auth, gateInput{coord: coord, intent: &selected, episode: &episode, now: now, active: active[key]})
 			if err != nil {
 				report.Errors = append(report.Errors, err.Error())
 				continue
 			}
-			quality := gate.quality
+			quality := gate.quality.Preferred
 			group := seasonKey{title.TMDBID, coord.season}
 			evidence := trace.Episode{Episode: coord.episode, Authorization: "intent", IntentID: &selected.ID, IntentRevision: &selected.Revision,
-				TargetQuality: quality, MinQuality: decision.MinQuality, QualityUpgrade: string(cfg.QualityUpgrade),
+				TargetQuality: quality, MinQuality: gate.quality.Minimum, QualityUpgrade: string(gate.quality.Upgrade),
 				UpgradeAllowed: gate.upgradeAllowed}
 			skip := func(reason, detail string) {
-				report.Skipped = append(report.Skipped, PlanSkip{TMDBID: title.TMDBID, Season: coord.season, Episode: coord.episode, Scope: selected.Scope, Reason: reason, Detail: detail, TargetQuality: quality, LocalQuality: evidence.LocalQuality})
+				report.Skipped = append(report.Skipped, PlanSkip{TMDBID: title.TMDBID, Season: coord.season, Episode: coord.episode, Scope: selected.Scope, Reason: reason, Detail: detail, TargetQuality: quality, MinQuality: gate.quality.Minimum, LocalQuality: evidence.LocalQuality})
 				if reason != "active_job" {
 					evidence.Outcome, evidence.Reason = "not_searched", reason
 					plans[group] = append(plans[group], evidence)
@@ -159,24 +214,51 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 			}
 			if gate.skip != "" {
 				evidence.LocalQuality = gate.localQuality
+				if gate.skip == "episode_dates_missing" {
+					gate.detail = checks[group]
+					evidence.DateReason = gate.detail
+				} else if gate.skip == "episode_unaired" {
+					evidence.AirDate = gate.detail
+				}
 				skip(gate.skip, gate.detail)
 				continue
 			}
+			if scope.takeover != nil && gate.upgrade != nil {
+				skip("upgrade_only", "")
+				continue
+			}
 			missing := gate.missing
-			candidate.TargetQuality, candidate.UpgradeFrom = quality, gate.upgrade
+			snapshotQuality(&candidate, gate.quality)
+			candidate.UpgradeFrom = gate.upgrade
 			capacity, err := r.cfg.Capacity.Check(ctx, r.cfg.MediaRoot, CapacityPolicy{RequiredFreeBytes: cfg.RequiredFreeBytes(0)})
 			if err != nil {
+				if scope.takeover != nil && ctx.Err() == nil {
+					skip("capacity_unknown", "")
+					continue
+				}
 				report.Errors = append(report.Errors, err.Error())
 				continue
 			}
-			// Re-read the selected intent immediately before the Registry write.
-			current, err := r.cfg.Store.GetSaveIntent(ctx, selected.ID)
-			if err != nil && !errors.Is(err, store.ErrNotFound) {
-				report.Errors = append(report.Errors, err.Error())
-				continue
+			if scope.takeover == nil {
+				// A takeover proposal has no stored intent until confirmation.
+				current, err := r.cfg.Store.GetSaveIntent(ctx, selected.ID)
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
+					report.Errors = append(report.Errors, err.Error())
+					continue
+				}
+				if err != nil || current.Revision != selected.Revision || current.State != registry.SaveIntentActive || current.Mode != selected.Mode {
+					skip("intent_changed", "")
+					continue
+				}
 			}
-			if err != nil || current.Revision != selected.Revision || current.State != registry.SaveIntentActive || current.Mode != selected.Mode {
-				skip("intent_changed", "")
+			effective := auth.decision
+			effective.DownloadKinds = gate.allowedKinds
+			candidate.Route = r.snapshot(effective)
+			if scope.preview {
+				report.Created = append(report.Created, candidate)
+				if scope.takeover != nil && !capacity.Sufficient {
+					report.Waiting = append(report.Waiting, PlanWait{TMDBID: title.TMDBID, Season: coord.season, Episode: coord.episode, Reason: "capacity"})
+				}
 				continue
 			}
 			job, err := r.cfg.Store.CreateJob(ctx, candidate)
@@ -188,7 +270,7 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 				report.Errors = append(report.Errors, err.Error())
 				continue
 			}
-			active[key] = job
+			active[key] = true
 			if !capacity.Sufficient {
 				next := now.Add(cfg.PollInterval)
 				job, err = r.wait(ctx, job, "capacity", fmt.Sprintf("free=%d required=%d", capacity.FreeBytes, capacity.RequiredBytes), next)
@@ -212,6 +294,9 @@ func (r *Runner) plan(ctx context.Context, now time.Time, onlyTMDBID int64) (Pla
 			}
 			report.Created = append(report.Created, job)
 		}
+	}
+	if scope.preview {
+		return report, nil
 	}
 	for key, eps := range plans {
 		if err := r.recordSkipped(ctx, key.tmdb, key.season, eps); err != nil {
@@ -311,7 +396,7 @@ func jobCoordinateKey(job registry.DownloadJob) string {
 	return fmt.Sprintf("%s:%d:%s", job.MediaType, job.TMDBID, job.TargetQuality)
 }
 
-func (r *Runner) localArtifactState(ctx context.Context, title *registry.Title, coord coordinate) (bool, *registry.Artifact, error) {
+func (r *Runner) localArtifactState(ctx context.Context, title *registry.Title, coord coordinate, publishedPath string) (bool, *registry.Artifact, error) {
 	artifacts, err := r.cfg.Store.ListArtifactsFiltered(ctx, store.ArtifactFilter{TMDBID: title.TMDBID})
 	if err != nil {
 		return false, nil, err
@@ -327,6 +412,10 @@ func (r *Runner) localArtifactState(ctx context.Context, title *registry.Title, 
 			kind = strings.ToLower(strings.TrimSpace(*artifact.Kind))
 		}
 		if kind == "" || kind == "strm" {
+			continue
+		}
+		if publishedPath != "" && *artifact.Path == publishedPath {
+			missing = artifact
 			continue
 		}
 		info, err := os.Lstat(*artifact.Path)
@@ -348,7 +437,7 @@ func (r *Runner) localArtifactState(ctx context.Context, title *registry.Title, 
 	}
 	prefix := fmt.Sprintf("%s S%02dE%02d.", libraryfile.SafeName(libraryfile.DisplayName(title)), coord.season, coord.episode)
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), prefix) && bt.IsVideoPath(entry.Name()) && entry.Type().IsRegular() {
+		if filepath.Join(dir, entry.Name()) != publishedPath && strings.HasPrefix(entry.Name(), prefix) && bt.IsVideoPath(entry.Name()) && entry.Type().IsRegular() {
 			return true, nil, nil
 		}
 	}

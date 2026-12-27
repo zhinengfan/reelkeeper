@@ -5,6 +5,7 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
@@ -41,10 +42,21 @@ func TestRegistrySnapshotsWAL(t *testing.T) {
 	if _, err = os.Stat(empty.Directory); !os.IsNotExist(err) {
 		t.Fatal(err)
 	}
+	path := filepath.Join(dir, "registry.db")
+	db, err := sql.Open("sqlite", readOnlySQLiteURI(path, false))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	size, err := empty.NextSnapshot(ctx, db, time.Now())
+	file, statErr := os.Stat(path)
+	if err != nil || statErr != nil || size <= file.Size() {
+		t.Fatal("forecast must count committed WAL pages", size, err, statErr)
+	}
 	var total int64
 	for i := 1; i <= 3; i++ {
 		r, err := RegistrySnapshots(ctx, dir, false)
-		if err != nil || r.Created == nil || len(r.Snapshots) != i {
+		if err != nil || r.Created == nil || r.Created.Bytes != size || len(r.Snapshots) != i {
 			t.Fatal(r, err)
 		}
 		total += r.Created.Bytes
@@ -73,6 +85,32 @@ func TestRegistrySnapshotsWAL(t *testing.T) {
 	}
 }
 
+func TestRegistryHeaderWithPreviousSnapshot(t *testing.T) {
+	ctx := context.Background()
+	original := t.TempDir()
+	legacyBindingSQL(t, original, "CREATE TABLE source(id); INSERT INTO source VALUES(1),(2),(3),(4)")
+	saved, err := RegistrySnapshots(ctx, original, false)
+	if err != nil || saved.Created == nil {
+		t.Fatal("create original snapshot", err)
+	}
+	dir := t.TempDir()
+	if err := os.Rename(saved.Directory, filepath.Join(dir, "db-snapshots")); err != nil {
+		t.Fatal(err)
+	}
+	legacyBindingSQL(t, dir, "PRAGMA page_size=4096; PRAGMA user_version=0")
+	if r, err := RegistrySnapshotIfDue(ctx, dir, saved.Created.CreatedAt); !errors.Is(err, ErrRegistryLost) || r.Created != nil {
+		t.Error("a recent snapshot hid the empty registry", err)
+	}
+	if r, err := RegistrySnapshots(ctx, dir, false); !errors.Is(err, ErrRegistryLost) || r.Created != nil {
+		t.Error("manual snapshot failed to detect registry loss", err)
+	}
+	requireLostRegistry(t, dir)
+	list, err := RegistrySnapshots(ctx, dir, true)
+	if err != nil || len(list.Snapshots) != 1 || filepath.Base(list.Snapshots[0].Path) != filepath.Base(saved.Created.Path) {
+		t.Fatal("original snapshot no longer available for recovery", err)
+	}
+}
+
 func TestSnapshotCrashAndLock(t *testing.T) {
 	ctx := context.Background()
 	if dir := os.Getenv("RK_TEST_SNAPSHOT_CHILD"); dir != "" {
@@ -94,6 +132,11 @@ func TestSnapshotCrashAndLock(t *testing.T) {
 	defer lock.Close()
 	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
 		t.Fatal(err)
+	}
+	probeCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if r, err := RegistrySnapshotIfDue(probeCtx, dir, first.Created.CreatedAt.Add(24*time.Hour)); !errors.Is(err, ErrSnapshotLock) || r.Created != nil {
+		t.Fatal("expected a busy lock while a manual backup owns the directory", err)
 	}
 	tmp, err := os.CreateTemp(first.Directory, ".pending-")
 	if err != nil {
@@ -129,6 +172,76 @@ func TestSnapshotCrashAndLock(t *testing.T) {
 	}
 }
 
+func TestRegistrySnapshotDaily(t *testing.T) {
+	ctx := context.Background()
+	dir := snapshotFixture(t)
+	first, err := RegistrySnapshotIfDue(ctx, dir, time.Now())
+	if err != nil || first.Created == nil {
+		t.Fatal(first, err)
+	}
+	manual, err := RegistrySnapshots(ctx, dir, false)
+	if err != nil || manual.Created == nil {
+		t.Fatal(manual, err)
+	}
+	due := manual.Created.CreatedAt.Add(24 * time.Hour)
+	early, err := RegistrySnapshotIfDue(ctx, dir, due.Add(-time.Nanosecond))
+	if err != nil || early.Created != nil || !slices.Equal(early.Snapshots, manual.Snapshots) {
+		t.Fatal("manual copy did not postpone the next run", early, err)
+	}
+	next, err := RegistrySnapshotIfDue(ctx, dir, due)
+	if err != nil || next.Created == nil || len(next.Snapshots) != 3 {
+		t.Fatal("missed the 24-hour boundary", next, err)
+	}
+}
+
+func TestRegistrySnapshotStartupOverdue(t *testing.T) {
+	ctx := context.Background()
+	dir := snapshotFixture(t)
+	first, err := RegistrySnapshots(ctx, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ageSnapshot(t, *first.Created, time.Now().Add(-25*time.Hour))
+	startup, err := RegistrySnapshotIfDue(ctx, dir, time.Now())
+	if err != nil || startup.Created == nil || len(startup.Snapshots) != 2 {
+		t.Fatal("startup did not catch up on a missed day", startup, err)
+	}
+	again, err := RegistrySnapshotIfDue(ctx, dir, time.Now())
+	if err != nil || again.Created != nil || !slices.Equal(again.Snapshots, startup.Snapshots) {
+		t.Fatal("restart repeated the catch-up", again, err)
+	}
+}
+
+func TestSnapshotRotationMatrix(t *testing.T) {
+	const mib = 1 << 20
+	now := time.Now()
+	for _, tc := range []struct {
+		size    int64
+		minutes int
+		free    int64
+		want    error
+	}{
+		{256, 180, 256 * mib, nil},
+		{257, 180, 512 * mib, ErrSnapshotBudget},
+		{150, 90, 512 * mib, ErrSnapshotProtected},
+		{150, 120, 512 * mib, nil},
+		{150, 180, 512 * mib, nil},
+		{256, 180, 256*mib - 1, ErrSnapshotSpace},
+	} {
+		t.Run(fmt.Sprintf("%dMiB_%dmin_free%d", tc.size, tc.minutes, tc.free), func(t *testing.T) {
+			size := tc.size * mib
+			r := SnapshotReport{BudgetBytes: snapshotBudget, UsedBytes: 3 * size, AvailableBytes: tc.free}
+			for i := 0; i < 3; i++ {
+				r.Snapshots = append(r.Snapshots, Snapshot{Bytes: size, CreatedAt: now.Add(-time.Duration(tc.minutes-i) * time.Minute)})
+			}
+			old, err := r.planRotation(size, now)
+			if !errors.Is(err, tc.want) || (err == nil && (old == nil || *old != r.Snapshots[0])) || (err != nil && old != nil) {
+				t.Fatal("rotation selected an unexpected copy", old, err)
+			}
+		})
+	}
+}
+
 func TestSnapshotBudget(t *testing.T) {
 	now := time.Now()
 	r := SnapshotReport{BudgetBytes: 100, AvailableBytes: 100, UsedBytes: 60}
@@ -142,6 +255,23 @@ func TestSnapshotBudget(t *testing.T) {
 	}
 	if oldest, err := r.planRotation(40, now); err != nil || oldest == nil || *oldest != r.Snapshots[0] || len(r.Snapshots) != 3 || r.UsedBytes != 60 {
 		t.Fatal(r, err)
+	}
+}
+
+func ageSnapshot(t *testing.T, s Snapshot, created time.Time) {
+	t.Helper()
+	info, err := os.Stat(s.Path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id, tail, _ := strings.Cut(info.Name(), "-")
+	_, sum, _ := strings.Cut(tail, "-")
+	suffix := fmt.Sprintf("%d-%s", created.UnixNano(), sum)
+	if err = unix.Setxattr(s.Path, ownerKey, []byte(identity(info, id)+"-"+suffix), unix.XATTR_REPLACE); err != nil {
+		t.Fatal(err)
+	}
+	if err = os.Rename(s.Path, filepath.Join(filepath.Dir(s.Path), id+"-"+suffix)); err != nil {
+		t.Fatal(err)
 	}
 }
 
@@ -164,20 +294,7 @@ func fullSnapshotDir(t *testing.T) (string, []Snapshot) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		path := r.Created.Path
-		info, err := os.Stat(path)
-		if err != nil {
-			t.Fatal(err)
-		}
-		id, tail, _ := strings.Cut(info.Name(), "-")
-		_, sum, _ := strings.Cut(tail, "-")
-		suffix := fmt.Sprintf("%d-%s", time.Now().Add(time.Duration(i-6)*time.Hour).UnixNano(), sum)
-		if err = unix.Setxattr(path, ownerKey, []byte(identity(info, id)+"-"+suffix), unix.XATTR_REPLACE); err != nil {
-			t.Fatal(err)
-		}
-		if err = os.Rename(path, filepath.Join(r.Directory, id+"-"+suffix)); err != nil {
-			t.Fatal(err)
-		}
+		ageSnapshot(t, *r.Created, time.Now().Add(time.Duration(i-6)*time.Hour))
 	}
 	r, err := RegistrySnapshots(ctx, dir, true)
 	if err != nil || len(r.Snapshots) != 3 {
@@ -323,5 +440,33 @@ func TestSnapshotRotationInterruption(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+func TestFirstSnapshotDuringInventory(t *testing.T) {
+	dir := snapshotFixture(t)
+	path := filepath.Join(dir, "db-snapshots")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		done <- unix.Flock(int(lock.Fd()), unix.LOCK_UN)
+	}()
+	report, err := RegistrySnapshotIfDue(context.Background(), dir, time.Now())
+	if unlockErr := <-done; unlockErr != nil {
+		t.Fatal(unlockErr)
+	}
+	if err != nil || report.Created == nil || len(report.Snapshots) != 1 {
+		t.Fatal("inventory prevented first snapshot", err)
 	}
 }

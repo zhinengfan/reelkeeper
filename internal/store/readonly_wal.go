@@ -15,7 +15,7 @@ type registrySnapshot struct {
 	wal, shm os.FileInfo
 }
 
-func openReadOnlyWAL(path string, source *readOnlySource) (sqliteConnection, *registrySnapshot, error) {
+func openReadOnlyWAL(path string, source *readOnlySource, versionOnly bool) (sqliteConnection, *registrySnapshot, error) {
 	// A writer can start while the shared lock is held. It may create sidecars
 	// and write through them, but cannot remove them without an exclusive
 	// database lock. Discard the copy if either sidecar changes.
@@ -24,10 +24,16 @@ func openReadOnlyWAL(path string, source *readOnlySource) (sqliteConnection, *re
 		if err != nil {
 			return nil, nil, err
 		}
+		if shm != nil && wal == nil {
+			return nil, nil, errors.New("registry has a WAL index but no WAL file")
+		}
+		// A one-shot version probe needs no full copy of a checkpointed
+		// database. The writer rechecks the version on its own connection.
+		if versionOnly && (wal == nil || wal.Size() == 0) {
+			conn, err := openSQLiteConnection(readOnlySQLiteURI(path, false) + "&immutable=1")
+			return conn, nil, err
+		}
 		if shm != nil {
-			if wal == nil {
-				return nil, nil, errors.New("registry has a WAL index but no WAL file")
-			}
 			// SQLite's Unix VFS can chmod an empty sidecar to match the
 			// database even with mode=ro and readonly_shm=1.
 			main, err := os.Stat(path)

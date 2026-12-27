@@ -204,8 +204,9 @@ func (s *fakeScan) count() int { s.mu.Lock(); defer s.mu.Unlock(); return len(s.
 
 type fakeLocks struct{}
 
-func (fakeLocks) LockScheduler(context.Context) (func(), error) { return func() {}, nil }
-func (fakeLocks) LockLibrary(context.Context) (func(), error)   { return func() {}, nil }
+func (fakeLocks) LockWork(context.Context, string) (func(), error) { return func() {}, nil }
+func (fakeLocks) LockScheduler(context.Context) (func(), error)    { return func() {}, nil }
+func (fakeLocks) LockLibrary(context.Context) (func(), error)      { return func() {}, nil }
 
 type faultHooks struct {
 	mu       sync.Mutex
@@ -316,6 +317,20 @@ func newFixture(t *testing.T) *fixture {
 }
 
 func statePtr(state registry.State) *registry.State { return &state }
+
+func (f *fixture) reopen(t *testing.T) *Runner {
+	t.Helper()
+	if err := f.st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(f.root, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	f.st, f.cfg.Store = st, st
+	return f.runner(t)
+}
 
 func (f *fixture) runner(t *testing.T) *Runner {
 	t.Helper()
@@ -811,7 +826,7 @@ func TestCandidatePolicyVersionedEpisodes(t *testing.T) {
 		{"Test Show S01E01v2Origins 1080p", "wrong_title"},
 	} {
 		candidate := Candidate{Title: tc.title, Size: 1 << 30, Seeders: 5, Quality: bt.ReleaseResolution(tc.title)}
-		reason := candidateFilterReason(candidate, []string{"Test Show"}, nil, 1, 1, "720p", "", rules.DownloadRules{})
+		reason := candidateFilterReason(candidate, []string{"Test Show"}, nil, 1, 1, rules.QualityPolicy{Minimum: "720p"}, rules.DownloadRules{})
 		if reason != tc.reason {
 			t.Errorf("candidateFilterReason(%q) = %q, want %q", tc.title, reason, tc.reason)
 		}
@@ -861,11 +876,15 @@ func TestCandidatePolicyAndPrivatePayload(t *testing.T) {
 			t.Fatalf("attempts=%+v err=%v", attempts, err)
 		}
 		attempt := attempts[0]
-		info, err := os.Stat(*attempt.PayloadRef)
-		if err != nil || info.Mode().Perm() != 0o600 {
-			t.Fatalf("payload mode=%v err=%v", info.Mode(), err)
+		if attempt.PayloadRef == nil || attempt.PayloadSHA256 == nil || *attempt.PayloadRef != *attempt.PayloadSHA256+".payload" {
+			t.Fatal("attempt did not save a portable payload reference")
 		}
-		data, err := os.ReadFile(*attempt.PayloadRef)
+		path := filepath.Join(f.privateDir, *attempt.PayloadRef)
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatal("payload is not private", err)
+		}
+		data, err := os.ReadFile(path)
 		if err != nil || string(data) != string(f.payload) {
 			t.Fatal("payload bytes changed")
 		}
@@ -981,7 +1000,7 @@ func TestSubmissionOutcomesReconcile(t *testing.T) {
 	}
 }
 
-func TestUnknownAddDoesNotRepeatBeforeBackoff(t *testing.T) {
+func TestUnknownAddRemainsReservedAfterBackoff(t *testing.T) {
 	f := newFixture(t)
 	f.adapter.autoState = false
 	f.adapter.states = map[string]ExternalState{}
@@ -1016,8 +1035,12 @@ func TestUnknownAddDoesNotRepeatBeforeBackoff(t *testing.T) {
 		t.Fatal(err)
 	}
 	_, submit, _, _, _, _, _ = f.adapter.counts()
-	if submit != 2 {
-		t.Fatalf("same-payload retry submit=%d", submit)
+	if submit != 1 {
+		t.Fatalf("unknown submission was replayed %d times", submit)
+	}
+	after := f.jobs(t)[0]
+	if after.State != registry.JobWaiting || after.NextAttemptAt == nil || *after.NextAttemptAt <= runner.now().Unix() {
+		t.Fatalf("missing persisted recheck: %+v", after)
 	}
 }
 
@@ -1264,7 +1287,7 @@ func TestCancellationStagesKeepExternalAndIngestedMedia(t *testing.T) {
 			}
 		})
 	}
-	t.Run("after publish commits", func(t *testing.T) {
+	t.Run("after publish holds for review", func(t *testing.T) {
 		f := newFixture(t)
 		strm := f.addStrm(t)
 		f.plan(t)
@@ -1288,8 +1311,15 @@ func TestCancellationStagesKeepExternalAndIngestedMedia(t *testing.T) {
 			t.Fatal(err)
 		}
 		artifacts, _ := f.st.ListArtifactsFiltered(f.ctx, store.ArtifactFilter{TMDBID: 101, Kind: "mp4"})
-		if len(artifacts) != 1 {
-			t.Fatal("published cancellation did not commit")
+		if len(artifacts) != 0 || f.scan.count() != 0 {
+			t.Fatal("canceled file was registered or scanned")
+		}
+		j, err := f.st.GetJob(f.ctx, job.ID)
+		if err != nil || j.State != registry.JobCanceled {
+			t.Fatalf("cancellation lost: %v %v", j.State, err)
+		}
+		if _, err := f.st.CreateJob(f.ctx, registry.DownloadJob{MediaType: "tv", TMDBID: 101, Season: intPtr(1), Episode: intPtr(1), Authorization: registry.JobAuthorizationManual, TargetQuality: "1080p"}); !errors.Is(err, store.ErrExists) {
+			t.Fatalf("published file did not reserve episode: %v", err)
 		}
 		got, _ := os.ReadFile(f.strmPath)
 		if string(got) != string(strm) {

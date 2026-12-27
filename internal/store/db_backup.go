@@ -6,11 +6,9 @@ import (
 	"context"
 	"database/sql"
 	"errors"
-	"net/url"
+	"fmt"
 	"os"
 	"time"
-
-	"modernc.org/sqlite"
 )
 
 func (r *SnapshotReport) create(ctx context.Context, path string, dirFD int) error {
@@ -21,7 +19,7 @@ func (r *SnapshotReport) create(ctx context.Context, path string, dirFD int) err
 	defer db.Close()
 	conn, err := db.Conn(ctx)
 	if err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrSnapshotRegistry, err)
 	}
 	defer conn.Close()
 	tx, err := conn.BeginTx(ctx, nil)
@@ -29,16 +27,9 @@ func (r *SnapshotReport) create(ctx context.Context, path string, dirFD int) err
 		return err
 	}
 	defer tx.Rollback()
-	var pages, pageSize int64
-	if err = tx.QueryRowContext(ctx, "PRAGMA page_count").Scan(&pages); err != nil {
-		return err
-	}
-	if err = tx.QueryRowContext(ctx, "PRAGMA page_size").Scan(&pageSize); err != nil {
-		return err
-	}
-	size := pages * pageSize
-	if size <= 0 {
-		return errors.New("empty registry")
+	size, err := snapshotSize(ctx, tx)
+	if err != nil {
+		return fmt.Errorf("%w: %w", ErrSnapshotRegistry, err)
 	}
 	old, err := r.planRotation(size, time.Now())
 	if err != nil {
@@ -54,18 +45,7 @@ func (r *SnapshotReport) create(ctx context.Context, path string, dirFD int) err
 	if err = markSnapshot(file); err != nil {
 		return err
 	}
-	dst := url.URL{Scheme: "file", Path: tmp, RawQuery: "mode=rw&_pragma=journal_mode(OFF)&_pragma=temp_store(2)"}
-	err = conn.Raw(func(driver any) error {
-		b, err := driver.(interface {
-			NewBackup(string) (*sqlite.Backup, error)
-		}).NewBackup(dst.String())
-		if err != nil {
-			return err
-		}
-		_, err = b.Step(-1)
-		return errors.Join(err, b.Finish())
-	})
-	if err != nil {
+	if err = backupSQLite(ctx, conn, tmp); err != nil {
 		return err
 	}
 	if err = tx.Rollback(); err != nil {
@@ -76,7 +56,7 @@ func (r *SnapshotReport) create(ctx context.Context, path string, dirFD int) err
 		return err
 	}
 	if info.Size() != size {
-		return errors.New("snapshot size differs from read transaction")
+		return fmt.Errorf("%w: size differs from read transaction", ErrSnapshotVerification)
 	}
 	copyDB, err := sql.Open("sqlite", readOnlySQLiteURI(tmp, false)+"&immutable=1")
 	if err != nil {
@@ -84,10 +64,10 @@ func (r *SnapshotReport) create(ctx context.Context, path string, dirFD int) err
 	}
 	err = integrityCheck(ctx, copyDB)
 	if err = errors.Join(err, copyDB.Close()); err != nil {
-		return err
+		return fmt.Errorf("%w: %w", ErrSnapshotVerification, err)
 	}
 	if err = ctx.Err(); err != nil {
 		return err
 	}
-	return r.publish(file, size, old, dirFD)
+	return r.publish(ctx, file, size, old, dirFD)
 }

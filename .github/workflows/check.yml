@@ -30,5 +30,37 @@ jobs:
           test "$(git show -s --format=%P HEAD)" = "$BASE_SHA $HEAD_SHA"
       - uses: actions/setup-go@v7
         with:
-          go-version: '1.22.x'
+          go-version: '1.25.11'
       - run: bash scripts/check.sh
+      - name: Verify concurrent snapshot rotation at the storage limit
+        run: go test -mod=readonly -tags integration -count=1 -v ./internal/store -run '^TestSnapshotLargeRotation$'
+  pansearch:
+    if: >-
+      github.event.label.name == 'ci:verify' &&
+      github.event.pull_request.state == 'open' && !github.event.pull_request.draft
+    strategy:
+      fail-fast: false
+      matrix:
+        runner: [ubuntu-24.04, ubuntu-24.04-arm]
+    runs-on: ${{ matrix.runner }}
+    concurrency:
+      group: check-pansearch-${{ github.event.number }}-${{ matrix.runner }}
+      cancel-in-progress: true
+    timeout-minutes: 35
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+          fetch-depth: 2
+      - name: Verify merge parents
+        env:
+          BASE_SHA: ${{ github.event.pull_request.base.sha }}
+          HEAD_SHA: ${{ github.event.pull_request.head.sha }}
+        run: test "$(git show -s --format=%P HEAD)" = "$BASE_SHA $HEAD_SHA"
+      - uses: actions/setup-go@v7
+        with:
+          go-version: '1.25.11'
+          cache-dependency-path: |
+            go.sum
+            tools/pansou/go.sum
+      - run: bash scripts/check-pansearch-linux.sh

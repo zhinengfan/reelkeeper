@@ -67,8 +67,8 @@ func (f *fakeDownloadOps) Cancel(_ context.Context, jobID, version int64) (regis
 	return out, nil
 }
 
-func (f *fakeDownloadOps) PlanTitle(context.Context, time.Time, int64) (download.PlanReport, error) {
-	f.calls = append(f.calls, "PlanTitle")
+func (f *fakeDownloadOps) Plan(context.Context, time.Time) (download.PlanReport, error) {
+	f.calls = append(f.calls, "Plan")
 	return download.PlanReport{}, nil
 }
 
@@ -196,14 +196,25 @@ func TestRunDownloadRoundSharesOneRound(t *testing.T) {
 	t.Cleanup(func() { log.SetOutput(os.Stderr) })
 
 	fake := &fakeDownloadOps{}
-	runDownloadRound(context.Background(), fake, true)
+	run := func(parent context.Context, ops downloadOps) {
+		ctx, cancel := context.WithCancel(parent)
+		defer cancel()
+		cycle := saveCycle{ops: ops}
+		cycle.status.Download.every(time.Minute, 0)
+		cycle.run(ctx, nil, func(state saveStatus) {
+			if state.Download.Last > 0 {
+				cancel()
+			}
+		})
+	}
+	run(context.Background(), fake)
 	if len(fake.rounds) != 2 || fake.rounds[0] == "" || fake.rounds[0] != fake.rounds[1] {
 		t.Fatalf("rounds = %v, want one shared non-empty round for recover then due", fake.rounds)
 	}
 
 	fake2 := &fakeDownloadOps{}
 	stamped := rklog.WithRound(context.Background(), "round-xyz")
-	runDownloadRound(stamped, fake2, true)
+	run(stamped, fake2)
 	if len(fake2.rounds) != 2 || fake2.rounds[0] != "round-xyz" || fake2.rounds[1] != "round-xyz" {
 		t.Fatalf("rounds = %v, want the caller's round on both passes", fake2.rounds)
 	}
@@ -243,12 +254,18 @@ func (s casConflictStore) TransitionJob(context.Context, int64, int64, registry.
 func TestDownloadRetryIllegalStateAndCAS(t *testing.T) {
 	s := newDownloadTestStore(t)
 	requested := seedDownloadJob(t, s, 401, registry.JobRequested)
+	if err := s.CreateTitle(context.Background(), &registry.Title{TMDBID: 402, MediaType: "tv", State: registry.StateWatching}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertEpisode(context.Background(), &registry.Episode{TMDBID: 402, Season: 1, Episode: 2}); err != nil {
+		t.Fatal(err)
+	}
 	failed := seedDownloadJob(t, s, 402, registry.JobFailed)
 	rt := &downloadRuntime{jobs: s}
 
 	cmd, _ := commandBuffer()
 	err := executeDownloadRetry(cmd, rt, &globalOptions{}, &downloadOptions{jobID: requested.ID})
-	if err == nil || !strings.Contains(err.Error(), "Only failed jobs can be retried") {
+	if err == nil || !strings.Contains(err.Error(), "Only failed jobs or steps awaiting review can be retried") {
 		t.Fatalf("retry on %s: err=%v", requested.State, err)
 	}
 
@@ -294,7 +311,14 @@ func TestDownloadRetryLeavesMalformedLegacyJobFailed(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer raw.Close()
-	if _, err := raw.Exec(`DROP TRIGGER download_job_grant; DROP TRIGGER download_job_grant_immutable; PRAGMA user_version=2; UPDATE download_job SET authorization = 'manual', intent_id = 7, intent_revision = 1 WHERE id = ?`, failed.ID); err != nil {
+	var trigger string
+	if err := raw.QueryRow("SELECT sql FROM sqlite_schema WHERE name='download_job_grant_immutable'").Scan(&trigger); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(`DROP TRIGGER download_job_grant_immutable; UPDATE download_job SET authorization = 'manual', intent_id = 7, intent_revision = 1 WHERE id = ?`, failed.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.Exec(trigger); err != nil {
 		t.Fatal(err)
 	}
 

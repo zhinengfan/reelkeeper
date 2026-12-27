@@ -1,6 +1,6 @@
 // Package download plans and advances explicit local-save intents one bounded
 // step at a time. The state machine is downloader-neutral; qBittorrent facts
-// enter only through DownloaderAdapter and are persisted as attempt facts.
+// enter only through adapters and are persisted as attempt facts.
 package download
 
 import (
@@ -17,6 +17,7 @@ import (
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
+	"github.com/zhinengfan/reelkeeper/internal/source/bt"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
@@ -42,7 +43,15 @@ type Policy interface {
 // The executor keeps transactions short and never invokes adapter/file/tool
 // operations while a Store transaction is open.
 type Store interface {
+	CheckDispatch() error
 	IsFavorited(context.Context, int64) (bool, error)
+	DecideEpisodeSave(context.Context, registry.EpisodeKey) (registry.SaveDecision, error)
+	DeliveryExclusions(context.Context, registry.DownloadJob, int, int) (map[string]string, error)
+	DeliveryOrigin(context.Context, registry.DeliveryStep) (string, string, error)
+	DeliveryStep(context.Context, int64, string) (registry.DeliveryStep, error)
+	AdvanceDelivery(context.Context, registry.DeliveryStep, int64, string, string, string, int64) (registry.DeliveryStep, error)
+	CheckJobSaveGrant(context.Context, registry.DownloadJob, string) (registry.SaveDecision, error)
+	CheckJobRetry(context.Context, registry.DownloadJob) (registry.SaveDecision, error)
 	ListSaveIntents(context.Context, int64, bool) ([]registry.LocalSaveIntent, error)
 	GetSaveIntent(context.Context, int64) (registry.LocalSaveIntent, error)
 	GetTitle(context.Context, int64) (*registry.Title, error)
@@ -57,18 +66,23 @@ type Store interface {
 	ListJobs(context.Context, store.JobFilter) ([]registry.DownloadJob, error)
 	GetJob(context.Context, int64) (registry.DownloadJob, error)
 	CreateJob(context.Context, registry.DownloadJob) (registry.DownloadJob, error)
+	CreateAgentJob(context.Context, registry.DownloadJob) (registry.DownloadJob, error)
 	TransitionJob(context.Context, int64, int64, registry.JobState, registry.JobTransition) (registry.DownloadJob, error)
 	AppendEvent(context.Context, string, any) error
 	AppendDownloadPlan(context.Context, string, any) error
 	AppendDownloadSearch(context.Context, string, any, any) error
+	RecordClosedProbe(context.Context, registry.DownloadAttempt, int64, bool) error
+	RecordWithdrawalProbe(context.Context, registry.DownloadAttempt, int64) error
+	UnresolvedSubmissions(context.Context, bool) ([]int64, error)
 	ListAttempts(context.Context, int64) ([]registry.DownloadAttempt, error)
 	ListManagedTorrentSubmissions(context.Context, string, string, string) ([]store.TorrentSubmission, error)
 	GetDownloadTorrentByIdentity(context.Context, string, string, string) (registry.DownloadTorrent, error)
+	CheckTorrentInstance(context.Context, string, string) error
 	RejectedDownloads(context.Context, int64, int) ([]store.RejectedDownload, error)
 	TorrentBindings(context.Context, registry.DownloadTorrent) ([]store.TorrentBinding, error)
 	SetTorrentSelection(context.Context, registry.DownloadTorrent, string, string) error
 	DownloadReservations(context.Context, string, string, string) (int64, int64, error)
-	PendingSelections(context.Context, string, string) ([]string, error)
+	PendingSelections(context.Context, string, string, int) ([]string, error)
 	FinishSelection(context.Context, registry.DownloadTorrent) error
 	GetAttempt(context.Context, int64) (registry.DownloadAttempt, error)
 	CreateDownloadSubmissions(context.Context, []store.DownloadSubmission) ([]store.SubmittedEpisode, error)
@@ -132,17 +146,20 @@ type ExternalFile struct {
 }
 
 type SearchQuery struct {
-	Attempt       int                      `json:"attempt,omitempty"`
-	BySeason      bool                     `json:"by_season,omitempty"`
-	Observe       func(string, int, error) `json:"-"`
-	Titles        []string                 `json:"titles"`
-	MediaType     string                   `json:"media_type"`
-	Season        int                      `json:"season"`
-	Episode       int                      `json:"episode"`
-	TargetQuality string                   `json:"target_quality"`
+	Receipt       func(string, bt.SearchResult) `json:"-"`
+	Attempt       int                           `json:"attempt,omitempty"`
+	BySeason      bool                          `json:"by_season,omitempty"`
+	Observe       func(string, int, error)      `json:"-"`
+	Titles        []string                      `json:"titles"`
+	MediaType     string                        `json:"media_type"`
+	Season        int                           `json:"season"`
+	Episode       int                           `json:"episode"`
+	TargetQuality string                        `json:"target_quality"`
 }
 
 type Candidate struct {
+	Imported      bool              `json:"imported,omitempty"`
+	Provider      string            `json:"provider,omitempty"`
 	Manifest      bool              `json:"manifest,omitempty"`
 	Selective     bool              `json:"selective,omitempty"`
 	Title         string            `json:"title"`
@@ -192,12 +209,15 @@ type FileSelector interface {
 	Stop(context.Context, ExternalHandle) error
 }
 
-type DownloaderAdapter interface {
+type BTIndexer interface {
+	Search(context.Context, SearchQuery) ([]Candidate, error)
+	Hydrate(context.Context, *Candidate) error
+}
+
+type BTDownloader interface {
 	Kind() string
 	InstanceID() string
 	Capabilities() Capabilities
-	Search(context.Context, SearchQuery) ([]Candidate, error)
-	Hydrate(context.Context, *Candidate) error
 	Submit(context.Context, SubmitRequest) error
 	Inspect(context.Context, ExternalHandle) (ExternalState, bool, error)
 	ListFiles(context.Context, ExternalHandle) ([]ExternalFile, error)
@@ -240,10 +260,15 @@ type VerifyPolicy struct {
 	MinHeight           int           `json:"min_height"`
 	ResolutionTolerance float64       `json:"resolution_tolerance"`
 	TargetQuality       string        `json:"target_quality"`
+	MinQuality          string        `json:"min_quality,omitempty"`
+	ExpectedBytes       int64         `json:"expected_bytes,omitempty"`
 	MinDuration         time.Duration `json:"min_duration"`
 	ExpectedDuration    time.Duration `json:"expected_duration,omitempty"`
 	DurationTolerance   float64       `json:"duration_tolerance"`
 	ExpectedSHA256      string        `json:"expected_sha256"`
+
+	// Resolved floors already include the original and current tolerances.
+	floorResolved bool
 }
 
 type Verification struct {
@@ -279,6 +304,7 @@ type ScanNotifier interface {
 
 type LockManager interface {
 	LockScheduler(context.Context) (func(), error)
+	LockWork(context.Context, string) (func(), error)
 	LockLibrary(context.Context) (func(), error)
 }
 
@@ -287,15 +313,24 @@ type Hooks interface {
 }
 
 type Config struct {
-	Policy       Policy
-	Store        Store
-	Adapter      DownloaderAdapter
-	Payloads     PayloadStore
-	Capacity     CapacityChecker
-	Verifier     Verifier
-	Library      Library
-	ScanNotifier ScanNotifier
-	Locks        LockManager
+	ObserveIndex  func(string, bt.SearchResult)
+	Location      *time.Location
+	RefreshDates  func(context.Context, int64, int) string
+	Policy        Policy
+	Store         Store
+	Adapter       BTDownloader
+	Drives        []Drive
+	SearchShares  ShareSearch
+	Indexer       BTIndexer
+	Instances     map[string]Instance
+	Identity      string
+	LegacyDefault bool
+	Payloads      PayloadStore
+	Capacity      CapacityChecker
+	Verifier      Verifier
+	Library       Library
+	ScanNotifier  ScanNotifier
+	Locks         LockManager
 
 	MediaRoot         string
 	PrivateDir        string
@@ -335,6 +370,7 @@ type PlanWait struct {
 
 type PlanSkip struct {
 	TargetQuality string `json:"target_quality,omitempty"`
+	MinQuality    string `json:"min_quality,omitempty"`
 	LocalQuality  string `json:"local_quality,omitempty"`
 	TMDBID        int64  `json:"tmdb_id"`
 	Season        int    `json:"season"`
@@ -389,16 +425,12 @@ func qualityTag(quality string) string {
 	}
 }
 
-func sortCandidates(candidates []Candidate) {
+func sortCandidates(candidates []Candidate, quality rules.QualityPolicy) {
 	sort.SliceStable(candidates, func(i, j int) bool {
 		left, right := candidates[i], candidates[j]
-		lr, lok := rules.QualityRank(left.Quality)
-		rr, rok := rules.QualityRank(right.Quality)
-		if lok && rok && lr != rr {
+		lr, rr := quality.Priority(left.Quality), quality.Priority(right.Quality)
+		if lr != rr {
 			return lr > rr
-		}
-		if lok != rok {
-			return lok
 		}
 		if left.Seeders != right.Seeders {
 			return left.Seeders > right.Seeders

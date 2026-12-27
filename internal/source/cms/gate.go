@@ -52,6 +52,7 @@ type siteGate struct {
 type siteGateRegistry struct {
 	mu     sync.Mutex
 	sites  map[siteGateKey]*siteGate
+	paused map[string]bool
 	now    func() time.Time
 	closed bool
 }
@@ -81,8 +82,30 @@ func (r *siteGateRegistry) close() {
 	}
 }
 
+// PauseBackground skips the site for the rest of this auto round, including
+// stable URL verification. Player requests use a separate admission policy.
+func (r *siteGateRegistry) PauseBackground(site string) {
+	r.mu.Lock()
+	defer r.mu.Unlock()
+	if r.paused == nil {
+		r.paused = make(map[string]bool)
+	}
+	r.paused[site] = true
+}
+
 func (r *siteGateRegistry) begin(ctx context.Context, key siteGateKey, policy APIRate) (*siteAttempt, error) {
-	if r == nil || policy.Burst <= 0 || policy.RefillInterval <= 0 || policy.MaxInFlight <= 0 {
+	if r == nil {
+		return nil, nil
+	}
+	if key.purpose == PurposeBackground {
+		r.mu.Lock()
+		paused := r.paused[key.site]
+		r.mu.Unlock()
+		if paused {
+			return nil, ErrEndpointsCoolingDown
+		}
+	}
+	if policy.Burst <= 0 || policy.RefillInterval <= 0 || policy.MaxInFlight <= 0 {
 		return nil, nil
 	}
 	for {

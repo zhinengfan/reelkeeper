@@ -24,6 +24,8 @@ import (
 	"sort"
 	"strings"
 	"time"
+
+	"github.com/zhinengfan/reelkeeper/internal/config"
 )
 
 // DocumentNames is the seven-document set `rk rules validate` covers. A
@@ -83,7 +85,8 @@ type Plan struct {
 	// Changed is false when the candidate is byte-identical to the current file.
 	Changed bool `json:"changed"`
 	// Diff is a unified diff (candidate relative to current); empty when unchanged.
-	Diff string `json:"diff,omitempty"`
+	Diff           string          `json:"diff,omitempty"`
+	QualityChanges []QualityChange `json:"quality_changes,omitempty"`
 	// CurrentSHA256 / CandidateSHA256 identify the two versions. CurrentSHA256 is
 	// the snapshot the caller validated; CommitPlan refuses to write if the file
 	// no longer hashes to it.
@@ -151,10 +154,26 @@ type Snapshot struct {
 
 // ReadSnapshot reads every rule document once.
 func ReadSnapshot(dir string) (*Snapshot, error) {
-	dir = filepath.Clean(strings.TrimSpace(dir))
+	dir = strings.TrimSpace(dir)
 	if dir == "" {
 		return nil, errors.New("empty config directory")
 	}
+	dir = filepath.Clean(dir)
+	generation, err := config.Generation(dir)
+	if err != nil {
+		return nil, err
+	}
+	snapshot, err := readSnapshot(dir)
+	if err != nil {
+		return nil, err
+	}
+	if err = config.CheckGeneration(dir, generation); err != nil {
+		return nil, err
+	}
+	return snapshot, nil
+}
+
+func readSnapshot(dir string) (*Snapshot, error) {
 	snapshot := &Snapshot{Dir: dir, Files: make(map[string][]byte, len(DocumentNames))}
 	for _, name := range DocumentNames {
 		body, exists, err := readDocument(dir, name)
@@ -240,6 +259,9 @@ func PlanDocument(dir, candidatePath string) (*Plan, error) {
 	}
 	plan.Changed = true
 	plan.Diff = UnifiedDiff(name, current, candidate)
+	if name == RulesFile {
+		plan.QualityChanges = previewQuality(current, candidate)
+	}
 	return plan, nil
 }
 
@@ -297,6 +319,9 @@ func PlanRestore(dir, backupPath string) (*Plan, error) {
 	}
 	plan.Changed = true
 	plan.Diff = UnifiedDiff(file, current, body)
+	if file == RulesFile {
+		plan.QualityChanges = previewQuality(current, body)
+	}
 	return plan, nil
 }
 
@@ -396,6 +421,10 @@ func publish(plan *Plan, action string, body []byte, by string, existed bool) (*
 		return nil, err
 	}
 
+	return publishBacked(plan, action, body, by, existed, previous, previousMode, backupPath)
+}
+func publishBacked(plan *Plan, action string, body []byte, by string, existed bool, previous []byte, previousMode fs.FileMode, backupPath string) (*Result, error) {
+	target := filepath.Join(plan.Dir, plan.File)
 	remove := plan.RestoresMissing
 	if remove {
 		if err := os.Remove(target); err != nil && !errors.Is(err, fs.ErrNotExist) {

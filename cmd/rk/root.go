@@ -11,6 +11,7 @@ import (
 	"github.com/spf13/cobra"
 
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
+	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
 // globalOptions holds the flags shared by every rk subcommand.
@@ -88,6 +89,8 @@ func buildRootCmd(started *bool) *cobra.Command {
 			return printVersion(cmd.OutOrStdout(), opts.json)
 		}},
 		newServeCmd(opts),
+		newPanelCmd(opts),
+		newAgentCmd(opts),
 		newAutoCmd(opts),
 		newStatusCmd(),
 		newDiscoverCmd(),
@@ -122,12 +125,40 @@ func setCommandDefaults(cmd *cobra.Command, started *bool) {
 	if run := cmd.RunE; run != nil {
 		cmd.RunE = func(cmd *cobra.Command, args []string) error {
 			*started = true
+			if !offlineCommand(cmd) && cmd.CommandPath() != "rk serve" {
+				global := globalFlags(cmd)
+				check := store.CheckStartup
+				if cmd.CommandPath() == "rk rules apply" || cmd.CommandPath() == "rk rules rollback" {
+					check = store.CheckConfigWrite
+				}
+				if err := check(cmd.Context(), resolveDataDir(global)); err != nil {
+					return dbError(cmd, global, err)
+				}
+			}
 			return run(cmd, args)
 		}
 	}
 	for _, child := range cmd.Commands() {
 		setCommandDefaults(child, started)
 	}
+}
+
+// Offline copies remain available for inspection and explicit reconciliation.
+// Do this before commands can start external clients or update documents.
+func offlineCommand(cmd *cobra.Command) bool {
+	if cmd.Parent() != nil && cmd.Parent().CommandPath() == "rk db maintenance" {
+		return true
+	}
+	switch cmd.CommandPath() {
+	case "rk", "rk version", "rk status", "rk db check", "rk db preflight", "rk source catalog",
+		"rk download list", "rk download show", "rk download why", "rk events recent", "rk events tail",
+		"rk rules list", "rk rules validate", "rk panel status", "rk panel close", "rk agent status":
+		return true
+	case "rk db snapshot", "rk rules rollback":
+		list, _ := cmd.Flags().GetBool("list")
+		return list
+	}
+	return false
 }
 
 func execute() error {

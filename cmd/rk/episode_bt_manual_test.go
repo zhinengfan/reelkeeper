@@ -5,6 +5,7 @@ import (
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -152,8 +153,9 @@ func (manualFakeVerifier) Verify(_ context.Context, path string, _ download.Veri
 
 type manualFakeLocks struct{}
 
-func (manualFakeLocks) LockScheduler(context.Context) (func(), error) { return func() {}, nil }
-func (manualFakeLocks) LockLibrary(context.Context) (func(), error)   { return func() {}, nil }
+func (manualFakeLocks) LockWork(context.Context, string) (func(), error) { return func() {}, nil }
+func (manualFakeLocks) LockScheduler(context.Context) (func(), error)    { return func() {}, nil }
+func (manualFakeLocks) LockLibrary(context.Context) (func(), error)      { return func() {}, nil }
 
 type manualFakeScan struct{}
 
@@ -586,11 +588,19 @@ func TestManualBTUpgradeNeverExpandsAuthorization(t *testing.T) {
 	for _, source := range []string{"cms", "pan"} {
 		opts := manualOpts()
 		opts.source, opts.upgrade = source, "2160p"
+		if source == "pan" {
+			opts.episodes = ""
+		}
 		if err := runEpisodeFetch(s.ctx, nil, &globalOptions{}, opts); err == nil || !strings.Contains(err.Error(), "--upgrade") {
 			t.Errorf("source %s accepted upgrade: %v", source, err)
 		}
 	}
 	opts := manualOpts()
+	opts.source, opts.upgrade = "pan", "2160p"
+	if err := runEpisodeFetch(s.ctx, nil, &globalOptions{}, opts); !errors.Is(err, download.ErrAuthorization) {
+		t.Fatalf("BT authorization expanded to a drive: %v", err)
+	}
+	opts = manualOpts()
 	opts.upgrade = "2160p"
 	result, err := fetchBTEpisodes(s.ctx, &globalOptions{}, opts)
 	if err == nil || result == nil || result.SkipReason != "local_missing" || result.JobID != 0 {

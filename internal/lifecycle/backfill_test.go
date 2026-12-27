@@ -155,20 +155,21 @@ func TestMaterializeMissingNeverDownloadsAPanTitle(t *testing.T) {
 		t.Fatalf("UpsertSource(pan): %v", err)
 	}
 
+	reports := &fixtureReports{}
 	engine := env.newEngine(
 		WithMaterializer(MaterializerFunc(func(_ context.Context, _ MaterializeRequest) (*MaterializeResult, error) {
 			t.Fatal("materializer must not be called for a pan-only title")
 			return nil, nil
 		})),
-		WithDownloader(DownloaderFunc(func(_ context.Context, _ DownloadRequest) (*DownloadResult, error) {
-			t.Fatal("downloader must not be called by a backfill")
-			return nil, nil
-		})),
+		WithLandingReports(reports),
 	)
 
 	outcome, err := engine.MaterializeMissing(ctx, env.titleOf(t, 413))
 	if err != nil {
 		t.Fatalf("MaterializeMissing: %v", err)
+	}
+	if len(reports.calls) != 0 {
+		t.Fatal("backfill consulted save reports")
 	}
 	if outcome.Written != 0 || len(outcome.Artifacts) != 0 {
 		t.Fatalf("outcome = %+v, want nothing written", outcome)

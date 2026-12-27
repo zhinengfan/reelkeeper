@@ -1,8 +1,10 @@
 package rules
 
 import (
+	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -111,6 +113,13 @@ func (r *DownloadRules) unmarshalDownloadField(key string, node *yaml.Node) erro
 		return node.Decode(&r.Auto)
 	case "kinds":
 		return node.Decode(&r.Kinds)
+	case "skip_failed_sources":
+		return node.Decode(&r.SkipFailedSources)
+	case "auto_grants":
+		if node.Kind != yaml.SequenceNode || len(node.Content) == 0 {
+			return errors.New("download.auto_grants requires intent or follow_favorite")
+		}
+		return node.Decode(&r.AutoGrants)
 	case "poll_interval":
 		value, err := decodeDownloadDuration(node, "download.poll_interval")
 		r.PollInterval = value
@@ -271,11 +280,16 @@ func decodeDownloadPercent(node *yaml.Node, path string) (float64, error) {
 	return value, nil
 }
 
+func (r DownloadRules) AllowsAutoGrant(grant string) bool {
+	return r.Auto && (len(r.AutoGrants) == 0 || slices.Contains(r.AutoGrants, grant))
+}
+
 // Effective returns a copy with absent values replaced by the fail-closed defaults.
 // Auto and Kinds intentionally have no enabling default.
 func (r DownloadRules) Effective() DownloadRules {
 	out := r
 	out.Kinds = append([]string(nil), r.Kinds...)
+	out.AutoGrants = append([]string(nil), r.AutoGrants...)
 	if out.AllowPack == "" {
 		out.AllowPack = PackOff
 	}

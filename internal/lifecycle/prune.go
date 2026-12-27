@@ -3,7 +3,6 @@ package lifecycle
 import (
 	"context"
 	"fmt"
-	"strings"
 
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 )
@@ -95,9 +94,7 @@ func (e *Engine) PruneReport(ctx context.Context) (*PruneReport, error) {
 		matchedArtifact := ""
 		for i := range artifacts {
 			artifact := artifacts[i]
-			// ShouldPrune already rejects non-mp4, but checking here keeps the
-			// skip reason accurate and makes the rule visible to readers.
-			if artifact.Kind == nil || !strings.EqualFold(strings.TrimSpace(*artifact.Kind), "mp4") {
+			if !artifactKindIsLocalVideo(artifact.Kind) {
 				continue
 			}
 			if e.rules.ShouldPrune(&artifact, &user) {
@@ -150,7 +147,7 @@ func (e *Engine) shouldStale(ctx context.Context, title *registry.Title, user *r
 	}
 	for i := range artifacts {
 		artifact := artifacts[i]
-		if artifact.Kind == nil || !strings.EqualFold(strings.TrimSpace(*artifact.Kind), "mp4") {
+		if !artifactKindIsLocalVideo(artifact.Kind) {
 			continue
 		}
 		if e.rules.ShouldPrune(&artifact, user) {

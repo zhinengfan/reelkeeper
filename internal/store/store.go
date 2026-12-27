@@ -12,38 +12,55 @@ package store
 import (
 	"context"
 	"database/sql"
+	"errors"
 	"fmt"
 	"net/url"
+	"os"
 	"path/filepath"
 	"strings"
 	"time"
 
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 
-	_ "modernc.org/sqlite" // Registers the pure-Go "sqlite" driver with database/sql.
+	"modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // Store is a handle on one registry database.
 type Store struct {
-	db   *sql.DB
-	path string
+	db             *sql.DB
+	path           string
+	favorites      favoriteSession
+	legacyDownload bool
 }
 
-// pragmas are applied to the connection Open uses, one statement at a time.
-// The same settings are also passed through the DSN so that every connection
-// the pool opens later inherits them: PRAGMAs other than journal_mode are
-// per-connection, not stored in the database file.
-var pragmas = []string{
-	"PRAGMA journal_mode=WAL",   // Concurrent readers with one writer.
-	"PRAGMA busy_timeout=5000",  // Wait instead of failing with "database is locked".
-	"PRAGMA foreign_keys=ON",    // Enforce REFERENCES once they are added.
-	"PRAGMA synchronous=NORMAL", // WAL-safe durability without an fsync per commit.
-}
+// InitializationTimeout is the time allowed for a writer to initialize a registry.
+const InitializationTimeout = 30 * time.Second
 
-// Open opens (and creates if missing) the registry database at path, applies
-// the PRAGMAs and initializes the schema of a new database.
+// Open initializes an empty registry or opens a current one for writing.
 func Open(path string) (*Store, error) {
-	db, err := sql.Open("sqlite", dataSourceName(path))
+	ctx, cancel := context.WithTimeout(context.Background(), InitializationTimeout)
+	defer cancel()
+	if err := checkWritableRegistry(ctx, path, true); err != nil {
+		return nil, err
+	}
+	return openWriter(ctx, path, true)
+}
+
+// OpenExisting requires an existing, current registry after read-only preflight.
+func OpenExisting(ctx context.Context, path string) (*Store, error) {
+	if err := checkWritableRegistry(ctx, path, true); err != nil {
+		return nil, err
+	}
+	return openWriter(ctx, path, false)
+}
+
+func openWriter(ctx context.Context, path string, create bool) (*Store, error) {
+	dsn := dataSourceName(path)
+	if !create {
+		dsn += "&mode=rw"
+	}
+	db, err := sql.Open("sqlite", dsn)
 	if err != nil {
 		return nil, fmt.Errorf("open store %q: %w", path, err)
 	}
@@ -53,37 +70,111 @@ func Open(path string) (*Store, error) {
 	}
 
 	s := &Store{db: db, path: path}
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
-	defer cancel()
-	for _, stmt := range pragmas {
-		if _, err := db.ExecContext(ctx, stmt); err != nil {
-			db.Close()
-			return nil, fmt.Errorf("open store %q: apply %s: %w", path, stmt, err)
-		}
-	}
-	if err := s.openSchema(ctx); err != nil {
+	if err := s.prepareWriter(ctx, create); err != nil {
 		db.Close()
 		return nil, fmt.Errorf("open store %q: %w", path, err)
 	}
 	return s, nil
 }
 
-// OpenExisting opens a compatible registry for writes without creating or
-// migrating it if the data directory changed during a read-only preflight.
-func OpenExisting(ctx context.Context, path string) (*Store, error) {
+// Even a PRAGMA user_version on a writable connection can create WAL sidecars
+// or checkpoint an outstanding commit on close.
+func checkVersionBeforeWrite(ctx context.Context, path string) error {
+	_, err := RegistryInitialized(ctx, path)
+	if err == os.ErrNotExist {
+		return nil
+	}
+	return err
+}
+
+// RegistryInitialized checks for a committed schema without creating a database.
+// An empty file or SQLite header is not enough for the first scheduled backup.
+func RegistryInitialized(ctx context.Context, path string) (bool, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, os.ErrNotExist
+	}
+	if err != nil || info.Size() == 0 {
+		return false, err
+	}
 	absolute, err := filepath.Abs(path)
 	if err != nil {
-		return nil, err
+		return false, err
 	}
-	db, err := sql.Open("sqlite", dataSourceName(absolute)+"&mode=rw")
+	db := sql.OpenDB(readOnlyRegistry{path: absolute, versionOnly: true})
+	defer db.Close()
+	version, err := writableVersion(ctx, db)
+	if err == nil && version == 0 {
+		err = checkRegistryHistory(path, true)
+	}
+	return version != 0, err
+}
+
+var errWrongVersion = fmt.Errorf("%w for writes", ErrSchemaIncompatible)
+
+func writableVersion(ctx context.Context, db *sql.DB) (int, error) {
+	var version int
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return 0, err
+	}
+	if version == 0 {
+		// Another opener may have initialized the file since the first read.
+		// Check the version and presence of objects in the same snapshot.
+		var occupied bool
+		if err := db.QueryRowContext(ctx, "SELECT user_version, EXISTS(SELECT 1 FROM sqlite_schema) FROM pragma_user_version").Scan(&version, &occupied); err != nil {
+			return 0, err
+		}
+		if version == 0 && occupied {
+			return 0, ErrSchemaIncompatible
+		}
+	}
+	if version > 0 && version < registrySchemaVersion {
+		return 0, fmt.Errorf("%w (v%d). %s", errWrongVersion, version, upgradeInstructions)
+	}
+	if version != 0 && version != registrySchemaVersion {
+		return 0, fmt.Errorf("%w (v%d). Use the matching program version", errWrongVersion, version)
+	}
+	return version, nil
+}
+
+func (s *Store) prepareWriter(ctx context.Context, create bool) error {
+	version, err := writableVersion(ctx, s.db)
 	if err != nil {
-		return nil, err
+		return err
 	}
-	if err := CheckSchema(ctx, db); err != nil {
-		_ = db.Close()
-		return nil, fmt.Errorf("open existing registry %q: %w", path, err)
+	if version == 0 && !create {
+		return ErrSchemaIncompatible
 	}
-	return &Store{db: db, path: path}, nil
+	if err := enableWAL(ctx, s.db); err != nil {
+		return fmt.Errorf("enable WAL: %w", err)
+	}
+	if version == 0 {
+		return s.installSchema(ctx, 0)
+	}
+	return nil
+}
+
+// IsBusy identifies write contention, including wrapped SQLite extended busy errors.
+func IsBusy(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code()&0xff == sqlite3.SQLITE_BUSY
+}
+
+// WAL persists in the file. Switching modes can return SQLITE_BUSY without
+// invoking the busy handler when two first openers upgrade their locks.
+func enableWAL(ctx context.Context, db *sql.DB) error {
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		_, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL")
+		if !IsBusy(err) || !time.Now().Before(deadline) {
+			return err
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
 }
 
 // Close closes the underlying database handle.
@@ -97,7 +188,7 @@ func (s *Store) Close() error {
 	return nil
 }
 
-const registrySchemaVersion = 3
+const registrySchemaVersion = 4
 
 const downloadV3 = `CREATE TRIGGER download_job_grant BEFORE INSERT ON download_job
 WHEN NOT ((NEW.authorization='manual' AND NEW.intent_id IS NULL AND NEW.intent_revision IS NULL)
@@ -121,30 +212,32 @@ var downloadV2 = []string{
 
 // CheckSchema verifies the registry format on callers' auxiliary connections.
 func CheckSchema(ctx context.Context, db *sql.DB) error {
-	var version int
-	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return err
-	}
-	if version != 2 && version != registrySchemaVersion {
-		return ErrSchemaIncompatible
-	}
-	return nil
+	_, err := checkedSchemaVersion(ctx, db)
+	return err
 }
 
-func (s *Store) openSchema(ctx context.Context) error {
+func checkedSchemaVersion(ctx context.Context, db *sql.DB) (int, error) {
 	var version int
-	if err := s.db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
-		return err
+	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
+		return 0, err
 	}
-	if version == registrySchemaVersion {
-		return nil
+	if version < 2 || version > registrySchemaVersion {
+		return 0, ErrSchemaIncompatible
 	}
+	return version, nil
+}
+
+func (s *Store) installSchema(ctx context.Context, from int) error {
+	var version int
 	if err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		if err := tx.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
 			return err
 		}
-		if version == registrySchemaVersion {
+		if version == registrySchemaVersion && (from == 0 || from == version) {
 			return nil
+		}
+		if version != from {
+			return ErrSchemaIncompatible
 		}
 		switch version {
 		case 0:
@@ -166,7 +259,7 @@ func (s *Store) openSchema(ctx context.Context) error {
 				download_torrent t, download_attempt_episode e, library_ingest i LIMIT 0`); err != nil {
 				return fmt.Errorf("unrecognized v1 download tables: %w", ErrSchemaIncompatible)
 			}
-		case 2:
+		case 2, 3:
 		default:
 			return ErrSchemaIncompatible
 		}
@@ -177,25 +270,34 @@ func (s *Store) openSchema(ctx context.Context) error {
 				}
 			}
 		}
-		if version != 0 {
+		if version == 1 || version == 2 {
 			if err := rebuildDownloadJobs(ctx, tx); err != nil {
 				return fmt.Errorf("upgrade download jobs: %w", err)
 			}
 		}
-		if _, err := tx.ExecContext(ctx, downloadV3); err != nil {
-			return err
+		if version < 3 {
+			if _, err := tx.ExecContext(ctx, downloadV3); err != nil {
+				return err
+			}
+		}
+		if _, err := tx.ExecContext(ctx, downloadV4); err != nil {
+			return fmt.Errorf("upgrade download bindings: %w", err)
+		}
+		if err := migrateFavorites(ctx, tx); err != nil {
+			return fmt.Errorf("upgrade favorites: %w", err)
+		}
+		if err := migrateQualityV4(ctx, tx); err != nil {
+			return fmt.Errorf("upgrade download quality: %w", err)
 		}
 		_, err := tx.ExecContext(ctx, fmt.Sprintf("PRAGMA user_version=%d", registrySchemaVersion))
 		return err
 	}); err != nil {
 		return err
 	}
-	// Minimal observability: schema initialization is the one-time fact
-	// every registry rests on, so one structured line records that it happened,
-	// where, and at which version. An already-current database stays silent —
-	// reopening is not an event.
+	if version == registrySchemaVersion {
+		return nil
+	}
 	rklog.Default().Info("store.schema_initialized", map[string]any{
-		"path":    s.path,
 		"version": registrySchemaVersion,
 		"objects": len(schemaStatements),
 	})
@@ -287,7 +389,6 @@ func dataSourceName(path string) string {
 	}
 	return path + separator +
 		"_txlock=immediate" +
-		"&_pragma=journal_mode(WAL)" +
 		"&_pragma=busy_timeout(5000)" +
 		"&_pragma=foreign_keys(1)" +
 		"&_pragma=synchronous(NORMAL)"

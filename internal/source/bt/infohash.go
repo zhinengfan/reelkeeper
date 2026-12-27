@@ -34,11 +34,11 @@ func InfoHashV1(torrent []byte) (string, error) {
 func MagnetInfoHash(magnet string) (string, error) {
 	magnet = strings.TrimSpace(magnet)
 	if !strings.HasPrefix(strings.ToLower(magnet), "magnet:") {
-		return "", fmt.Errorf("bt: %q is not a magnet URI", truncate(magnet, 60))
+		return "", errors.New("bt: expected a magnet URI")
 	}
 	parsed, err := url.Parse(magnet)
 	if err != nil {
-		return "", fmt.Errorf("bt: parse magnet: %w", err)
+		return "", errors.New("bt: invalid magnet URI")
 	}
 	for _, xt := range parsed.Query()["xt"] {
 		const prefix = "urn:btih:"
@@ -50,7 +50,7 @@ func MagnetInfoHash(magnet string) (string, error) {
 		case 40:
 			hash := strings.ToLower(raw)
 			if _, err := hex.DecodeString(hash); err != nil {
-				return "", fmt.Errorf("bt: magnet btih %q is not hexadecimal", hash)
+				return "", errors.New("bt: magnet btih is not hexadecimal")
 			}
 			return hash, nil
 		case 32:

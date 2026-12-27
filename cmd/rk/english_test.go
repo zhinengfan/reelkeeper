@@ -57,9 +57,9 @@ var dataDeclarations = map[string][]string{
 	"internal/select/rules.go":            {"DefaultTypeWhitelist", "DefaultTypeBlacklist", "DefaultPanNoise"},
 	"internal/source/cms/lines.go":        {"fallbackLineName"},
 	"internal/source/bt/candidate.go":     {"noiseMarkers"},
-	"internal/source/bt/media.go":         {"sampleMarkers", "sanitizeMediaName"},
+	"internal/source/bt/media.go":         {"sampleMarkers"},
 	"internal/source/bt/release_facts.go": {"trimReleaseSeparators"},
-	"internal/source/pan/download.go":     {"sanitizeMediaName"},
+	"internal/source/drive/quark.go":      {"quarkAuthMarkers"},
 	"internal/store/schema.go":            {"schemaStatements"},
 }
 

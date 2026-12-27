@@ -3,6 +3,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"database/sql"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -220,11 +221,17 @@ func TestDownloadWhyLegacyTaskReadOnly(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	for _, state := range []registry.IngestState{registry.IngestPublished, registry.IngestCommitted} {
-		ingest, err = s.TransitionIngest(ctx, ingest.ID, ingest.Version, state, "")
-		if err != nil {
-			t.Fatal(err)
-		}
+	// Import the inconsistent legacy row directly. New registrations require a verified ledger.
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, `UPDATE library_ingest SET state='committed', committed_version=3, version=3, finished_at=updated_at WHERE id=?`, ingest.ID); err != nil {
+		_ = db.Close()
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
 	}
 	if err := s.AppendEvent(ctx, "download.job.transition", map[string]any{"job_id": old.ID, "error": raw}); err != nil {
 		t.Fatal(err)

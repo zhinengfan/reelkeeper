@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/zhinengfan/reelkeeper/internal/download/pack"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/source/bt"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
@@ -36,12 +38,13 @@ func selectionReason(err error) string {
 }
 
 type transfer struct {
-	runner   *Runner
-	driver   FileSelector
-	row      registry.DownloadTorrent
-	handle   ExternalHandle
-	bindings []store.TorrentBinding
-	manifest map[string]int64
+	runner    *Runner
+	driver    FileSelector
+	row       registry.DownloadTorrent
+	handle    ExternalHandle
+	bindings  []store.TorrentBinding
+	manifest  map[string]int64
+	requested map[string]bool
 }
 
 func (r *Runner) loadTransfer(ctx context.Context, hash string) (*transfer, error) {
@@ -63,7 +66,24 @@ func (r *Runner) loadTransfer(ctx context.Context, hash string) (*transfer, erro
 	if len(bindings) == 0 {
 		return nil, invalidSelection
 	}
+	for _, b := range bindings {
+		if b.Route != "" && !r.matchesSelectionTarget(b) {
+			return nil, unowned
+		}
+	}
 	return &transfer{runner: r, driver: d, row: row, handle: r.adapterHandle(hash), bindings: bindings}, nil
+}
+
+// A bound pack uses only the saved BT target, even if a spare drive is gone.
+func (r *Runner) matchesSelectionTarget(b store.TorrentBinding) bool {
+	var route jobRoute
+	if json.Unmarshal([]byte(b.Route), &route) != nil || !route.includesBT() || route.ShareRef != "" || route.Handoff != nil {
+		return false
+	}
+	if route.Torrent != nil && (len(route.Kinds) != 1 || b.Authorization != registry.JobAuthorizationManual || route.Torrent.SHA256 != b.PayloadSHA256) {
+		return false
+	}
+	return route.matchesBTTarget(r)
 }
 
 func (t *transfer) submitted() bool {
@@ -166,7 +186,7 @@ func fileFingerprint(files []ExternalFile) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (t *transfer) wanted(ctx context.Context, files []ExternalFile) (map[string]bool, error) {
+func (t *transfer) wanted(ctx context.Context, files []ExternalFile, firstStart bool) (map[string]bool, error) {
 	byName := make(map[string]ExternalFile, len(files))
 	for _, f := range files {
 		byName[f.Name] = f
@@ -197,14 +217,22 @@ func (t *transfer) wanted(ctx context.Context, files []ExternalFile) (map[string
 		if err != nil {
 			return nil, err
 		}
+		if b.LedgerState == registry.AttemptEpisodePlanned && job.Paused() {
+			continue
+		}
 		auth, err := t.runner.authorize(ctx, job)
+		// A pending grant can defer a new selection, never withdraw a running one.
+		if pendingGrant(err) && (firstStart || f.Priority == 0) {
+			continue
+		}
 		if deniedGrant(err) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		if !auth.config.AllowPack.Allows(job.Authorization == registry.JobAuthorizationManual) || f.Size > auth.config.MaxEpisodeBytes() {
+		if !auth.decision.Allows(rules.SourceKindBT) || !auth.config.AllowPack.Allows(job.Authorization == registry.JobAuthorizationManual) ||
+			f.Size > auth.config.MaxEpisodeBytes() || auth.quality.Rejection(b.Quality) != "" {
 			continue
 		}
 		wanted[b.Name] = true

@@ -5,6 +5,7 @@ import (
 	"regexp"
 	"slices"
 	"strings"
+	"time"
 	"unicode/utf8"
 
 	"github.com/zhinengfan/reelkeeper/internal/rules"
@@ -61,6 +62,17 @@ func (d *Details) quality(s string) string {
 // clean is applied before append and again on read. A forged event must not
 // bypass either the field allowlist or the size limits.
 func (e *event) clean() {
+	if len(e.Sources) > 96 {
+		e.Sources = e.Sources[:96]
+		e.Truncated = true
+	}
+	for i := range e.Sources {
+		source := &e.Sources[i]
+		source.Instance = e.label(source.Instance, 64)
+		source.Stage = e.code(source.Stage)
+		source.Status = e.code(source.Status)
+		source.Reason = e.code(source.Reason)
+	}
 	e.QueriesOmitted = max(e.QueriesOmitted, len(e.Queries)-maxQueries, 0)
 	e.CandidatesOmitted = max(e.CandidatesOmitted, len(e.Candidates)-maxCandidates, 0)
 	e.Truncated = e.Truncated || e.QueriesOmitted > 0 || e.CandidatesOmitted > 0 || e.EpisodesOmitted > 0
@@ -84,6 +96,13 @@ func (e *event) clean() {
 	}
 	for id, ep := range e.Episodes {
 		ep.Episode = id
+		ep.DateReason = e.code(ep.DateReason)
+		if ep.AirDate != "" {
+			if _, err := time.Parse("2006-01-02", ep.AirDate); err != nil {
+				ep.AirDate = ""
+				e.Redacted = true
+			}
+		}
 		ep.Authorization, ep.QualityUpgrade = e.code(ep.Authorization), e.code(ep.QualityUpgrade)
 		ep.MinQuality = e.quality(ep.MinQuality)
 		ep.TargetQuality, ep.LocalQuality = e.quality(ep.TargetQuality), e.quality(ep.LocalQuality)
@@ -108,6 +127,15 @@ func (e *event) clean() {
 		used[c.ID] = true
 		c.Title, c.Indexer, c.Quality = e.label(c.Title, 120), e.label(c.Indexer, 48), e.quality(c.Quality)
 		c.Reason = e.code(c.Reason)
+		if len(c.FileQualities) > 0 {
+			labels := make(map[int]string)
+			for ep := range e.Episodes {
+				if label, ok := c.FileQualities[ep]; ok {
+					labels[ep] = e.quality(label)
+				}
+			}
+			c.FileQualities = labels
+		}
 		c.Confirmed = e.limitCoverageKeepingRequested(c.Confirmed)
 		c.Selected = e.limitCoverageKeepingRequested(c.Selected)
 		if c.Selected == nil {

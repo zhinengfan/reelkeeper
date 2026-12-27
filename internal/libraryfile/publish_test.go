@@ -407,38 +407,7 @@ func fileIdentity(path string) (device, inode uint64, ok bool) {
 	return rootDeviceInode(info)
 }
 
-func TestPublishCopyIdempotentFresh(t *testing.T) {
-	f := newPublishFixture(t)
-	dest := f.dest()
-	evidence, err := PublishCopyIdempotent(context.Background(), f.guard, f.source, dest, false)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if evidence.Adopted {
-		t.Fatalf("copy evidence = %+v", evidence)
-	}
-	if evidence.SHA256 != sha256Hex(f.content) || evidence.Size != int64(len(f.content)) {
-		t.Fatalf("copy evidence size/hash = %d/%s", evidence.Size, evidence.SHA256)
-	}
-	sourceInfo, err := os.Stat(f.source)
-	if err != nil {
-		t.Fatal(err)
-	}
-	destInfo, err := os.Stat(dest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if os.SameFile(sourceInfo, destInfo) {
-		t.Fatal("copy published a hard link to the source")
-	}
-	if body, err := os.ReadFile(dest); err != nil || string(body) != string(f.content) {
-		t.Fatalf("copied content = %q / %v", body, err)
-	}
-	assertNoPublishTemp(t, f.root)
-
-}
-
-func TestPublishFileActualCrossDeviceCopy(t *testing.T) {
+func TestPublishFileRejectsActualCrossDeviceLink(t *testing.T) {
 	f := newPublishFixture(t)
 	root, err := os.MkdirTemp("/dev/shm", "rk-publish-")
 	if err != nil {
@@ -466,22 +435,11 @@ func TestPublishFileActualCrossDeviceCopy(t *testing.T) {
 	if _, err := PublishHardlinkOnly(context.Background(), guard, f.source, dest, preparedFor(f.source, dest)); !errors.Is(err, syscall.EXDEV) {
 		t.Fatalf("hardlink = %v", err)
 	}
-	evidence, err := PublishCopyIdempotent(context.Background(), guard, f.source, dest, false)
-	if err != nil {
-		t.Fatalf("actual EXDEV PublishFile: %v", err)
+	if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+		t.Fatalf("unexpected destination after cross-device failure: %v", err)
 	}
-	if evidence.Adopted {
-		t.Fatalf("actual cross-device evidence = %+v", evidence)
-	}
-	if body, err := os.ReadFile(dest); err != nil || string(body) != string(f.content) {
-		t.Fatalf("cross-device content = %q / %v", body, err)
-	}
-	destInfo, err := os.Stat(dest)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if os.SameFile(sourceInfo, destInfo) {
-		t.Fatal("cross-device destination shares source inode")
+	if body, err := os.ReadFile(f.source); err != nil || string(body) != string(f.content) {
+		t.Fatalf("source changed: %q / %v", body, err)
 	}
 	assertNoPublishTemp(t, root)
 }
@@ -511,33 +469,6 @@ func TestPublishFileFsyncFailureCleansUp(t *testing.T) {
 		}
 		if _, err := os.Lstat(f.dest()); !os.IsNotExist(err) {
 			t.Fatalf("destination survived a failed directory fsync: %v", err)
-		}
-		assertNoPublishTemp(t, f.root)
-	})
-
-	t.Run("copy file fsync", func(t *testing.T) {
-		f := newPublishFixture(t)
-		publishSyncFile = func(*os.File) error { return errors.New("injected copy file fsync failure") }
-		publishSyncDir = originalDir
-		if _, err := PublishCopyIdempotent(context.Background(), f.guard, f.source, f.dest(), false); err == nil {
-			t.Fatal("cross-device PublishFile succeeded after a temp file fsync failure")
-		}
-		if _, err := os.Lstat(f.dest()); !os.IsNotExist(err) {
-			t.Fatalf("destination survived a failed copy file fsync: %v", err)
-		}
-		assertNoPublishTemp(t, f.root)
-	})
-
-	t.Run("copy directory fsync", func(t *testing.T) {
-		f := newPublishFixture(t)
-		publishSyncFile = originalFile
-		publishSyncFile = originalFile
-		publishSyncDir = func(string) error { return errors.New("injected directory fsync failure") }
-		if _, err := PublishCopyIdempotent(context.Background(), f.guard, f.source, f.dest(), false); err == nil {
-			t.Fatal("cross-device PublishFile succeeded after a directory fsync failure")
-		}
-		if _, err := os.Lstat(f.dest()); !os.IsNotExist(err) {
-			t.Fatalf("destination survived a failed copy directory fsync: %v", err)
 		}
 		assertNoPublishTemp(t, f.root)
 	})
@@ -765,13 +696,13 @@ func TestPublishFileRejectsSourceMutatedDuringLink(t *testing.T) {
 	}
 }
 
-func TestPublishFileCopyConflictLeavesBothFiles(t *testing.T) {
+func TestPublishFileLinkConflictLeavesBothFiles(t *testing.T) {
 	f := newPublishFixture(t)
 	dest := f.dest()
 	if err := os.MkdirAll(filepath.Dir(dest), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	userBytes := []byte("created during copy")
+	userBytes := []byte("created during link")
 	original := linkFile
 	defer func() { linkFile = original }()
 	linkFile = func(src, dst string) error {
@@ -780,8 +711,8 @@ func TestPublishFileCopyConflictLeavesBothFiles(t *testing.T) {
 		}
 		return os.Link(src, dst)
 	}
-	if _, err := PublishCopyIdempotent(context.Background(), f.guard, f.source, dest, false); !errors.Is(err, ErrDestinationExists) {
-		t.Fatalf("PublishFile copy conflict = %v, want ErrDestinationExists", err)
+	if _, err := PublishHardlinkOnly(context.Background(), f.guard, f.source, dest, preparedFor(f.source, dest)); !errors.Is(err, ErrDestinationExists) {
+		t.Fatalf("PublishFile link conflict = %v, want ErrDestinationExists", err)
 	}
 	if body, err := os.ReadFile(dest); err != nil || string(body) != string(userBytes) {
 		t.Fatalf("concurrent destination changed: %q / %v", body, err)
@@ -815,14 +746,11 @@ func preparedFor(src, dst string) PreparedFile {
 	return PreparedFile{Path: dst, Dev: dev, Ino: ino, Size: int64(len(body)), SHA256: sha256Hex(body)}
 }
 
-func TestCopyRechecksBothPathsBeforeSuccess(t *testing.T) {
+func TestHardlinkRechecksBothPathsBeforeSuccess(t *testing.T) {
 	for _, which := range []string{"source", "destination"} {
 		t.Run(which, func(t *testing.T) {
 			f := newPublishFixture(t)
 			ctx := context.Background()
-			if _, err := PublishCopyIdempotent(ctx, f.guard, f.source, f.dest(), false); err != nil {
-				t.Fatal(err)
-			}
 			path := f.source
 			if which == "destination" {
 				path = f.dest()
@@ -830,13 +758,14 @@ func TestCopyRechecksBothPathsBeforeSuccess(t *testing.T) {
 			old := publishSyncDir
 			defer func() { publishSyncDir = old }()
 			publishSyncDir = func(string) error {
+				publishSyncDir = old
 				if err := os.Rename(path, path+".saved"); err != nil {
 					return err
 				}
 				return os.WriteFile(path, f.content, 0644)
 			}
-			if _, err := PublishCopyIdempotent(ctx, f.guard, f.source, f.dest(), false); err == nil {
-				t.Fatal("adopted after path replacement")
+			if _, err := PublishHardlinkOnly(ctx, f.guard, f.source, f.dest(), preparedFor(f.source, f.dest())); err == nil {
+				t.Fatal("publication succeeded after path replacement")
 			}
 			if _, err := os.Stat(path); err != nil {
 				t.Fatal(err)
@@ -846,26 +775,26 @@ func TestCopyRechecksBothPathsBeforeSuccess(t *testing.T) {
 	}
 }
 
-func TestCopyCancellationAndWriteFailureCleanUp(t *testing.T) {
-	for _, cancelCopy := range []bool{true, false} {
-		t.Run(fmt.Sprint(cancelCopy), func(t *testing.T) {
+func TestHardlinkCancellationAndSyncFailureCleanUp(t *testing.T) {
+	for _, cancelPublish := range []bool{true, false} {
+		t.Run(fmt.Sprint(cancelPublish), func(t *testing.T) {
 			f := newPublishFixture(t)
 			ctx, cancel := context.WithCancel(context.Background())
 			defer cancel()
 			old := publishSyncFile
 			defer func() { publishSyncFile = old }()
-			publishSyncFile = func(tmp *os.File) error {
+			publishSyncFile = func(*os.File) error {
 				if _, err := os.Stat(f.dest()); !os.IsNotExist(err) {
 					t.Fatalf("partial file visible: %v", err)
 				}
-				if cancelCopy {
+				if cancelPublish {
 					cancel()
 					return nil
 				}
 				return syscall.ENOSPC
 			}
-			_, err := PublishCopyIdempotent(ctx, f.guard, f.source, f.dest(), false)
-			if (cancelCopy && !errors.Is(err, context.Canceled)) || (!cancelCopy && !errors.Is(err, syscall.ENOSPC)) {
+			_, err := PublishHardlinkOnly(ctx, f.guard, f.source, f.dest(), preparedFor(f.source, f.dest()))
+			if (cancelPublish && !errors.Is(err, context.Canceled)) || (!cancelPublish && !errors.Is(err, syscall.ENOSPC)) {
 				t.Fatalf("publish = %v", err)
 			}
 			if _, err := os.Stat(f.dest()); !os.IsNotExist(err) {
@@ -892,7 +821,7 @@ func TestHardlinkOnlyRejectsEXDEV(t *testing.T) {
 	}
 }
 
-func TestConcurrentIdenticalCopyKeepsWinner(t *testing.T) {
+func TestConcurrentIdenticalBytesDoNotAuthorizeAdoption(t *testing.T) {
 	f := newPublishFixture(t)
 	original := linkFile
 	defer func() { linkFile = original }()
@@ -908,9 +837,9 @@ func TestConcurrentIdenticalCopyKeepsWinner(t *testing.T) {
 		}
 		return os.Link(src, dst)
 	}
-	got, err := PublishCopyIdempotent(context.Background(), f.guard, f.source, f.dest(), false)
-	if err != nil || !got.Adopted {
-		t.Fatalf("copy = %+v, %v", got, err)
+	got, err := PublishHardlinkOnly(context.Background(), f.guard, f.source, f.dest(), preparedFor(f.source, f.dest()))
+	if !errors.Is(err, ErrDestinationExists) || got.Adopted {
+		t.Fatalf("unexpected adoption result = %+v, %v", got, err)
 	}
 	current, err := os.Stat(f.dest())
 	if err != nil || !os.SameFile(winner, current) || current.Mode().Perm() != 0600 {
@@ -923,14 +852,14 @@ func TestCancelDuringContentCheckKeepsExistingFile(t *testing.T) {
 	f := newPublishFixture(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
-	first, err := PublishCopyIdempotent(ctx, f.guard, f.source, f.dest(), false)
+	first, err := PublishHardlinkOnly(ctx, f.guard, f.source, f.dest(), preparedFor(f.source, f.dest()))
 	if err != nil {
 		t.Fatal(err)
 	}
 	original := publishSyncFile
 	defer func() { publishSyncFile = original }()
 	publishSyncFile = func(*os.File) error { cancel(); return nil }
-	if _, err := PublishCopyIdempotent(ctx, f.guard, f.source, f.dest(), false); !errors.Is(err, context.Canceled) {
+	if _, err := PublishHardlinkOnly(ctx, f.guard, f.source, f.dest(), preparedFor(f.source, f.dest())); !errors.Is(err, context.Canceled) {
 		t.Fatalf("retry = %v", err)
 	}
 	if got := preparedFor(f.dest(), f.dest()); got != first.PreparedFile {

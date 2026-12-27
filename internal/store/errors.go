@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	sqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // Sentinel errors of the persistence layer: package-level values wrapped with
@@ -36,12 +37,14 @@ var (
 	// row is left untouched.
 	ErrVersionConflict = errors.New("optimistic version conflict")
 
+	ErrRetryDenied = errors.New("download retry requires the original grant")
+
+	ErrRegistrationDenied = errors.New("download registration requires the original grant")
+
 	ErrSaveIntentProtected = errors.New("active save intent protects this work")
 
-	// ErrSaveModeUnsupported reports a save mode this build must not enable.
-	// follow_favorite is representable for forward compatibility but is not an
-	// active download trigger in the first version.
-	ErrSaveModeUnsupported = errors.New("save mode is not enabled in this version")
+	// Only a verified sync may issue a follow_favorite intent.
+	ErrSaveModeUnsupported = errors.New("save mode cannot be created directly")
 )
 
 // sqliteConstraint is the primary SQLite result code SQLITE_CONSTRAINT (19).
@@ -56,4 +59,9 @@ func isConstraintViolation(err error) bool {
 		return sqliteErr.Code()&0xff == sqliteConstraint
 	}
 	return false
+}
+
+func isUniqueViolation(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE
 }

@@ -125,6 +125,7 @@ func newConfiguredDiscoverSource(
 	case discoverSourceTMDB:
 		return discover.NewTMDB(discover.TMDBConfig{
 			BaseURL:   opts.tmdbBase,
+			APIKey:    opts.tmdbKey,
 			MediaType: mediaType,
 		}), nil
 	case discoverSourceDouban:

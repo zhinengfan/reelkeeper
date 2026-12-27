@@ -104,8 +104,12 @@ func ValidJobTransition(from, to JobState) bool {
 // JobTransition carries the evidence a job transition needs. Empty/nil values
 // mean "not set"; the store enforces the waiting evidence invariant.
 type JobTransition struct {
+	StepFailed      bool
+	PanCursor       string
 	RejectedAttempt int64
 	MeasuredQuality string
+	MeasuredWidth   int
+	MeasuredHeight  int
 	ResumeState     JobState
 	WaitReason      string
 	NextAttemptAt   *int64
@@ -128,6 +132,23 @@ const (
 	JobAuthorizationManual JobAuthorization = "manual"
 )
 
+const (
+	PausedByAgent      = "agent_paused"
+	SubmissionReview   = "submission_review"
+	VerificationReview = "verification_review"
+)
+
+func (j DownloadJob) Paused() bool {
+	if j.State != JobWaiting || j.WaitReason == nil || j.ResumeState == nil {
+		return false
+	}
+	switch *j.WaitReason {
+	case PausedByAgent, SubmissionReview, VerificationReview:
+		return true
+	}
+	return false
+}
+
 func (j DownloadJob) ValidGrant() bool {
 	switch j.Authorization {
 	case JobAuthorizationManual:
@@ -138,10 +159,14 @@ func (j DownloadJob) ValidGrant() bool {
 	return false
 }
 
-// DownloadJob is one bounded attempt to land one episode at one target quality.
+// DownloadJob records the quality policy chosen for one episode. TargetQuality
+// is the preference. MinWidth and MinHeight include the effective probe floor.
 // Historical terminal rows remain so a new generation is never mistaken for an
 // overwrite.
 type DownloadJob struct {
+	StepFailures   int              `db:"step_failures" json:"-"`
+	PanCursor      string           `db:"pan_cursor" json:"-"`
+	Route          string           `db:"route" json:"-"`
 	ID             int64            `db:"id"`
 	IdemKey        string           `db:"idem_key"`
 	MediaType      string           `db:"media_type"`
@@ -164,6 +189,13 @@ type DownloadJob struct {
 	CreatedAt      int64            `db:"created_at"`
 	UpdatedAt      int64            `db:"updated_at"`
 	FinishedAt     *int64           `db:"finished_at"`
+
+	MinQuality      string `db:"min_quality"`
+	QualityUpgrade  string `db:"quality_upgrade"`
+	QualityRevision string `db:"quality_revision"`
+	MinWidth        int    `db:"min_width"`
+	MinHeight       int    `db:"min_height"`
+	LegacyQuality   bool   `db:"legacy_quality"`
 }
 
 // ValidDownloadJob checks the coordinate shape and enumerated values before a
@@ -224,6 +256,7 @@ var submissionStates = map[string]struct{}{
 // DownloadAttempt is one candidate/one submission. Downloader-specific facts
 // live here; the job state machine never branches on them.
 type DownloadAttempt struct {
+	Rechecks             int     `db:"rechecks"`
 	ID                   int64   `db:"id"`
 	JobID                int64   `db:"job_id"`
 	Generation           int     `db:"generation"`
@@ -346,6 +379,8 @@ type DownloadAttemptEpisode struct {
 	Episode         int     `db:"episode"`
 	State           string  `db:"state"`
 	MeasuredQuality string  `db:"measured_quality"`
+	MeasuredWidth   int     `db:"measured_width"`
+	MeasuredHeight  int     `db:"measured_height"`
 	SourceFileIndex *int    `db:"source_file_index"`
 	SourceRelPath   *string `db:"source_rel_path"`
 	LibraryPath     *string `db:"library_path"`

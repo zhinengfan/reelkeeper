@@ -12,6 +12,7 @@ import (
 // Round contains one season's shared searches. Each episode supplies its own
 // outcome, and candidate Reasons override Reason for specific episodes.
 type Round struct {
+	Sources    []Source
 	TMDBID     int64
 	Season     int
 	Episodes   []Episode
@@ -21,6 +22,8 @@ type Round struct {
 }
 
 type Episode struct {
+	AirDate         string `json:"air_date,omitempty"`
+	DateReason      string `json:"date_reason,omitempty"`
 	Episode         int    `json:"-"` // key in the episode map
 	JobID           int64  `json:"job_id,omitempty"`
 	IntentID        *int64 `json:"intent_id,omitempty"`
@@ -44,16 +47,17 @@ type Query struct {
 }
 
 type Candidate struct {
-	ID        string         `json:"id"`
-	Title     string         `json:"title"`
-	Indexer   string         `json:"indexer,omitempty"`
-	Quality   string         `json:"quality,omitempty"`
-	Size      int64          `json:"size"`
-	Seeders   int            `json:"seeders"`
-	Confirmed []int          `json:"confirmed"` // null = manifest unknown
-	Selected  []int          `json:"selected"`
-	Reason    string         `json:"reason,omitempty"`
-	Reasons   map[int]string `json:"reasons,omitempty"`
+	ID            string         `json:"id"`
+	Title         string         `json:"title"`
+	Indexer       string         `json:"indexer,omitempty"`
+	Quality       string         `json:"quality,omitempty"`
+	Size          int64          `json:"size"`
+	Seeders       int            `json:"seeders"`
+	Confirmed     []int          `json:"confirmed"` // null = manifest unknown
+	Selected      []int          `json:"selected"`
+	Reason        string         `json:"reason,omitempty"`
+	Reasons       map[int]string `json:"reasons,omitempty"`
+	FileQualities map[int]string `json:"file_qualities,omitempty"` // empty label awaits a probe
 }
 
 // Queries that failed have no known result count, even if the input integer
@@ -65,7 +69,19 @@ type QueryResult struct {
 	Returned *int   `json:"returned"`
 }
 
+type Source struct {
+	Instance  string `json:"instance"`
+	IndexerID int    `json:"indexer_id,omitempty"`
+	Stage     string `json:"stage"`
+	Status    string `json:"status"`
+	Reason    string `json:"reason,omitempty"`
+	Returned  int    `json:"returned"`
+	RetryAt   int64  `json:"retry_at,omitempty"`
+	Aggregate bool   `json:"aggregate,omitempty"`
+}
+
 type Details struct {
+	Sources           []Source      `json:"sources,omitempty"`
 	DetailExpired     bool          `json:"detail_expired,omitempty"`
 	Queries           []QueryResult `json:"queries"`
 	Candidates        []Candidate   `json:"candidates"`
@@ -110,6 +126,7 @@ func Record(ctx context.Context, s Appender, round Round) error {
 	}
 	e := event{TMDBID: round.TMDBID, Season: round.Season, Episodes: make(map[int]Episode)}
 	e.Partial = round.Partial
+	e.Sources = slices.Clone(round.Sources)
 	e.EpisodesOmitted = max(0, len(round.Episodes)-MaxEpisodes)
 	for _, ep := range round.Episodes[:min(len(round.Episodes), MaxEpisodes)] {
 		if _, exists := e.Episodes[ep.Episode]; exists || ep.Episode <= 0 {
@@ -145,6 +162,6 @@ func Record(ctx context.Context, s Appender, round Round) error {
 	e.HasDetail = true
 	e.QueriesOmitted += len(e.Queries)
 	e.CandidatesOmitted += len(e.Candidates)
-	e.Queries, e.Candidates = nil, nil
+	e.Queries, e.Candidates, e.Sources = nil, nil, nil
 	return s.AppendDownloadSearch(ctx, name, e, details)
 }

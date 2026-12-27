@@ -19,7 +19,7 @@ import (
 // tolerance. Only the probe's dimensions can establish a baseline for upgrades.
 func measuredQuality(v Verification) string {
 	for _, label := range []string{"2160p", "1080p", "720p", "480p"} {
-		width, height, _ := targetDimensions(label)
+		width, height := rules.QualityDimensions(label)
 		if v.Width >= width && v.Height >= height {
 			return label
 		}
@@ -93,11 +93,23 @@ func (r *Runner) upgradeSource(ctx context.Context, title *registry.Title, coord
 	if !registeredVideo(job, old, ledger, video) {
 		return nil, "", "local_changed", nil
 	}
-	expected, err := r.cfg.Library.ExpectedPath(title, coord.season, coord.episode, job.TargetQuality, "."+old.Format)
-	if err != nil {
-		return nil, "", "", err
+	local := ledger.MeasuredQuality
+	rank, known := rules.QualityRank(local)
+	if !known {
+		return nil, "", "local_quality_unknown", nil
 	}
-	valid, err := r.validUpgradePath(old)
+	// Older registrations may be named after the requested quality. Their
+	// committed path and file identity remain the source of truth.
+	if job.QualityRevision != "" {
+		expected, err := r.cfg.Library.ExpectedPath(title, coord.season, coord.episode, local, "."+old.Format)
+		if err != nil {
+			return nil, "", "", err
+		}
+		if old.FinalPath != expected {
+			return nil, "", "local_changed", nil
+		}
+	}
+	valid, err := r.validIngestPath(old)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -105,7 +117,7 @@ func (r *Runner) upgradeSource(ctx context.Context, title *registry.Title, coord
 	if err != nil {
 		return nil, "", "", err
 	}
-	if old.FinalPath != expected || !valid || !same {
+	if !valid || !same {
 		return nil, "", "local_changed", nil
 	}
 	entries, err := os.ReadDir(filepath.Dir(old.FinalPath))
@@ -128,11 +140,6 @@ func (r *Runner) upgradeSource(ctx context.Context, title *registry.Title, coord
 		if !own {
 			return nil, "", "local_conflict", nil
 		}
-	}
-	local := ledger.MeasuredQuality
-	rank, known := rules.QualityRank(local)
-	if !known {
-		return nil, "", "local_quality_unknown", nil
 	}
 	goal, known := rules.QualityRank(target)
 	if !known {
@@ -175,7 +182,7 @@ func matchIngestFile(path string, ingest registry.LibraryIngest) (bool, error) {
 	return info.Mode().IsRegular() && ok && dev == uint64(ingest.StagedDev) && ino == uint64(ingest.StagedIno) && info.Size() == ingest.StagedBytes, nil
 }
 
-func (r *Runner) validUpgradePath(ingest registry.LibraryIngest) (bool, error) {
+func (r *Runner) validIngestPath(ingest registry.LibraryIngest) (bool, error) {
 	guard, err := libraryfile.NewRootGuard(r.cfg.MediaRoot)
 	if err != nil {
 		return false, err

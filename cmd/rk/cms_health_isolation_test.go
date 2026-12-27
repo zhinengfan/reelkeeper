@@ -62,10 +62,7 @@ func TestAutoRoundSharesStrictCMSGateAcrossFinderVerifierAndDiscovery(t *testing
 	defer upstream.Close()
 	site := config.CMSSource{Key: "strict", Name: "Strict", API: upstream.URL + "/api", Alive: true,
 		APIPolicy: config.CMSAPIPolicy{Background: config.CMSAPIRate{Burst: 1, RefillInterval: 10 * time.Millisecond, MaxInFlight: 1}}}
-	finder, err := newAutoSourceFinder([]config.CMSSource{site}, nil, nil, nil, time.Second, func(string, ...any) {})
-	if err != nil {
-		t.Fatal(err)
-	}
+	finder := newAutoSourceFinder([]config.CMSSource{site}, nil, time.Second, func(string, ...any) {})
 	verifier := newPlayEpisodeVerifier([]config.CMSSource{site}, nil, config.PlaybackRules{}, nil, cms.PurposeBackground)
 	discoverySource, err := newConfiguredDiscoverSource(config.DiscoverSource{Source: discoverSourceCMS, Site: site.Key, Class: "tv"},
 		[]config.CMSSource{site}, &discoverPullOptions{mediaType: discover.MediaTV})

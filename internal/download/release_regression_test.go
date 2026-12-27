@@ -109,13 +109,38 @@ func (c diskReserveFixture) Check(_ context.Context, path string, policy Capacit
 	return CapacityResult{Path: path, FreeBytes: c.free, RequiredBytes: policy.RequiredFreeBytes, Sufficient: c.free >= policy.RequiredFreeBytes}, nil
 }
 
-type updateReserveAtSubmit func()
+type atSubmitRecord func()
 
-func (update updateReserveAtSubmit) Boundary(_ context.Context, point string, _ map[string]any) error {
+func (update atSubmitRecord) Boundary(_ context.Context, point string, _ map[string]any) error {
 	if point == "submitted_before" {
 		update()
 	}
 	return nil
+}
+
+func TestCanceledBeforeSendingDoesNotReserveSubmission(t *testing.T) {
+	f := newFixture(t)
+	ctx, cancel := context.WithCancel(f.ctx)
+	defer cancel()
+	f.cfg.Hooks = atSubmitRecord(cancel)
+	r := f.runner(t)
+	job := f.plan(t).Created[0]
+	if _, _, err := r.AdvanceJob(ctx, job.ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := r.AdvanceJob(ctx, job.ID); !errors.Is(err, context.Canceled) {
+		t.Fatalf("expected cancellation before sending, got %v", err)
+	}
+	a, err := r.latestAttempt(f.ctx, job.ID)
+	_, adds, _, _, _, _, _ := f.adapter.counts()
+	if err != nil || adds != 0 || a.SubmissionState != registry.SubmissionPending || a.SubmitCount != 0 || a.SubmittedAt != nil {
+		t.Fatalf("unsent attempt: state=%s count=%d adds=%d err=%v", a.SubmissionState, a.SubmitCount, adds, err)
+	}
+	job, _, err = f.reopen(t).AdvanceJob(f.ctx, job.ID)
+	_, adds, _, _, _, _, _ = f.adapter.counts()
+	if err != nil || job.State != registry.JobDownloading || adds != 1 {
+		t.Fatalf("resume: state=%s adds=%d err=%v", job.State, adds, err)
+	}
 }
 
 func TestDownloadUsesCurrentDiskReserveBeforeSearchAndSubmit(t *testing.T) {
@@ -140,7 +165,7 @@ func TestDownloadUsesCurrentDiskReserveBeforeSearchAndSubmit(t *testing.T) {
 				f.cfg.Now = func() time.Time { return now }
 				if phase == "after submit record" {
 					updated := false
-					f.cfg.Hooks = updateReserveAtSubmit(func() {
+					f.cfg.Hooks = atSubmitRecord(func() {
 						if !updated {
 							writeReserve(500)
 							updated = true

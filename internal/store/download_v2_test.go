@@ -73,6 +73,9 @@ INSERT INTO download_torrent(downloader_kind,downloader_instance_id,infohash,own
 	}
 	check.Close()
 	ctx := context.Background()
+	if err := upgradeFixture(t, path, 1); err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 2; i++ {
 		s, err := Open(path)
 		if err != nil {
@@ -100,7 +103,7 @@ INSERT INTO download_torrent(downloader_kind,downloader_instance_id,infohash,own
 }
 
 func TestInvalidV1DoesNotPartiallyUpgrade(t *testing.T) {
-	path := filepath.Join(t.TempDir(), "corrupt.db")
+	path := filepath.Join(t.TempDir(), "registry.db")
 	db, err := sql.Open("sqlite", path)
 	if err != nil {
 		t.Fatal(err)
@@ -109,10 +112,7 @@ func TestInvalidV1DoesNotPartiallyUpgrade(t *testing.T) {
 	if _, err = db.Exec("CREATE TABLE download_job (id INTEGER); PRAGMA user_version=1"); err != nil {
 		t.Fatal(err)
 	}
-	if s, err := Open(path); !errors.Is(err, ErrSchemaIncompatible) {
-		if s != nil {
-			s.Close()
-		}
+	if err := upgradeFixture(t, path, 1); !errors.Is(err, ErrSchemaIncompatible) {
 		t.Fatalf("unknown format accepted: %v", err)
 	}
 	var count int
@@ -149,14 +149,13 @@ func TestV2GrantMigrationAndResumeConflict(t *testing.T) {
 		t.Fatal(err)
 	}
 	preview.Close()
-	writer, err := OpenExisting(ctx, path)
-	if err != nil {
-		t.Fatalf("v2 writer: %v", err)
-	}
-	writer.Close()
+	requireWriteRefusal(t, path, ErrSchemaIncompatible)
 	var version int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 2 {
 		t.Fatalf("version after preview and OpenExisting=%d err=%v", version, err)
+	}
+	if err := upgradeFixture(t, path, 2); err != nil {
+		t.Fatal(err)
 	}
 	s, err := Open(path)
 	if err != nil {
@@ -199,8 +198,7 @@ func TestUnknownJobColumnRollsBackUpgrade(t *testing.T) {
  VALUES('tv',1,1,1,'1080p','requested',1,1,'keep')`); err != nil {
 		t.Fatal(err)
 	}
-	if s, err := Open(path); !errors.Is(err, ErrSchemaIncompatible) {
-		s.Close()
+	if err := upgradeFixture(t, path, 1); !errors.Is(err, ErrSchemaIncompatible) {
 		t.Fatalf("unknown column: %v", err)
 	}
 	var intact bool

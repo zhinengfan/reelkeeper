@@ -14,10 +14,6 @@ import (
 	"time"
 )
 
-// newPanCheckSources writes a sources.yaml with one pan entry pointing at the
-// stub PanSou server. The mount point is intentionally the real NAS-style
-// path: whether it exists is machine-dependent, and --site pan must not fail
-// just because the dev box has no rclone mounts.
 func newPanCheckSources(t *testing.T, pansouURL string) string {
 	t.Helper()
 	path := filepath.Join(t.TempDir(), "sources.yaml")
@@ -76,18 +72,22 @@ func TestSourceCheckPan(t *testing.T) {
 	if !result.OK {
 		t.Fatalf("result = %+v, want ok", result)
 	}
-	if len(result.Checks) != 2 {
-		t.Fatalf("checks = %d, want pan-search + pan-mount: %+v", len(result.Checks), result.Checks)
+	if len(result.Checks) != 1 {
+		t.Fatalf("checks = %d, want only pan-search: %+v", len(result.Checks), result.Checks)
 	}
-	search, mounts := result.Checks[0], result.Checks[1]
+	search := result.Checks[0]
 	if search.Kind != "pan-search" || search.Site != "quark" || !search.OK {
 		t.Errorf("search check = %+v", search)
 	}
 	if search.URL != server.URL || !strings.Contains(search.Detail, "results=2") {
 		t.Errorf("search detail = %+v", search)
 	}
-	if mounts.Kind != "pan-mount" || !mounts.OK {
-		t.Errorf("mount check = %+v", mounts)
+	if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "drives") {
+		t.Fatalf("expected one migration hint, got %v", result.Warnings)
+	}
+	data, err := json.Marshal(result)
+	if err != nil || strings.Contains(string(data), "example-drive") || strings.Contains(string(data), "mounts") {
+		t.Fatalf("source check included mount details, err=%v", err)
 	}
 	if got.KW != "test" || got.Res != "merge" {
 		t.Errorf("PanSou request = %+v, want kw=test res=merge", got)
@@ -109,7 +109,7 @@ func TestSourceCheckPanBySiteKey(t *testing.T) {
 	if err != nil {
 		t.Fatalf("collectSourceChecks: %v", err)
 	}
-	if len(result.Checks) != 2 || result.Checks[0].Kind != "pan-search" {
+	if len(result.Checks) != 1 || result.Checks[0].Kind != "pan-search" {
 		t.Fatalf("checks = %+v", result.Checks)
 	}
 }
@@ -148,5 +148,35 @@ func TestSourceCheckPanWithoutPanEntries(t *testing.T) {
 	})
 	if err == nil || !strings.Contains(err.Error(), "no pan entries") {
 		t.Fatalf("error = %v, want a no-pan-entries error", err)
+	}
+}
+
+func TestSourceCheckPanNeedsOnlySearch(t *testing.T) {
+	server, _ := newPanSearchStub(t, http.StatusOK, `{"code":0,"data":{"total":0,"merged_by_type":{}}}`)
+	sources := filepath.Join(t.TempDir(), "sources.yaml")
+	if err := os.WriteFile(sources, []byte("pan:\n  - key: demo\n    base: "+server.URL+"\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	result, err := collectSourceChecks(context.Background(), sourceCheckTestCommand(t), &sourceCheckOptions{site: "pan", sources: sources, timeout: 2 * time.Second})
+	if err != nil || !result.OK || len(result.Warnings) != 0 || len(result.Checks) != 1 || result.Checks[0].Kind != "pan-search" {
+		t.Fatalf("search-only check=%+v err=%v", result, err)
+	}
+}
+
+func TestSourceCheckPanLegacyTransferAloneExplainsMigration(t *testing.T) {
+	sources := filepath.Join(t.TempDir(), "sources.yaml")
+	if err := os.WriteFile(sources, []byte("transfer:\n  qas:\n    base: https://retired.example\n"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	for _, opts := range []sourceCheckOptions{{site: "pan", sources: sources}, {all: true, sources: sources}} {
+		_, err := collectSourceChecks(context.Background(), sourceCheckTestCommand(t), &opts)
+		if err == nil || strings.Contains(err.Error(), "retired.example") {
+			t.Fatal("retired transfer treated as a service or disclosed")
+		}
+		for _, flag := range []string{"drives[]", "--tmdb-id", "--season", "--episodes", "--instance", "--file"} {
+			if !strings.Contains(err.Error(), flag) {
+				t.Errorf("missing %s in migration hint for --all=%t", flag, opts.all)
+			}
+		}
 	}
 }

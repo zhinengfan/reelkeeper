@@ -10,7 +10,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
-	"github.com/zhinengfan/reelkeeper/internal/fntv"
 	"github.com/zhinengfan/reelkeeper/internal/lifecycle"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
@@ -153,10 +152,12 @@ func runDoctor(cmd *cobra.Command, opts *doctorOptions) error {
 	}
 	report.Warnings = append(warnings, report.Warnings...)
 
-	// Make the 飞牛 receipt gap visible. No degradation
-	// behaviour changes: this only reads env/config and prints.
-	token := fntv.TokenFromEnv()
-	report.Scan.TokenConfigured = token != ""
+	base := fntvBase("", sources)
+	settings, err := fntvSettings(dir, sources, base)
+	if err != nil {
+		report.Warnings = append(report.Warnings, err.Error())
+	}
+	report.Scan.TokenConfigured = settings.Token != ""
 	report.Scan.Note = doctorScanNote(report.Scan)
 
 	if opts.prune {

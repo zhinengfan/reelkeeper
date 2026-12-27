@@ -112,7 +112,7 @@ func packFixture(t *testing.T) (*fixture, *selectAdapter) {
 	return f, a
 }
 
-func (s *selectAdapter) addPack(t *testing.T, f *fixture, key string, first, last int) string {
+func (s *selectAdapter) addPack(t *testing.T, f *fixture, key string, first, last int, qualities ...string) string {
 	t.Helper()
 	root := "Test Show S01 " + key
 	if err := os.MkdirAll(filepath.Join(f.savePath, root), 0755); err != nil {
@@ -127,6 +127,9 @@ func (s *selectAdapter) addPack(t *testing.T, f *fixture, key string, first, las
 			t.Fatal(err)
 		}
 		name := fmt.Sprintf("Test Show S01E%02d.mkv", ep)
+		if n := ep - first; n < len(qualities) && qualities[n] != "" {
+			name = fmt.Sprintf("Test Show S01E%02d.%s.mkv", ep, qualities[n])
+		}
 		rel := root + "/" + name
 		data := []byte("synthetic-" + key + "-" + name)
 		if err := os.WriteFile(filepath.Join(f.savePath, rel), data, 0644); err != nil {
@@ -336,7 +339,10 @@ func checkSingleEpisodeFallback(t *testing.T, reason string) {
 		t.Fatalf("history %+v err %v", q, err)
 	}
 	chosen, bad := q.Jobs[0].Attempts[0], q.Jobs[0].Attempts[1]
-	if chosen.SelectionState != "running" || chosen.FileState != "registered" || chosen.FileIndex == nil || *chosen.FileIndex != 0 || chosen.MeasuredQuality != "1080p" || bad.FileState != "rejected" || bad.FileError != reason || q.Current.NextStep != "no_action" {
+	if chosen.SelectionState != "running" || chosen.FileState != "registered" ||
+		chosen.FileIndex == nil || *chosen.FileIndex != 0 || chosen.MeasuredQuality != "1080p" ||
+		bad.FileState != "rejected" || bad.FileError != reason ||
+		q.Current.NextStep != "await_scan_confirmation" || len(q.Jobs[0].Ingests) != 1 || !q.Jobs[0].Ingests[0].ScanNotified {
 		t.Fatalf("wrong per-file history after retry: %+v", q)
 	}
 }
@@ -482,12 +488,23 @@ func TestReadbackFailureCanUseAnotherPack(t *testing.T) {
 	if j.State != registry.JobWaiting || a.starts != 0 || j.ResumeState == nil || *j.ResumeState != "searching" {
 		t.Fatalf("failed confirmation did not switch: %+v", j)
 	}
-	f.cfg.Now = func() time.Time { return time.Unix(*j.NextAttemptAt, 0) }
+	rejected, err := f.runner(t).latestAttempt(f.ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := time.Unix(*j.NextAttemptAt, 0)
+	f.cfg.Now = func() time.Time { return due }
 	a.ignore = false
 	packStep(t, f, ids, 0)
 	j = packStep(t, f, ids, 0)
 	if j.State != registry.JobDownloading || a.starts != 1 || a.submit != 2 || a.states[first].State != "stoppedDL" || !slices.Equal(a.selected(other), []int{12}) {
 		t.Fatalf("unsafe fallback job=%s starts=%d adds=%d selected=%v", j.State, a.starts, a.submit, a.selected(other))
+	}
+	a.fileMap[other][2].Progress = 1 // E12 in reversed file order
+	j = f.runUntil(t, f.runner(t), registry.JobCompleted, 9)
+	delete(a.states, first)
+	if err := f.st.ResolveSubmission(f.ctx, rejected.ID, j.Version, "ended"); err != nil {
+		t.Fatalf("cannot retire the stopped pack after replacement: %v", err)
 	}
 }
 
@@ -789,7 +806,7 @@ func TestRepeatCancelReportsPendingSelectionAfterCommit(t *testing.T) {
 	if err := cancel(); err != nil {
 		t.Fatal(err)
 	}
-	pending, err := f.st.PendingSelections(f.ctx, "bt", a.InstanceID())
+	pending, err := f.st.PendingSelections(f.ctx, "bt", a.InstanceID(), f.policy.DownloadConfig().MaxAttempts)
 	if err != nil || len(pending) != 0 {
 		t.Fatal(pending, err)
 	}
@@ -799,14 +816,14 @@ func TestRepeatCancelReportsPendingSelectionAfterCommit(t *testing.T) {
 	}
 }
 
-func TestRepeatCancelFinishesRegistrationWithoutDownloader(t *testing.T) {
+func TestRepeatCancelPreservesUnregisteredFileWithoutDownloader(t *testing.T) {
 	f, a := packFixture(t)
 	h := a.addPack(t, f, "B", 12, 14)
 	ids := packJobs(t, f, 13)
 	packStep(t, f, ids, 0)
 	packStep(t, f, ids, 0)
 	a.fileMap[h][1].Progress = 1
-	publishWithoutStagingLink(t, f)
+	published := publishWithoutStagingLink(t, f)
 	r := f.runner(t)
 	j := f.jobs(t)[0]
 	canceled, err := r.Cancel(f.ctx, j.ID, j.Version)
@@ -817,7 +834,10 @@ func TestRepeatCancelFinishesRegistrationWithoutDownloader(t *testing.T) {
 	if _, err := r.Cancel(f.ctx, canceled.ID, canceled.Version); err != nil {
 		t.Fatal(err)
 	}
-	if a.inspect != before || f.scan.count() != 1 || upgradeLedger(t, f, 1).ArtifactID == nil {
+	if err := checkIngestBytes(published.FinalPath, published); err != nil {
+		t.Fatal(err)
+	}
+	if a.inspect != before || f.scan.count() != 0 || upgradeLedger(t, f, 1).ArtifactID != nil {
 		t.Fatalf("extra inspections=%d scans=%d", a.inspect-before, f.scan.count())
 	}
 }

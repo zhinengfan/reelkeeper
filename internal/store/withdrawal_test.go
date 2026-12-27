@@ -113,22 +113,21 @@ func TestWriteArtifactRefusesWithdrawnCoordinatesAtomically(t *testing.T) {
 		t.Fatalf("WriteArtifact(other episode): %v", err)
 	}
 
-	// A copied batch with one withdrawn coordinate registers nothing: the guard is
-	// part of the INSERT and the batch transaction rolls back.
-	batch := []registry.Artifact{
-		{TMDBID: p(int64(85552)), Season: p(2), Episode: p(1), Path: p(filepath.Join(t.TempDir(), "S02E01.mp4")), Kind: p("mp4")},
-		{TMDBID: p(int64(85552)), Season: p(1), Episode: p(1), Path: p(filepath.Join(t.TempDir(), "S02E02.mp4")), Kind: p("mp4")},
+	if err := s.UpsertEpisode(ctx, &registry.Episode{TMDBID: 85552, Season: 1, Episode: 1, State: p(registry.State(store.EpisodeStateSourced))}); err != nil {
+		t.Fatal(err)
 	}
-	// Make the second row withdrawn by adding a matching marker first.
-	if _, _, err := s.AddWithdrawal(ctx, withdrawalRow(85552, registry.WithdrawalScopeEpisode, 1, 1)); err != nil {
-		t.Fatalf("AddWithdrawal E01: %v", err)
+	if _, err := s.RegisterMaterialized(ctx, &blocked); !errors.Is(err, store.ErrWithdrawn) {
+		t.Fatalf("RegisterMaterialized(withdrawn)=%v, want ErrWithdrawn", err)
 	}
-	if _, _, err := s.WriteCopiedArtifacts(ctx, batch); !errors.Is(err, store.ErrWithdrawn) {
-		t.Fatalf("WriteCopiedArtifacts with a withdrawn row = %v, want ErrWithdrawn", err)
+	row, err := s.GetEpisode(ctx, 85552, 1, 1)
+	if err != nil || row.State == nil || *row.State != registry.State(store.EpisodeStateSourced) {
+		t.Fatalf("withdrawn episode state changed: %+v, err=%v", row, err)
 	}
-	rows, err := s.ListArtifactsByPath(ctx, *batch[0].Path)
-	if err != nil || len(rows) != 0 {
-		t.Fatalf("batch partially registered: %d rows, err=%v", len(rows), err)
+	for path, want := range map[string]int{*blocked.Path: 0, *allowed.Path: 1} {
+		rows, err := s.ListArtifactsByPath(ctx, path)
+		if err != nil || len(rows) != want {
+			t.Fatalf("artifact count=%d err=%v, want %d", len(rows), err, want)
+		}
 	}
 }
 

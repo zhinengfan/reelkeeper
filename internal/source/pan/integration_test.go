@@ -9,7 +9,6 @@ package pan
 
 import (
 	"context"
-	"errors"
 	"os"
 	"testing"
 	"time"
@@ -45,15 +44,4 @@ func TestIntegrationPanSouSearch(t *testing.T) {
 	}
 
 	t.Logf("results=%d", len(results))
-}
-
-func TestIntegrationDetectMounts(t *testing.T) {
-	mounts, err := DetectMounts()
-	if errors.Is(err, ErrMountsUnsupported) {
-		t.Skipf("mount detection unsupported on this platform: %v", err)
-	}
-	if err != nil {
-		t.Fatalf("DetectMounts: %v", err)
-	}
-	t.Logf("found %d fuse.rclone mount(s)", len(mounts))
 }

@@ -12,6 +12,9 @@ import (
 )
 
 func (r *Runner) ingestFailure(ctx context.Context, job registry.DownloadJob, ingest registry.LibraryIngest, err error) (registry.DownloadJob, string, error) {
+	if errors.Is(err, errQualityChanged) || errors.Is(err, errQualityUnknown) {
+		return r.holdQuality(ctx, job, err)
+	}
 	if deniedGrant(err) || errors.Is(err, errUpgradeChanged) {
 		return r.rollbackIngest(ctx, job, ingest)
 	}
@@ -49,7 +52,7 @@ func (r *Runner) upgradeArchivePath(job registry.DownloadJob, attemptID int64) s
 		fmt.Sprintf("upgrade-from-ingest-%d.rollback", *job.UpgradeFrom))
 }
 
-func (r *Runner) checkPrivateUpgradeDir(dir string) error {
+func (r *Runner) checkPrivateStageDir(dir string) error {
 	info, err := os.Lstat(dir)
 	if err != nil {
 		return err
@@ -74,7 +77,7 @@ func (r *Runner) upgradePredecessor(ctx context.Context, job registry.DownloadJo
 		filepath.Dir(next.StagingPath) != filepath.Dir(*next.RollbackArchivePath) || next.StagingPath == *next.RollbackArchivePath {
 		return old, errUpgradeChanged
 	}
-	if err := r.checkPrivateUpgradeDir(filepath.Dir(*next.RollbackArchivePath)); err != nil {
+	if err := r.checkPrivateStageDir(filepath.Dir(*next.RollbackArchivePath)); err != nil {
 		return old, err
 	}
 	old, err := r.cfg.Store.GetIngest(ctx, *job.UpgradeFrom)
@@ -82,7 +85,7 @@ func (r *Runner) upgradePredecessor(ctx context.Context, job registry.DownloadJo
 		return old, err
 	}
 	for _, row := range []registry.LibraryIngest{old, next} {
-		if valid, err := r.validUpgradePath(row); err != nil {
+		if valid, err := r.validIngestPath(row); err != nil {
 			return old, err
 		} else if !valid {
 			return old, errUpgradeChanged
@@ -166,7 +169,7 @@ func (r *Runner) retireUpgrade(ctx context.Context, job registry.DownloadJob, ne
 	if reason != "" || !registeredVideo(job, next, ledger, artifact) {
 		return errors.New("download: upgrade registration changed")
 	}
-	if valid, err := r.validUpgradePath(old); err != nil {
+	if valid, err := r.validIngestPath(old); err != nil {
 		return err
 	} else if !valid {
 		return errUpgradeChanged

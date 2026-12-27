@@ -66,6 +66,7 @@ type discoverPullOptions struct {
 	dryRun      bool
 	doubanBase  string
 	tmdbBase    string
+	tmdbKey     string
 	bangumiBase string
 	mikanBase   string
 }
@@ -137,7 +138,7 @@ type discoverPullResult struct {
 // runDiscoverPull executes "rk discover pull".
 func runDiscoverPull(cmd *cobra.Command, opts *discoverPullOptions) error {
 	global := globalFlags(cmd)
-
+	opts.tmdbKey = tmdbKey(resolveDataDir(global), sourceDocument(resolveSourcesPath(global, opts.sourcesPath)), opts.tmdbBase)
 	sources, err := parseDiscoverSources(opts)
 	if err != nil {
 		return err
@@ -280,6 +281,7 @@ func newDiscoverSource(
 	case discoverSourceTMDB:
 		return discover.NewTMDB(discover.TMDBConfig{
 			BaseURL:   opts.tmdbBase,
+			APIKey:    opts.tmdbKey,
 			MediaType: opts.mediaType,
 		}), nil
 	case discoverSourceBangumi:

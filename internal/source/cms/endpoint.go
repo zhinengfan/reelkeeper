@@ -442,6 +442,7 @@ func redactUpstreamURL(raw string) string {
 // callError carries the classified kind of one failed HTTP call.
 type callError struct {
 	kind       ErrorKind
+	status     int
 	err        error
 	headers    map[string]string
 	retryAfter time.Time
@@ -449,6 +450,39 @@ type callError struct {
 
 func (e *callError) Error() string { return e.err.Error() }
 func (e *callError) Unwrap() error { return e.err }
+
+// BackgroundSiteFailure distinguishes a station outage from a bad query.
+// A 500 for one title must not suppress another title's playback check.
+// Refused admissions are not new attempts.
+func BackgroundSiteFailure(err error) (time.Time, bool) {
+	var upstream *UpstreamError
+	if IsSiteRateLimited(err) && errors.As(err, &upstream) {
+		return upstream.NextProbeAt, true
+	}
+	var retryAfter time.Time
+	attempts := FailuresOf(err)
+	for _, attempt := range attempts {
+		var call *callError
+		if !errors.As(attempt.Err, &call) {
+			return time.Time{}, false
+		}
+		switch attempt.Kind {
+		case KindNetwork, KindTimeout, KindAccessDenied, KindRateLimited:
+		case KindUpstreamFailed:
+			switch call.status {
+			case http.StatusBadGateway, http.StatusServiceUnavailable, http.StatusGatewayTimeout:
+			default:
+				return time.Time{}, false
+			}
+		default:
+			return time.Time{}, false
+		}
+		if call.retryAfter.After(retryAfter) {
+			retryAfter = call.retryAfter
+		}
+	}
+	return retryAfter, len(attempts) > 0
+}
 
 // apiOutcome is what one endpoint's 200 body meant.
 type apiOutcome int
@@ -776,7 +810,7 @@ func (c *Client) callJSON(ctx context.Context, attempt *apiAttempt, target strin
 		if delay, ok := parseRetryAfter(resp.Header.Get("Retry-After"), now); ok {
 			retryAfter = now.Add(delay)
 		}
-		return nil, true, &callError{kind: classifyStatus(resp.StatusCode),
+		return nil, true, &callError{kind: classifyStatus(resp.StatusCode), status: resp.StatusCode,
 			err:     fmt.Errorf("cms %s: %s: HTTP %d", c.site(), what, resp.StatusCode),
 			headers: DiagnosticHeaders(resp.Header), retryAfter: retryAfter}
 	}

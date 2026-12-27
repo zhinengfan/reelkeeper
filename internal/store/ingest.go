@@ -58,7 +58,7 @@ func (s *Store) PrepareIngest(ctx context.Context, ingest registry.LibraryIngest
 	}
 
 	var id int64
-	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.withDispatchTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `
 INSERT INTO library_ingest (
   attempt_id, media_type, tmdb_id, season, episode, state, media_root_id,
@@ -138,7 +138,9 @@ func (s *Store) TransitionIngest(ctx context.Context, id, expectedVersion int64,
 			return fmt.Errorf("transition ingest %d version %d (want %d): %w",
 				id, current.Version, expectedVersion, ErrVersionConflict)
 		}
-		if !registry.ValidIngestTransition(current.State, next) {
+		// CommitDownloadIngest is the sole path to committed: the artifact,
+		// original grant and episode ledger must agree in the same transaction.
+		if next == registry.IngestCommitted || !registry.ValidIngestTransition(current.State, next) {
 			return fmt.Errorf("transition ingest %d from %s to %s: %w",
 				id, current.State, next, ErrInvalidTransition)
 		}
@@ -149,27 +151,19 @@ func (s *Store) TransitionIngest(ctx context.Context, id, expectedVersion int64,
 		}
 
 		now := time.Now().Unix()
-		var committedVersion, rollbackReason, finishedAt any
-		if current.CommittedVersion != nil {
-			committedVersion = *current.CommittedVersion
-		}
-		if next == registry.IngestCommitted {
-			// The version of the row that now records the commit; a recovery
-			// reader compares it with prepared_version.
-			committedVersion = current.Version + 1
-		}
+		var rollbackReason, finishedAt any
 		if next == registry.IngestRollingBack || next == registry.IngestRolledBack {
 			rollbackReason = trimmedReason
 		}
-		if next == registry.IngestCommitted || next == registry.IngestRolledBack {
+		if next.Terminal() {
 			finishedAt = now
 		}
 		result, err := tx.ExecContext(ctx, `
 UPDATE library_ingest
 SET state = ?, version = version + 1, updated_at = ?,
-    committed_version = ?, rollback_reason = ?, finished_at = ?
+    rollback_reason = ?, finished_at = ?
 WHERE id = ? AND version = ?`,
-			string(next), now, committedVersion, rollbackReason, finishedAt,
+			string(next), now, rollbackReason, finishedAt,
 			id, expectedVersion)
 		if err != nil {
 			return fmt.Errorf("transition ingest %d: %w", id, err)
@@ -195,13 +189,6 @@ WHERE attempt_id = ? AND season IS ? AND episode IS ?`,
 		return err
 	})
 	return out, err
-}
-
-// CommitIngest records the successful publish (published → committed) and
-// stamps committed_version with the new row version. ValidIngestTransition
-// rejects a direct prepared → committed move; publish must be recorded first.
-func (s *Store) CommitIngest(ctx context.Context, id, expectedVersion int64) (registry.LibraryIngest, error) {
-	return s.TransitionIngest(ctx, id, expectedVersion, registry.IngestCommitted, "")
 }
 
 // RollbackIngest persists the rollback intent (→ rolling_back) before any file

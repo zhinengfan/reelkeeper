@@ -15,9 +15,10 @@ import (
 
 // Sources is the sources.yaml document: the pluggable content sources.
 type Sources struct {
-	CMS []CMSSource `yaml:"cms"`
-	Pan []PanSource `yaml:"pan"`
-	BT  []BTSource  `yaml:"bt"`
+	Services `yaml:",inline"`
+	CMS      []CMSSource `yaml:"cms"`
+	Pan      []PanSource `yaml:"pan"`
+	BT       []BTSource  `yaml:"bt"`
 	// Discover is the automatic discovery plan used by `rk auto --discover` and
 	// the `rk serve` timer. Absent/empty = keep the built-in order.
 	Discover []DiscoverSource `yaml:"discover"`
@@ -26,10 +27,10 @@ type Sources struct {
 	// enabled CMS sites, which budgets apply, and how lines are preferred
 	// It is optional; an absent block keeps the documented defaults.
 	Playback PlaybackRules `yaml:"playback"`
-	// Transfer is the `transfer:` block: the external service that turns a PanSou
-	// share link into files under the rclone mount. Absent = no
-	// handoff: pan sources whose locator is still a share link cannot be landed.
-	Transfer TransferRules `yaml:"transfer"`
+	// Only the presence of the retired setting matters for the migration warning.
+	Transfer struct {
+		QAS *struct{} `yaml:"qas"`
+	} `yaml:"transfer,omitempty" json:"-"`
 }
 
 // DiscoverSource is one row of the `discover:` section: a source plus the
@@ -143,83 +144,14 @@ func (s CMSSource) EndpointList() []CMSEndpoint {
 	return endpoints
 }
 
-// TransferRules is the `transfer:` section: how a pan share identity becomes a
-// readable directory under the rclone mount.
-//
-// Only the external task service is configurable here; the mount itself is
-// pan[].mount_root. The save_root → mount_subdir pair is the one mapping
-// ReelKeeper cannot discover (a cloud-side directory and 飞牛's rclone view of
-// it), so the operator states it and the handoff verifies it by reading the
-// mount on every transfer.
-type TransferRules struct {
-	QAS QASTransferConfig `yaml:"qas"`
+// HasLegacyPanTransfer identifies retired settings that need a migration hint.
+func (s *Sources) HasLegacyPanTransfer() bool {
+	return s.Transfer.QAS != nil || slices.ContainsFunc(s.Pan, func(site PanSource) bool {
+		return strings.TrimSpace(site.MountRoot) != ""
+	})
 }
 
-// QASTransferConfig is the quark-auto-save channel.
-//
-// The token never appears in YAML: TokenEnv names an environment variable, the
-// same pattern as bt[].apikey_env. That keeps a token out of the data directory
-// (and out of backups) while still being configuration.
-type QASTransferConfig struct {
-	// Base is the QAS web root, e.g. http://qas:5005. Empty = the channel
-	// is not configured.
-	Base string `yaml:"base"`
-	// TokenEnv is the environment variable holding the QAS API token.
-	TokenEnv string `yaml:"token_env"`
-	// SaveRoot is the cloud-side directory our tasks save into, e.g. /rk.
-	SaveRoot string `yaml:"save_root"`
-	// MountSubdir is the directory inside pan[].mount_root that mirrors SaveRoot
-	// (e.g. rk for /rk). Empty = the mount root mirrors the drive root.
-	MountSubdir string `yaml:"mount_subdir"`
-	// TaskPrefix namespaces the tasks this adapter creates and is the deletion
-	// guard (an operator's own task is never removed). Default rk.
-	TaskPrefix string `yaml:"task_prefix"`
-}
-
-// Configured reports whether the QAS transfer channel was asked for at all.
-func (q QASTransferConfig) Configured() bool {
-	return strings.TrimSpace(q.Base) != ""
-}
-
-// Validate rejects a half-configured transfer channel. A base URL without a save
-// root (or the reverse) would assemble a handoff that cannot map a transfer onto
-// the mount, which is exactly the kind of silent half-wiring the other channels
-// reject at load time.
-func (q QASTransferConfig) Validate() error {
-	base := strings.TrimSpace(q.Base)
-	saveRoot := strings.TrimSpace(q.SaveRoot)
-	if base == "" && saveRoot == "" {
-		return nil
-	}
-	if base == "" {
-		return fmt.Errorf("transfer.qas.save_root is set but transfer.qas.base is empty")
-	}
-	if err := validateHTTPURL(base); err != nil {
-		return fmt.Errorf("transfer.qas.base %q: %w", base, err)
-	}
-	if saveRoot == "" {
-		return fmt.Errorf("transfer.qas.base is set but transfer.qas.save_root is empty")
-	}
-	if !strings.HasPrefix(saveRoot, "/") {
-		return fmt.Errorf("transfer.qas.save_root %q must be an absolute cloud path", saveRoot)
-	}
-	if subdir := strings.TrimSpace(q.MountSubdir); subdir != "" {
-		if strings.HasPrefix(subdir, "/") || slices.Contains(strings.Split(subdir, "/"), "..") {
-			return fmt.Errorf("transfer.qas.mount_subdir %q must be a relative path inside the mount", subdir)
-		}
-	}
-	if prefix := strings.TrimSpace(q.TaskPrefix); prefix != "" {
-		if strings.ContainsAny(prefix, " /\\") {
-			return fmt.Errorf("transfer.qas.task_prefix %q must not contain spaces or slashes", prefix)
-		}
-	}
-	return nil
-}
-
-// PanSource is one cloud-drive provider, mounted locally by rclone.
-//
-// internal/source/pan parses this section itself (it also needs Base), so keep
-// Site in internal/source/pan/sites.go in sync.
+// PanSource identifies a search entry. The PanSou client reads its base separately.
 type PanSource struct {
 	Key       string `yaml:"key"`        // Stable ID used by routing.
 	Provider  string `yaml:"provider"`   // quark / aliyun / …
@@ -250,8 +182,10 @@ type BTDownloader struct {
 
 // FNTVConfig points at 飞牛影视, the only front end.
 type FNTVConfig struct {
-	Base             string `yaml:"base"`            // 飞牛 API base URL.
-	TVLibraryGUID    string `yaml:"tv_library_guid"` // Accepted for configuration compatibility only.
+	Credential       string `yaml:"credential_ref,omitempty" json:"-"`
+	Base             string `yaml:"base"` // 飞牛 API base URL.
+	TVLibraryGUID    string `yaml:"tv_library_guid"`
+	ScanOnIngest     bool   `yaml:"scan_on_ingest,omitempty"`
 	StrmZeroModeRoot string `yaml:"strm_zero_mode_root"`
 	MediaRoot        string `yaml:"media_root"` // NAS-local media library root; never a CIFS path.
 
@@ -710,11 +644,12 @@ type MatchWeights struct {
 
 // RoutingRule selects source order and quality for titles matching When.
 type RoutingRule struct {
-	When          RouteCondition `yaml:"when"`
-	Prefer        []string       `yaml:"prefer"`         // Source kinds in priority order: cms, pan, bt.
-	MinQuality    string         `yaml:"min_quality"`    // e.g. 1080p; empty = no floor.
-	Action        string         `yaml:"action"`         // e.g. "download"; empty = stream.
-	TargetQuality string         `yaml:"target_quality"` // Desired quality when Action is "download".
+	When             RouteCondition `yaml:"when"`
+	Prefer           []string       `yaml:"prefer"`            // Source kinds in priority order: cms, pan, bt.
+	MinQuality       string         `yaml:"min_quality"`       // e.g. 1080p; empty = no floor.
+	Action           string         `yaml:"action"`            // e.g. "download"; empty = stream.
+	TargetQuality    string         `yaml:"target_quality"`    // Legacy target with resolution tolerance.
+	PreferredQuality string         `yaml:"preferred_quality"` // Preference paired with min_quality.
 }
 
 // RouteCondition is the predicate of a RoutingRule. An absent field means

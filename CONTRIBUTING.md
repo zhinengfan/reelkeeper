@@ -24,7 +24,7 @@ bash scripts/check-secrets.sh
 
 ## 验证改动
 
-在干净的源码目录使用 Go 1.22 或更高版本、Bash 和 Make。运行竞态测试需要支持 Go 竞态检测的环境和 C 编译器。将个人配置和测试数据放在仓库外。
+在干净的源码目录使用 Go 1.25 或更高版本、Bash 和 Make。CI 和镜像构建固定使用 Go 1.25.11。运行竞态测试需要支持 Go 竞态检测的环境和 C 编译器。将个人配置和测试数据放在仓库外。
 
 ```bash
 go build -o ./rk ./cmd/rk
@@ -33,6 +33,20 @@ make check
 ```
 
 [本地检查脚本](scripts/check.sh)会检查格式和依赖，编译程序，运行静态检查、测试和部分竞态测试。首次运行可能需要下载依赖。测试使用临时数据和本机模拟服务。
+
+要复测收藏到入库，先让命令行能找到 `ffmpeg` 和 `ffprobe`，再运行下面的测试。它会在临时目录生成静音样片，用模拟的飞牛影视收藏列表驱动本机服务，检查面板关闭后仍能保存、按实测画质命名，重启后不会重复提交。
+
+```bash
+go test -mod=readonly -tags ffmpeg -count=1 -run '^Test(FFmpegServeFavoriteFollow|FFmpegDriveHandoff)$' ./cmd/rk ./internal/download
+```
+
+Linux 镜像检查还会在 amd64 和 arm64 容器中执行这两项测试。内置搜索的清单、许可和负载检查见[网盘搜索开发说明](docs/pansearch.md)。
+
+快照轮换的集成测试会占用较多临时空间。最大一组会同时保留一个 256 MiB 数据库和四份同等大小的副本。Linux CI 会单独执行这项检查。本机复测前请确认临时目录有足够空间。
+
+```bash
+go test -mod=readonly -tags integration -count=1 -v ./internal/store -run '^TestSnapshotLargeRotation$'
+```
 
 只在允许请求真实数据源时运行 `make verify`。它还需要 Python 3。脚本先执行本地检查，再用临时目录访问豆瓣和 Bangumi。设置了 `MIKAN_BASE` 时，脚本还会请求指定的 RSS 服务。
 

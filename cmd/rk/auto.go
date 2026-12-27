@@ -27,8 +27,8 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	selector "github.com/zhinengfan/reelkeeper/internal/select"
+	"github.com/zhinengfan/reelkeeper/internal/setup"
 	"github.com/zhinengfan/reelkeeper/internal/source/cms"
-	"github.com/zhinengfan/reelkeeper/internal/source/pan"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 	"github.com/zhinengfan/reelkeeper/internal/tmdb"
 )
@@ -38,7 +38,6 @@ import (
 // same ranking depth.
 const autoDiscoverLimit = 20
 
-// autoSourceTimeout bounds one CMS / PanSou probe during a round.
 const autoSourceTimeout = 20 * time.Second
 
 // defaultAutoInterval is the serve timer cadence. 0 disables it.
@@ -78,9 +77,9 @@ func newAutoCmd(global *globalOptions) *cobra.Command {
 			"Each pass advances a title once until progress stops or a limit is reached.\n" +
 			"Use an absolute NAS-local --media-root. SMB can miss inotify events.\n" +
 			"rk serve resolves playback when a player opens the strm.\n" +
-			"Pan transfers require transfer.qas and a mount.\n" +
-			"--download enables BT execution. Saving requires authorization and an allowed route.\n" +
-			"Advance jobs once without waiting. Favorites alone never authorize downloads.\n\n" +
+			"Playback uses CMS sources. Only the save executor can download files.\n" +
+			"--download refreshes enabled favorite follows, then advances authorized jobs once.\n" +
+			"Favorites alone never authorize downloads.\n\n" +
 			"hooks.yaml subscribers receive a POST for each transition.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runAuto(cmd, global, opts)
@@ -91,7 +90,7 @@ func newAutoCmd(global *globalOptions) *cobra.Command {
 	cmd.Flags().IntVar(&opts.advanceLimit, "advance-limit", 50, "Transition limit checked between passes (0 for unlimited)")
 	cmd.Flags().BoolVar(&opts.dryRun, "dry-run", false, "Preview without writing state, events or files")
 	cmd.Flags().BoolVar(&opts.download, "download", false,
-		"Enable BT planning and one bounded job pass (off by default, no qB/Prowlarr calls)")
+		"Plan authorized saves and advance jobs once (off by default)")
 	cmd.Flags().StringVar(&opts.sourcesPath, "sources", "",
 		sourcesHelp)
 	cmd.Flags().StringVar(&opts.mediaRoot, "media-root", "",
@@ -99,7 +98,7 @@ func newAutoCmd(global *globalOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.serveURL, "serve-url", "", serveURLHelp)
 	cmd.Flags().StringVar(&opts.tmdbBase, "tmdb-base", "", "TMDB API base URL")
 	cmd.Flags().IntVar(&opts.maintainLimit, "maintain-limit", defaultMaintainLimit,
-		"Refresh this many library titles, favoring favorites with one slot for others (0 disables)")
+		"Fill gaps in this many titles across registered seasons, reserving a slot for non-favorites (0 disables)")
 	cmd.Flags().IntVar(&opts.episodeBatch, "episode-batch", 0,
 		"Episodes to publish per pass (0 for unlimited, remaining episodes stay Sourced)")
 	return cmd
@@ -215,10 +214,23 @@ func renderAutoReport(cmd *cobra.Command, report *pipeline.RunReport, asJSON boo
 		fmt.Fprintf(out, "auto: reasons %s\n", reasonDistribution(report.Reasons))
 	}
 	if maintain := report.Maintain; maintain != nil {
-		fmt.Fprintf(out, "auto: refresh limit=%d favorites=%d others=%d deferred=%d added=%d complete=%d no-source=%d repair=%d failed=%d\n",
+		fmt.Fprintf(out, "auto: refresh limit=%d favorites=%d others=%d deferred=%d added=%d complete=%d no-source=%d repair=%d failed=%d metadata=%d cooling=%d\n",
 			maintain.Limit, maintain.Favorites, maintain.Others, maintain.Deferred,
 			maintain.Filled, maintain.AlreadyComplete, maintain.NoSource,
-			maintain.NeedsRepair, maintain.Failed)
+			maintain.NeedsRepair, maintain.Failed, maintain.MetadataChecked, maintain.Cooling)
+		if len(maintain.Reasons) > 0 {
+			fmt.Fprintf(out, "auto: refresh reasons %s\n", reasonDistribution(maintain.Reasons))
+		}
+		for _, source := range maintain.Sources {
+			fmt.Fprintf(out, "  %s %s failures=%d", source.Source, source.Reason, source.Failures)
+			if source.RetryAt != nil {
+				fmt.Fprintf(out, " next=%s", source.RetryAt.Format(time.RFC3339))
+			}
+			if source.RecoveredAt != nil {
+				fmt.Fprintf(out, " recovered=%s", source.RecoveredAt.Format(time.RFC3339))
+			}
+			fmt.Fprintln(out)
+		}
 		for _, row := range maintain.Rows {
 			if row.Action == maintainActionComplete {
 				continue
@@ -234,12 +246,21 @@ func renderAutoReport(cmd *cobra.Command, report *pipeline.RunReport, asJSON boo
 			if row.Favorited {
 				favorite = " favorite"
 			}
-			line := fmt.Sprintf("  %s %d %s%s %s added=%d missing=%d", mark, row.TMDBID, row.Name, favorite, row.Action, row.Filled, row.StillMissing)
+			line := fmt.Sprintf("  %s %d %s%s S%02d %s added=%d missing=%d", mark, row.TMDBID, row.Name, favorite, row.Season, row.Action, row.Filled, row.StillMissing)
+			if row.Reason != "" {
+				line += " [" + row.Stage + "/" + row.Reason + "]"
+			}
+			if row.RetryAt != nil {
+				line += " next=" + row.RetryAt.Format(time.RFC3339)
+			}
 			if len(row.RepairEpisodes) > 0 {
 				line += fmt.Sprintf(" missing-files=%v", row.RepairEpisodes)
 			}
 			if row.Detail != "" {
 				line += "  " + row.Detail
+			}
+			if row.Next != "" && !strings.Contains(row.Detail, row.Next) {
+				line += ". " + row.Next
 			}
 			fmt.Fprintln(out, line)
 		}
@@ -299,6 +320,7 @@ func reasonDistribution(reasons map[string]int) string {
 // autoBuildOptions is what the stack needs from configuration. Both `rk auto`
 // and the `rk serve` timer build the same stack from it.
 type autoBuildOptions struct {
+	reports          *saveReports
 	sourcesPath      string
 	mediaRoot        string // Empty = read fntv.media_root from sources.yaml.
 	serveURL         string
@@ -325,9 +347,7 @@ type autoBuildOptions struct {
 	// defaultMaintainLimit.
 	maintainLimit int
 	warnf         func(format string, args ...any)
-	// infof reports non-warning wiring decisions (e.g. whether the pan download
-	// channel was assembled). nil is valid and means "stay quiet": an embedding
-	// caller only sees warnings unless it opts in.
+
 	infof           func(format string, args ...any)
 	exclusiveCreate bool
 	// rootGuard is the planned media-root identity. The reconcile passes the same
@@ -340,26 +360,14 @@ type autoBuildOptions struct {
 // autoStack is one fully wired round: store, lifecycle engine, discovery,
 // optional webhook bus.
 type autoStack struct {
-	store  *store.Store
-	aux    *lifecycle.RegistryStore
-	engine *lifecycle.Engine
-	bus    *events.Bus
+	syncController *saveController
+	store          *store.Store
+	aux            *lifecycle.RegistryStore
+	engine         *lifecycle.Engine
+	bus            *events.Bus
 
-	// panDownloader is non-nil exactly when lifecycle.WithDownloader received
-	// it. Keeping the pointer here makes the wiring observable in startup logs
-	// and tests without exporting anything from internal/lifecycle.
-	panDownloader *pan.Downloader
-	// downloadRunner is the optional download executor. It is non-nil only when
-	// --download was explicitly requested, the round is not --dry-run and BT
-	// wiring succeeded. Lifecycle receives it as the landing planner; the serve
-	// timer drives the same instance from a separate ticker. The interface (not
-	// *download.Runner) lets tests inject a counting fake.
 	downloadRunner downloadOps
-	// panHandoff is non-nil when `transfer.qas` is configured: it is the same
-	// downloader, wrapped with the share → mount handoff and the
-	// post-registration staging cleanup. The engine receives this one instead, so
-	// a PanSou share locator can be landed and a landed copy can be cleaned.
-	panHandoff *pan.HandoffDownloader
+	reports        *saveReports
 
 	// finder and materializer are the same instances installed into the engine.
 	// They are kept so `rk episode backfill` can run the source step and the
@@ -372,15 +380,12 @@ type autoStack struct {
 	discover DiscoverBuilder
 	// matcher is the same instance installed into the lifecycle engine. autoStack
 	// keeps it so Run can clear its per-round failure cache.
-	matcher *autoMatcher
-	// librarySync is the per-round 飞牛 favorites/progress sync.
-	// `rk serve` installs it before the first tick; `rk auto` deliberately leaves
-	// it nil — a single explicit round never makes an implicit 飞牛 call the
-	// operator did not ask for.
+	matcher     *autoMatcher
 	librarySync *roundLibrarySync
 	// maintainLimit is the round's favorites-first catch-up budget; 0
 	// disables the pass.
 	maintainLimit int
+	maintenance   maintenanceState
 	// sourcesUnion / selectionRules / playbackRules are the documents the playback
 	// resolver needs. `rk queue resolve playback_unhealthy retry` re-checks one
 	// scope without starting a serve loop, and it must use the same site table and
@@ -507,13 +512,6 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 		return nil, invalidArgument("load %s from %q: %w", config.SelectionFile, dir, err)
 	}
 	cmsOnly := opts.backfill || opts.cmsFetchSeason > 0
-	var panSelectionRules *selector.Rules
-	if !cmsOnly {
-		panSelectionRules, err = config.LoadSelectionForOrDefault(dir, selector.KindPan)
-		if err != nil {
-			return nil, invalidArgument("load %s from %q: %w", config.SelectionFileFor(selector.KindPan), dir, err)
-		}
-	}
 	// sources.yaml is optional: matching works without a single source, and a
 	// deployment may legitimately configure it later.
 	sourcesPath := resolveSourcesPath(global, opts.sourcesPath)
@@ -547,7 +545,9 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 	}
 	stack := &autoStack{
 		store:         registryStore,
+		reports:       opts.reports,
 		maintainLimit: opts.maintainLimit,
+		maintenance:   maintenanceState{dir: dir, now: time.Now},
 		warnf:         warnf,
 	}
 
@@ -568,6 +568,7 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 		mediaType: discover.MediaTV,
 		limit:     autoDiscoverLimit,
 		tmdbBase:  opts.tmdbBase,
+		tmdbKey:   tmdbKey(dir, sources, opts.tmdbBase),
 	}
 	builder := DiscoverBuilder{
 		global: global,
@@ -599,14 +600,8 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 	}
 	stack.discover = builder
 
-	var panSites []pan.Site
-	var panErr error
-	if !cmsOnly {
-		panSites, panErr = pan.LoadSites(sourcesPath)
-	}
-	if panErr != nil {
-		warnf("cannot parse pan[], skipping pan search: %v", panErr)
-		panSites = nil
+	if !cmsOnly && sources.HasLegacyPanTransfer() {
+		warnf("%s", legacyPanTransferHint)
 	}
 
 	if mediaRoot != "" {
@@ -620,7 +615,7 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 	// One TMDB client serves matching (search) and episode listing (/tv/{id},
 	// /tv/{id}/season/1): the key, base URL and timeout must not diverge between
 	// the two halves of a round.
-	tmdbClient := tmdb.New(tmdb.Config{BaseURL: opts.tmdbBase})
+	tmdbClient := tmdb.New(tmdb.Config{BaseURL: opts.tmdbBase, APIKey: discoverOpts.tmdbKey})
 	stack.matcher = &autoMatcher{matcher: match.New(ruleEngine, tmdbClient, registryStore)}
 	stack.cmsSites = append([]config.CMSSource(nil), sources.CMS...)
 	stack.selectionRules = selectionRules
@@ -647,12 +642,8 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 			return nil, err
 		}
 	}
-	if len(finderCMS) > 0 || len(panSites) > 0 {
-		finder, finderErr := newAutoSourceFinder(finderCMS, panSites, selectionRules, panSelectionRules, timeout, warnf)
-		if finderErr != nil {
-			stack.Close()
-			return nil, finderErr
-		}
+	if len(finderCMS) > 0 {
+		finder := newAutoSourceFinder(finderCMS, selectionRules, timeout, warnf)
 		// The finder needs TMDB (what should the show have?) and the episode
 		// table (what did it get?). Both are optional in the struct so unit
 		// tests keep building a finder by hand.
@@ -660,10 +651,13 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 		finder.episodeList = tmdbClient
 		finder.episodeRows = registryStore
 		stack.finder = finder
+		if !cmsOnly && !opts.dryRun {
+			finder.health = &stack.maintenance
+		}
 		finder.maxEpisodes = maxEpisodes
 		engineOpts = append(engineOpts, lifecycle.WithSourceFinder(finder))
 	} else {
-		warnf("no usable sources in sources.yaml, stopping at Matched")
+		warnf("no CMS sources in sources.yaml, playback lookup stops at Matched")
 	}
 	if mediaRoot != "" {
 		mat := &autoMaterializer{
@@ -703,55 +697,6 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 		warnf("no media root, set --media-root or fntv.media_root to publish strm files")
 	}
 
-	// Pan download channel. It is installed only when pan[] is configured AND
-	// both roots are known; otherwise the nil-downloader behaviour stays exactly
-	// as it was (every pan source stops at ErrNoDownloader).
-	if len(panSites) > 0 {
-		mountRoot, distinctMounts := panDownloaderMountRoot(panSites)
-		switch {
-		case mountRoot == "":
-			warnf("%d pan sources lack mount_root. "+
-				"Pan downloads blocked (%v)", len(panSites), lifecycle.ErrNoDownloader)
-		case mediaRoot == "":
-			warnf("pan mount_root=%q needs --media-root or fntv.media_root. "+
-				"Pan downloads blocked (%v)", mountRoot, lifecycle.ErrNoDownloader)
-		default:
-			if len(distinctMounts) > 1 {
-				warnf("multiple pan mount_root values (%s). "+
-					"Only the first mount %q is used, sources outside it will fail",
-					strings.Join(distinctMounts, ", "), mountRoot)
-			}
-			stack.panDownloader = pan.NewDownloader(mountRoot, mediaRoot)
-			engineOpts = append(engineOpts, lifecycle.WithDownloader(stack.panDownloader))
-			infof("Pan downloads enabled, mount_root=%s media_root=%s (mp4). "+
-				"Automatic copies require pan permission and action: download",
-				mountRoot, mediaRoot)
-
-			// the share → mount handoff (QAS) sits in front of the copy.
-			// It is a separate switch from the copy channel: without it a pan
-			// locator that is still a PanSou share link cannot be landed at all.
-			handoff, handoffWarnings := newPanHandoffDownloader(sources.Transfer.QAS, stack.panDownloader)
-			for _, warning := range handoffWarnings {
-				warnf("%s", warning)
-			}
-			if handoff != nil {
-				stack.panHandoff = handoff
-				engineOpts = append(engineOpts, lifecycle.WithDownloader(handoff),
-					lifecycle.WithTransferPreparer(handoff), lifecycle.WithStagingAuditor(handoff))
-				infof("QAS %s enabled, save_root=%s mount_subdir=%s. "+
-					"Transfer shares to the mount before copying without saving a QAS task. "+
-					"Retain cloud copies after registration",
-					sources.Transfer.QAS.Base, sources.Transfer.QAS.SaveRoot,
-					firstNonEmptyString(strings.TrimSpace(sources.Transfer.QAS.MountSubdir), "(mount root)"))
-			}
-		}
-	} else if panErr == nil {
-		infof("No pan sources, downloads disabled")
-	}
-	if !cmsOnly && sources.Transfer.QAS.Configured() && stack.panHandoff == nil && panErr == nil && len(panSites) == 0 {
-		warnf("transfer.qas requires pan sources, transfers disabled")
-	}
-
 	// Webhook delivery. Without hooks.yaml there is simply no
 	// subscriber; the event rows are still written by store.TransitionTitle.
 	hooksPath := filepath.Join(dir, rules.HooksFile)
@@ -765,13 +710,8 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 		}
 	}
 
-	// Download wiring. Strictly opt-in: without --download (or with
-	// --dry-run) nothing is built, so no planner can create a job and no HTTP
-	// client can touch Prowlarr/qB. A completely absent bt[] section degrades to
-	// the existing BT channel-unsupported behaviour; a bt[] section that exists
-	// but is misconfigured is a loud error because the operator asked for it.
 	if opts.download && opts.dryRun {
-		warnf("--dry-run disables --download, no Prowlarr/qB calls or jobs")
+		warnf("--dry-run disables --download, no save requests or jobs")
 	}
 	if opts.download && !opts.dryRun {
 		runner, wiring, buildErr := buildDownloadRunner(downloadWiringDeps{
@@ -786,50 +726,40 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 		})
 		switch {
 		case errors.Is(buildErr, errNoBTSource):
-			warnf("no bt[] sources, channel_unsupported (no qB calls)")
+			warnf("no enabled downloader or drive, channel_unsupported")
 		case buildErr != nil:
 			stack.Close()
 			return nil, fmt.Errorf("auto: enable BT downloads: %w", buildErr)
 		default:
 			stack.downloadRunner = runner
-			engineOpts = append(engineOpts, lifecycle.WithLandingPlanner(runner))
-			infof("%s. Explicit saves create requested jobs without calling qB here", wiring.Summary)
+			stack.reports = &saveReports{}
+			if sources.Automation.FavoriteRef != setup.FollowDisabled && librarySyncEnabled(sources) {
+				status, err := registryStore.FavoriteStatus(context.Background())
+				if err != nil {
+					stack.Close()
+					return nil, fmt.Errorf("read favorite enrollment: %w", err)
+				}
+				if status.Generation != 0 {
+					stack.librarySync = roundSyncForSources(sources, sourcesPath, infof)
+				}
+			}
+			infof("%s. Planning saves records requested jobs without starting a transfer", wiring.Summary)
 		}
 	}
 
+	if stack.reports != nil {
+		engineOpts = append(engineOpts, lifecycle.WithLandingReports(stack.reports))
+	}
 	stack.engine = lifecycle.New(registryStore, ruleEngine, engineOpts...)
 	return stack, nil
 }
 
-// panDownloaderMountRoot picks the rclone mount root used as the default of
-// pan.Downloader. lifecycle.DownloadRequest carries only a locator (no mount),
-// so one downloader cannot hold one root per pan[] entry: the first entry that
-// declares a mount_root wins, and the caller reports a disagreement loudly.
-func panDownloaderMountRoot(sites []pan.Site) (root string, distinct []string) {
-	distinct = make([]string, 0, len(sites))
-	for _, site := range sites {
-		mount := strings.TrimSpace(site.MountRoot)
-		if mount == "" {
-			continue
-		}
-		if root == "" {
-			root = mount
-		}
-		seen := false
-		for _, known := range distinct {
-			if filepath.Clean(known) == filepath.Clean(mount) {
-				seen = true
-				break
-			}
-		}
-		if !seen {
-			distinct = append(distinct, mount)
+func (s *autoStack) bindRoundState(cache *cms.ResultCache, gates *cms.SiteGateRegistry) {
+	for key, status := range s.maintenance.sources {
+		if sourcePaused(status, s.maintenance.now()) {
+			gates.PauseBackground(key)
 		}
 	}
-	return root, distinct
-}
-
-func (s *autoStack) bindRoundState(cache *cms.ResultCache, gates *cms.SiteGateRegistry) {
 	if s.finder != nil {
 		s.finder.cache, s.finder.gates = cache, gates
 	}
@@ -856,6 +786,20 @@ func (s *autoStack) releaseVerifierRoundState() {
 // process builds one stack and runs dozens of rounds, and a transient TMDB error
 // in round N must not make round N+1 skip the title.
 func (s *autoStack) Run(ctx context.Context, opts pipeline.Options) (*pipeline.RunReport, error) {
+	if s.librarySync != nil && !opts.DryRun {
+		s.librarySync.run(ctx, s)
+	}
+	var planErrors []string
+	var planErr error
+	if s.downloadRunner != nil && !opts.DryRun {
+		report, err := s.reports.plan(ctx, s.downloadRunner, time.Now())
+		planErrors = report.Errors
+		if err != nil {
+			// Finish playback, then stop the CLI before it advances jobs.
+			planErr = fmt.Errorf("plan saves: %w", err)
+			planErrors = append(planErrors, planErr.Error())
+		}
+	}
 	if s.matcher != nil {
 		s.matcher.beginRound()
 	}
@@ -879,7 +823,14 @@ func (s *autoStack) Run(ctx context.Context, opts pipeline.Options) (*pipeline.R
 		Maintain: newMaintainFunc(s, maintainOptions{limit: s.maintainLimit, dryRun: opts.DryRun}),
 		Now:      time.Now,
 	})
-	return runner.RunOnce(ctx, opts)
+	result, err := runner.RunOnce(ctx, opts)
+	if result != nil {
+		result.ErrorMessages = append(result.ErrorMessages, planErrors...)
+	}
+	if planErr != nil {
+		return result, errors.Join(err, planErr)
+	}
+	return result, err
 }
 
 // Close releases the bus, the aux handle and the registry, in that order: the
@@ -1109,22 +1060,15 @@ func (a *autoMatcher) Match(ctx context.Context, title *registry.Title) (*lifecy
 	return result, nil
 }
 
-// autoSourceFinder probes the configured CMS sites and PanSou instances for one
-// title. BT is deliberately absent: materializing a torrent needs a completed
-// download, which is `rk episode fetch --source bt --wait`, not a pipeline step.
-// PanSou hits are scored with selection.pan.yaml, so `rk auto` and
-// `rk episode fetch --source pan` agree on which links are worth keeping.
 type autoSourceFinder struct {
-	backfill     *backfillPlan
-	sites        []config.CMSSource
-	panSites     []pan.Site
-	panUsable    map[string]bool // pan[].key → an rclone mount covers it
-	selection    *selector.Rules // selection.cms.yaml; nil = built-in defaults
-	panSelection *selector.Rules // selection.pan.yaml; nil = built-in pan defaults
-	timeout      time.Duration
-	warnf        func(format string, args ...any)
-	cache        *cms.ResultCache
-	gates        *cms.SiteGateRegistry
+	health    *maintenanceState
+	backfill  *backfillPlan
+	sites     []config.CMSSource
+	selection *selector.Rules // selection.cms.yaml; nil = built-in defaults
+	timeout   time.Duration
+	warnf     func(format string, args ...any)
+	cache     *cms.ResultCache
+	gates     *cms.SiteGateRegistry
 
 	// season is the only season this finder materializes. 0 means
 	// "1", so a finder built without it still behaves.
@@ -1165,20 +1109,11 @@ func episodeRowStatePtr(state string) *registry.State {
 	return &value
 }
 
-// newAutoSourceFinder keeps only alive CMS sites and resolves which pan entries
-// are actually mounted. selection / panSelection are the same rule documents
-// `rk episode fetch` reads, so both commands score with one engine.
-func newAutoSourceFinder(sites []config.CMSSource, panSites []pan.Site, selection, panSelection *selector.Rules, timeout time.Duration, warnf func(string, ...any)) (*autoSourceFinder, error) {
-	if panSelection == nil {
-		panSelection = selector.DefaultRulesFor(selector.KindPan)
-	}
+func newAutoSourceFinder(sites []config.CMSSource, selection *selector.Rules, timeout time.Duration, warnf func(string, ...any)) *autoSourceFinder {
 	finder := &autoSourceFinder{
-		panSites:     panSites,
-		panUsable:    make(map[string]bool, len(panSites)),
-		selection:    selection,
-		panSelection: panSelection,
-		timeout:      timeout,
-		warnf:        warnf,
+		selection: selection,
+		timeout:   timeout,
+		warnf:     warnf,
 	}
 	for _, site := range sites {
 		if !site.Alive {
@@ -1190,34 +1125,7 @@ func newAutoSourceFinder(sites []config.CMSSource, panSites []pan.Site, selectio
 		finder.sites = append(finder.sites, site)
 	}
 
-	if len(panSites) == 0 {
-		return finder, nil
-	}
-	mounts, err := pan.DetectMounts()
-	if err != nil && warnf != nil {
-		if errors.Is(err, pan.ErrMountsUnsupported) {
-			warnf("cannot verify rclone mounts outside Linux, saving links only")
-		} else {
-			warnf("cannot read /proc/mounts, saving links only (%v)", err)
-		}
-	}
-	for _, site := range panSites {
-		finder.panUsable[site.Key] = panSiteMounted(site, mounts)
-	}
-	return finder, nil
-}
-
-// panSiteMounted reports whether a configured pan[] entry has a usable mount.
-func panSiteMounted(site pan.Site, mounts []pan.Mount) bool {
-	if len(mounts) == 0 {
-		return false
-	}
-	if strings.TrimSpace(site.MountRoot) == "" {
-		// No declared mount point: any rclone mount makes the link readable in
-		// principle, which is as much as we can verify without transfer support.
-		return true
-	}
-	return mountCovers(mounts, site.MountRoot)
+	return finder
 }
 
 // FindSources implements lifecycle.SourceFinder.
@@ -1227,12 +1135,10 @@ func (f *autoSourceFinder) FindSources(ctx context.Context, req lifecycle.Source
 	if name == "" {
 		return result, errors.New("source lookup: title has no name")
 	}
-	// the year comes from the match step via SourceRequest.Year.
-	// Falling back to the title row keeps older callers (and finders wired before
-	// the field existed) working; both channels carry the same value today.
-	year := req.Year
-	if year == 0 {
-		year = autoTitleYear(req.Title)
+	if !req.Unrestricted && !req.Route.Allows(rules.SourceKindCMS) {
+		result.Skipped = []lifecycle.SourceSkip{{Kind: rules.SourceKindCMS, Reason: lifecycle.SkipPolicy}}
+		result.Detail = "CMS playback excluded by routing rule (" + routeSummaryText(req.Route) + ")"
+		return result, nil
 	}
 	now := time.Now().Unix()
 	var problems []string
@@ -1242,36 +1148,6 @@ func (f *autoSourceFinder) FindSources(ctx context.Context, req lifecycle.Source
 	// notes are non-fatal observations (e.g. which candidate the scorer chose and
 	// why); they never turn a lookup into a failure.
 	var notes []string
-
-	// the routing decision is the single policy of the round, so the
-	// finder probes exactly the channels the materialize step would accept. A
-	// channel the decision refuses is neither searched (no external call) nor
-	// recorded (no source row the next step must throw away), and the reason is
-	// reported so "no candidate" stays distinguishable from "not permitted".
-	//
-	// req.Unrestricted is the manual-repair escape hatch (rk episode backfill): it
-	// probes every configured channel, exactly as before the permission existed.
-	route := req.Route
-	wantCMS := req.Unrestricted || route.Allows(rules.SourceKindCMS)
-	wantPan := req.Unrestricted || route.Allows(rules.SourceKindPan)
-	if !req.Unrestricted {
-		for _, kind := range []string{rules.SourceKindCMS, rules.SourceKindPan} {
-			if route.Allows(kind) {
-				continue
-			}
-			result.Skipped = append(result.Skipped, lifecycle.SourceSkip{
-				Kind:   kind,
-				Reason: routeSkipReason(route, kind),
-			})
-		}
-	}
-	if !wantCMS && !wantPan {
-		// Every channel this finder can probe is refused by the policy. Report that
-		// instead of opening sockets to prove the same thing.
-		notes = append(notes, "no channel is permitted by the current routing rule ("+routeSummaryText(route)+")")
-		result.Detail = strings.Join(notes, "; ")
-		return result, nil
-	}
 
 	// The episode list TMDB says this show has, plus the episode table that
 	// records it. A TMDB failure degrades to "S01E01 only" with a loud problem
@@ -1298,21 +1174,11 @@ func (f *autoSourceFinder) FindSources(ctx context.Context, req lifecycle.Source
 		}
 	}
 
-	if wantCMS {
-		for _, site := range f.sites {
-			cfg := cmsConfigFromSite(site)
-			cfg.Timeout = f.timeout
-			cfg.Purpose = cms.PurposeBackground
-			client := cms.New(cfg).ShareRoundState(f.cache, f.gates)
-			items, err := client.Search(ctx, name)
-			if err != nil {
-				problems = append(problems, site.Key+": "+err.Error())
-				continue
-			}
-			for _, item := range items {
-				cmsHits = append(cmsHits, cmsSearchHit{site: site, item: item})
-			}
+	for i, probe := range f.searchCMS(ctx, name, season) {
+		if probe.err != nil {
+			problems = append(problems, f.sites[i].Key+": "+probe.err.Error())
 		}
+		cmsHits = append(cmsHits, probe.hits...)
 	}
 
 	// One locator per episode, scored against every site that really carries that
@@ -1320,64 +1186,6 @@ func (f *autoSourceFinder) FindSources(ctx context.Context, req lifecycle.Source
 	// is local scoring, so 16 episodes over 3 sites costs 3 CMS queries, not 48.
 	if len(cmsHits) > 0 {
 		result.Sources = append(result.Sources, f.cmsEpisodeSources(ctx, req, cmsHits, episodes, season, now, &notes, &problems)...)
-	}
-
-	// pan hits are pooled across sites and scored with
-	// selection.pan.yaml, exactly like `rk episode fetch --source pan`. Rank (not
-	// Pick) because a PanSou hit is a whole-show share: every acceptable link is
-	// worth keeping, best first.
-	type panHit struct {
-		site pan.Site
-		link pan.Result
-	}
-	panHits := make([]panHit, 0, len(f.panSites)*5)
-	// only the permitted landing channels are searched. PanSou is an
-	// external service: refusing to query it is part of "the default deployment
-	// only streams".
-	if wantPan {
-		for _, site := range f.panSites {
-			client := pan.New(pan.Config{Base: site.Base, Timeout: f.timeout, Types: site.CloudTypes()})
-			results, err := client.Search(ctx, name, 5)
-			if err != nil {
-				problems = append(problems, "pan:"+site.Key+": "+err.Error())
-				continue
-			}
-			for _, link := range results {
-				panHits = append(panHits, panHit{site: site, link: link})
-			}
-		}
-	}
-	if len(panHits) > 0 {
-		panCandidates := make([]selector.Candidate, 0, len(panHits))
-		for _, hit := range panHits {
-			panCandidates = append(panCandidates, pan.CandidateFor(hit.site.Key, hit.link))
-		}
-		rows, selErr := selector.Rank(panCandidates, selector.Query{Title: name, Year: year}, f.panSelection)
-		switch {
-		case selErr != nil:
-			// Loud, and kept in Detail: links came back but none passed the pan
-			// rules, which is a rule problem, not "nothing shared".
-			problems = append(problems, "pan: "+selErr.Error())
-		default:
-			for _, row := range rows {
-				hit := panHits[row.Index]
-				alive := f.panUsable[hit.site.Key]
-				checkedAt := now
-				result.Sources = append(result.Sources, lifecycle.SourceCandidate{
-					Kind:      "pan",
-					Locator:   hit.link.URL,
-					Alive:     &alive,
-					CheckedAt: &checkedAt,
-				})
-			}
-			if filtered := len(panHits) - len(rows); filtered > 0 {
-				notes = append(notes, fmt.Sprintf("filtered %d pan links (selection.pan.yaml)", filtered))
-			}
-			if len(rows) > 0 {
-				notes = append(notes, fmt.Sprintf("accepted %d pan links (best score %d: %s)",
-					len(rows), rows[0].Score, candidateReasonText(rows[0].Reasons)))
-			}
-		}
 	}
 
 	if len(result.Sources) == 0 {
@@ -1418,16 +1226,6 @@ func targetYearsOfEpisodes(episodes []tmdb.Episode) []int {
 	}
 	sort.Ints(years)
 	return years
-}
-
-// routeSkipReason explains, for a channel the routing decision refused, which
-// half of the policy did it: a landing channel needs download.auto + the right
-// download.kinds, a differently-kind channel needs to be in the rule's prefer.
-func routeSkipReason(route rules.RouteDecision, kind string) string {
-	if rules.IsDownloadKind(kind) && !route.Download {
-		return lifecycle.SkipPermission
-	}
-	return lifecycle.SkipPolicy
 }
 
 // routeSummaryText renders the decision in one greppable line. It is what a
@@ -1504,6 +1302,10 @@ func (f *autoSourceFinder) expectedEpisodes(ctx context.Context, title *registry
 		return fallback, false
 	}
 
+	return f.registerEpisodes(ctx, title, season, episodes, problems, notes), true
+}
+
+func (f *autoSourceFinder) registerEpisodes(ctx context.Context, title *registry.Title, season int, episodes []tmdb.Episode, problems, notes *[]string) []tmdb.Episode {
 	expected := episodes
 	if f.maxEpisodes > 0 && len(episodes) > f.maxEpisodes {
 		expected = episodes[:f.maxEpisodes]
@@ -1575,7 +1377,7 @@ func (f *autoSourceFinder) expectedEpisodes(ctx context.Context, title *registry
 		}
 
 		if f.backfill != nil {
-			return expected, true
+			return expected
 		}
 		refreshed := refreshEpisodeAirDates(ctx, f.episodeRows, title.TMDBID, season, episodes,
 			airDateRefreshOptions{Limit: airDateRefreshLimit, Apply: true})
@@ -1595,7 +1397,7 @@ func (f *autoSourceFinder) expectedEpisodes(ctx context.Context, title *registry
 			*problems = append(*problems, "update episode air dates: "+message)
 		}
 	}
-	return expected, true
+	return expected
 }
 
 // airDateRefreshLimit bounds how many episode rows one round fills with a
@@ -1752,6 +1554,12 @@ func (f *autoSourceFinder) cmsEpisodeSources(
 		TargetYears: targetYearsOfEpisodes(episodes),
 	}
 
+	if season > 1 && f.backfill != nil {
+		titles := play.SeasonSearchTitles(name, season)
+		if len(titles) > 0 {
+			query.Title, query.Aliases = titles[0], titles[1:]
+		}
+	}
 	numbers := make([]int, 0, len(episodes))
 	for _, episode := range episodes {
 		if episode.Number > 0 {
@@ -1764,6 +1572,9 @@ func (f *autoSourceFinder) cmsEpisodeSources(
 	// The TMDB count caps every site: a site claiming 40 episodes of a 16-episode
 	// show is advertising a different edit, not more episodes.
 	tmdbTotal := len(numbers)
+	if f.backfill != nil {
+		tmdbTotal = max(tmdbTotal, numbers[len(numbers)-1])
+	}
 
 	// §2.4: how many episodes each site entry really carries. Unverified counts
 	// degrade to the TMDB total with a loud warning instead of failing.
@@ -2000,15 +1811,17 @@ func minIntValue(a, b int) int {
 	return b
 }
 
-var errStrmPathsOccupied = errors.New("target occupied, no overwrite")
+var (
+	errStrmPathsOccupied = errors.New("target occupied, no overwrite")
+	errStrmPreflight     = errors.New("L0 preflight failed")
+	errStrmVerification  = errors.New("L1 stable URL verification failed")
+	errStrmValidation    = errors.New("L0/L1 validation failed")
+	errStrmRoot          = errors.New("media root unavailable")
+	errStrmPublish       = errors.New("write strm")
+	errStrmNoSource      = errors.New("no materializable source")
+)
 
 // autoMaterializer writes CMS sources into the media library as strm files.
-//
-// Only kind=cms is materializable today: a pan link needs the transfer step
-// (quark-auto-save, not deployed) and a torrent needs a finished download. Rather
-// than advancing those titles to Materialized without a file, it returns an
-// error, which the engine reports as a blocked step and the report counts as
-// failed.
 type autoMaterializer struct {
 	backfill  *backfillPlan
 	mediaRoot string
@@ -2251,7 +2064,7 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 	}
 	if cmsRows == 0 {
 		sort.Strings(skipped)
-		return result, fmt.Errorf("no materializable source (cms only; got %s): pan transfer is not implemented and bt needs a finished download",
+		return result, fmt.Errorf("%w (cms only; got %s)", errStrmNoSource,
 			firstNonEmptyString(strings.Join(skipped, ","), "none"))
 	}
 
@@ -2316,11 +2129,11 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 	// nothing marks it Failed), exactly like a failed source lookup.
 	if len(jobs) > 0 {
 		if name == "" || req.Title.TMDBID <= 0 {
-			return result, fmt.Errorf("L0 requires a TMDB ID and searchable title")
+			return result, fmt.Errorf("%w: L0 requires a TMDB ID and searchable title", errStrmPreflight)
 		}
 		if !m.serveURL.Valid {
 			result.Detail = "L0 validation failed, nothing written: " + m.serveURL.Reason
-			return result, fmt.Errorf("L0 preflight failed: %s", m.serveURL.rejection("auto"))
+			return result, fmt.Errorf("%w: %s", errStrmPreflight, m.serveURL.rejection("auto"))
 		}
 	}
 	var rejected []string
@@ -2337,6 +2150,7 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 				m.backfill.record(job.ref.Episode, "unverified", reason)
 			}
 			rejected = append(rejected, job.ref.String()+" "+reason)
+			result.Unverified = append(result.Unverified, job.ref)
 			m.markEpisodeUnverified(ctx, req.Title.TMDBID, job.ref)
 		}
 		jobs = kept
@@ -2348,7 +2162,7 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 		guard, err = libraryfile.NewRootGuard(m.mediaRoot)
 		allowNewRoot := !m.exclusiveCreate && !req.Exclusive && m.strmPolicy.ZeroModeRoot != m.mediaRoot && errors.Is(err, os.ErrNotExist)
 		if err != nil && !allowNewRoot {
-			return result, err
+			return result, fmt.Errorf("%w: %w", errStrmRoot, err)
 		}
 	}
 
@@ -2360,6 +2174,7 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 	if l1.rejected != nil {
 		for _, failure := range l1.rejected {
 			rejected = append(rejected, failure.ref.String()+" "+failure.reason)
+			result.Unverified = append(result.Unverified, failure.ref)
 			m.markEpisodeUnverified(ctx, req.Title.TMDBID, failure.ref)
 		}
 		jobs = l1.passed
@@ -2368,6 +2183,9 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 	// When every aggregate check fails, leave the batch unchanged and report the
 	// failure; no individual episode was verified as playable.
 	if l1.stableFailure != "" {
+		for _, job := range jobs {
+			result.Unverified = append(result.Unverified, job.ref)
+		}
 		// The episode rows keep their prior state (whatever it was — discovered,
 		// sourced, or an earlier round's unverified; the forward-only state
 		// machine never rewinds) even though every episode is now probed
@@ -2380,14 +2198,14 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 		// failed the write-time verification, no file written"). The title stays
 		// Sourced either way, so the next round retries.
 		result.Detail = "L1 playback verification failed, nothing written: " + l1.stableFailure
-		return result, fmt.Errorf("L1 stable URL verification failed: %s", l1.stableFailure)
+		return result, fmt.Errorf("%w: %s", errStrmVerification, l1.stableFailure)
 	}
 
 	if len(jobs) == 0 && len(rejected) > 0 {
 		sort.Strings(rejected)
 		reasons := summarizeRejections(rejected, 5)
 		result.Detail = fmt.Sprintf("L0/L1 validation failed, none of %d episodes written: %s", len(rejected), reasons)
-		return result, fmt.Errorf("L0/L1 validation failed, nothing written: %s", reasons)
+		return result, fmt.Errorf("%w, nothing written: %s", errStrmValidation, reasons)
 	}
 
 	sites := make(map[string]struct{})
@@ -2433,17 +2251,17 @@ func (m *autoMaterializer) Materialize(ctx context.Context, req lifecycle.Materi
 		content := m.strmContent(req.Title, job) + "\n"
 		if guard == nil {
 			if err := os.MkdirAll(m.mediaRoot, 0755); err != nil {
-				return result, err
+				return result, fmt.Errorf("%w: %w", errStrmRoot, err)
 			}
 			var err error
 			guard, err = libraryfile.NewRootGuard(m.mediaRoot)
 			if err != nil {
-				return result, err
+				return result, fmt.Errorf("%w: %w", errStrmRoot, err)
 			}
 		}
 		outcome, err := m.strmPolicy.Create(guard, path, content)
 		if err != nil {
-			return result, fmt.Errorf("write strm %q: %w", path, err)
+			return result, fmt.Errorf("%w %q: %w", errStrmPublish, path, err)
 		}
 		if !outcome.Created {
 			if m.backfill != nil {
@@ -2916,49 +2734,4 @@ func firstNonEmptyString(values ...string) string {
 		}
 	}
 	return ""
-}
-
-// newPanHandoffDownloader assembles the QAS share → mount handoff around the
-// existing copy downloader.
-//
-// It returns nil plus a warning when the block is absent or incomplete: a
-// half-configured transfer channel must not pretend to work, and the engine's
-// share-locator error names the missing adapter. The token is read from the
-// environment variable named by transfer.qas.token_env, never from YAML
-// (the same rule as bt[].apikey_env).
-func newPanHandoffDownloader(cfg config.QASTransferConfig, copy *pan.Downloader) (*pan.HandoffDownloader, []string) {
-	if !cfg.Configured() {
-		return nil, nil
-	}
-	if copy == nil {
-		return nil, []string{"transfer.qas requires a pan mount_root and media root"}
-	}
-	tokenEnv := strings.TrimSpace(cfg.TokenEnv)
-	if tokenEnv == "" {
-		tokenEnv = "QAS_TOKEN"
-	}
-	token := strings.TrimSpace(os.Getenv(tokenEnv))
-	if token == "" {
-		return nil, []string{fmt.Sprintf("transfer.qas disabled, environment variable %s is empty. "+
-			"Share links will fail with channel_unsupported", tokenEnv)}
-	}
-	client, err := pan.NewQAS(pan.QASConfig{
-		BaseURL: strings.TrimSpace(cfg.Base),
-		Token:   token,
-		Timeout: 30 * time.Second,
-	})
-	if err != nil {
-		return nil, []string{"invalid transfer.qas, transfers disabled: " + err.Error()}
-	}
-	handoff, err := pan.NewHandoff(pan.HandoffConfig{
-		Client:      client,
-		SaveRoot:    strings.TrimSpace(cfg.SaveRoot),
-		MountRoot:   copy.MountRoot,
-		MountSubdir: strings.TrimSpace(cfg.MountSubdir),
-		TaskPrefix:  strings.TrimSpace(cfg.TaskPrefix),
-	})
-	if err != nil {
-		return nil, []string{"invalid transfer.qas, transfers disabled: " + err.Error()}
-	}
-	return &pan.HandoffDownloader{Handoff: handoff, Copy: copy}, nil
 }

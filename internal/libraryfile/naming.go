@@ -10,30 +10,22 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 )
 
-type MediaExtProfile uint8
-
-const (
-	MediaExtPan MediaExtProfile = 1 << iota
-	MediaExtBT
-)
-
-var mediaExtensions = map[string]MediaExtProfile{
-	".mp4": MediaExtPan | MediaExtBT, ".m4v": MediaExtPan | MediaExtBT, ".mkv": MediaExtPan | MediaExtBT,
-	".avi": MediaExtPan | MediaExtBT, ".ts": MediaExtPan | MediaExtBT, ".wmv": MediaExtPan | MediaExtBT,
-	".flv": MediaExtPan | MediaExtBT, ".webm": MediaExtPan | MediaExtBT, ".mov": MediaExtPan | MediaExtBT,
-	".m2ts": MediaExtBT, ".rmvb": MediaExtBT, ".mpg": MediaExtBT, ".mpeg": MediaExtBT,
+var mediaExtensions = map[string]bool{
+	".mp4": true, ".m4v": true, ".mkv": true, ".avi": true, ".ts": true,
+	".wmv": true, ".flv": true, ".webm": true, ".mov": true, ".m2ts": true,
+	".rmvb": true, ".mpg": true, ".mpeg": true,
 }
 
-func IsVideoExt(name string, profile MediaExtProfile) bool {
-	return mediaExtensions[strings.ToLower(filepath.Ext(name))]&profile != 0
+func IsVideoExt(name string) bool {
+	return mediaExtensions[strings.ToLower(filepath.Ext(name))]
 }
 
-func NormalizeMediaExt(extension string, profile MediaExtProfile) (string, error) {
+func normalizeMediaExt(extension string) (string, error) {
 	ext := strings.ToLower(strings.TrimSpace(extension))
-	if mediaExtensions[ext]&profile == 0 {
+	if !mediaExtensions[ext] {
 		return "", fmt.Errorf("libraryfile: unsupported media extension %q", extension)
 	}
-	if profile == MediaExtBT && ext == ".m4v" {
+	if ext == ".m4v" {
 		return ".mp4", nil
 	}
 	return ext, nil
@@ -60,7 +52,7 @@ func MediaFileName(title string, season, episode int, quality, extension string)
 	if err != nil {
 		return "", err
 	}
-	ext, err := NormalizeMediaExt(extension, MediaExtBT)
+	ext, err := normalizeMediaExt(extension)
 	if err != nil {
 		return "", err
 	}

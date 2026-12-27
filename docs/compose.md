@@ -1,59 +1,26 @@
-# 用 Docker Compose 部署串流服务
+# 用 Docker Compose 安装 ReelKeeper
 
-在 NAS 上用 Docker Compose 启动 ReelKeeper。第一次先用一个空目录试播，确认电视能播放后再让它定时追剧。已有部署请先看[备份与升级](operations.md)。若要直接保存本地视频，先看 [BT 挂载要求](bt.md#配置挂载)。
+以下步骤适合**新安装**。已有作品、配置或下载任务时，先[核对原版本和备份](db-maintenance.md)。切换到空目录会让已有记录看起来像消失了。
 
-准备一个支持 `.strm` 的媒体服务器、TMDB API 密钥和一个有权使用的 CMS 视频源。把项目源码下载到 NAS 并解压。Compose 会用仓库里的 [Dockerfile](../Dockerfile) 构建镜像，首次需要联网。宿主机无需安装 Go。
+## 1. 启动一个容器
 
-## 1. 分开存放源码与配置
+在装有 Docker Engine 和 Compose 的 Linux 主机上，用有权运行 Docker 的普通用户进入解压后的项目目录。首次构建需要联网。宿主机无需安装 Go、FFmpeg 或 PanSou。
 
-在包含 [docker-compose.example.yaml](../docker-compose.example.yaml) 的源码目录中打开 Bash，运行以下命令。记下输出的**部署目录**。配置、密钥和登记库都保存在这里，以后重新打开终端也要先进入这里运行 `docker compose`。
-
-```bash
-src="$PWD"
-deploy=$(mktemp -d "$HOME/reelkeeper-compose.XXXXXXXX") || exit 1
-printf '部署目录 %s\n' "$deploy"
-mkdir "$deploy/config" "$deploy/data" || exit 1
-cp docker-compose.example.yaml "$deploy/compose.yaml" || exit 1
-for file in configs/*.example.yaml; do
-	name=${file##*/}
-	cp "$file" "$deploy/config/${name%.example.yaml}.yaml" || exit 1
-done
-cd "$deploy" || exit 1
-printf '源码目录 %s\n' "$src"
-id -u
-id -g
-```
-
-## 2. 修改服务配置
-
-编辑 `compose.yaml` 中的 `services.reelkeeper`。保留模板已有的环境变量和健康检查。
-
-1. 把 `build: .` 中的点换成上一步输出的源码绝对路径。构建会复制源码目录中的文件。确保其中没有个人配置、数据库或密钥。
-2. 将 `user` 改为上一步显示的用户 ID 和组 ID，例如 `"1000:1000"`。确认该账号能读写配置和媒体目录。
-3. 将 `/path/to/your/media` 换成宿主机媒体目录。保留容器路径 `/data/media`。登记库放在 `./config`，容器内路径为 `/config`。
-4. 首次启动时，在 `build` 同级添加以下字段，关闭定时写入。
-
-```yaml
-command: ["serve", "--addr", "0.0.0.0:7570", "--auto-interval", "0", "--download-interval", "0"]
-```
-
-在部署目录新建 `.env`，输入 `TMDB_API_KEY=`，在等号后填入自己的密钥。不要把这个文件放进源码仓库。端口 `7570` 只向可信网络开放。
-
-首次只追自己选的剧，在**刚复制的模板**中做以下调整。
-
-| 文件 | 怎么改 |
-| --- | --- |
-| `config/sources.yaml` | 按[串流配置](streaming.md#1-选定来源和目录)填写视频源、容器内路径和电视能访问的地址。把整个 `discover` 列表替换为 `discover: []`，避免开启定时任务后跟着示例榜单添加其他作品。 |
-| `config/rules.yaml` | 把整个 `routing` 列表替换为 `routing: []`，先用默认串流方式。保留下载和清理的关闭设置。 |
-| `config/corrections.yaml` | 把示例内容替换为 `corrections: []`，避免示例片名覆盖实际匹配结果。 |
-
-## 3. 检查并启动
+下面的命令会在当前目录创建 `compose.yaml`、`.env` 和 `data/`。如果已存在同名文件或目录，先核对原安装，避免混用。
 
 ```bash
-docker compose build reelkeeper &&
-	docker compose run --rm --no-deps reelkeeper rules validate &&
-	docker compose up -d reelkeeper
+(
+  set -euC
+  mkdir data
+  mkdir data/media data/incoming
+  mkdir -m 700 data/config
+  cat docker-compose.example.yaml > compose.yaml
+  printf 'RK_UID=%s\nRK_GID=%s\n' "$(id -u)" "$(id -g)" > .env
+  docker compose up -d --build reelkeeper
+)
 ```
+
+`.env` 只记录运行账号。使用 NAS 的图形管理器时，可以手动创建同样的目录，把[示例](../docker-compose.example.yaml)中的用户和组改成能写入这些目录的账号。在项目目录检查运行情况。
 
 ```bash
 docker compose ps
@@ -61,19 +28,60 @@ docker compose exec reelkeeper rk version
 curl -fsS http://127.0.0.1:7570/health
 ```
 
-看到 `ok` 表示服务已启动。接下来可以[匹配并登记第一部剧](../README.md#2-匹配并登记第一部剧)或[只试播第一集](streaming.md#2-匹配作品)。容器已在后台运行，关掉终端也能播放。
+播放端口 `7570` 只应对可信网络开放。`/health` 可达说明服务已启动。此时不需要播放源或下载器。首次配置前若提示尚无登记库，先完成面板设置，再查看 `rk status --json`。
+
+| 宿主机目录 | 面板填写的容器路径 | 谁需要访问 |
+| --- | --- | --- |
+| `data/media` | `/data/media` | ReelKeeper 写入，媒体服务器读取。只将这个目录加入片库 |
+| `data/incoming` | `/data/incoming` | 按下载器或网盘建子目录。交付者写入自己的子目录，ReelKeeper 读取 |
+| `data/config` | `/data/config` | 服务私有。包含配置、凭据、数据库、暂存文件和快照 |
+
+保留 `./data:/data` 这一次挂载。暂存和媒体目录需要在同一可建立硬链接的本地文件系统内，分开挂载同一磁盘也可能失败。下载器只需挂载自己的子目录。不要将整个 `data` 交给媒体服务器、下载器或 Agent。更新源码时保留这个数据目录和部署文件。
+
+## 2. 打开设置面板
+
+在部署目录执行下列命令。若已进入 NAS 的容器终端，只运行 `rk panel open`。需要交互终端，不能重定向输出或加 `--json`。
+
+```bash
+docker compose exec reelkeeper rk panel open
+```
+
+终端会显示网址和 8 位一次性码，有效期 5 分钟。在**同一台宿主机**打开显示的网址，输入配对码。不要把码交给 Agent、写进网址或贴到聊天里。重复打开会让原配对码和登录失效。
+
+### 从另一台设备访问
+
+`127.0.0.1` 总是指浏览器所在设备。用户坐在电脑前、服务运行在 NAS 上时，从下面选一种方式。
+
+- **已有 SSH 访问权限**时，可在电脑上临时运行 `ssh -N -L 127.0.0.1:7571:127.0.0.1:7571 user@nas.example`，换成自己的登录信息。保持窗口打开，浏览器访问 `http://127.0.0.1:7571`。完成后结束转发。
+- **已有 HTTPS 反向代理**时，让代理通过私有网络直连容器 `7571`，移除宿主的 `7571` 端口映射及 `RK_PANEL_HOST_GATEWAY`。保留 `RK_PANEL_ADDR: 0.0.0.0:7571`，设置 `RK_PANEL_ORIGIN: https://setup.example` 和 `RK_PANEL_TRUSTED_PROXY`，后者填写容器实际看到的单个代理 IP。代理保留公开 `Host`，覆盖 `X-Forwarded-Proto` 为 `https`，清除 `Forwarded`，清除 `X-Forwarded-Host` 或使其与公开主机及端口一致。代理不能开放给不受信任的访问者。
+- **直接使用 HTTPS**时，移除 `RK_PANEL_HOST_GATEWAY`，将 `7571` 仅映射到指定的局域网地址。将可信证书链和私钥只读挂入容器，在 `RK_PANEL_CERT`、`RK_PANEL_KEY` 填容器内路径。`RK_PANEL_ORIGIN` 填证书覆盖的实际地址，例如 `https://nas.example:7571`。不再设置受信代理。
+
+修改 Compose 后运行 `docker compose up -d reelkeeper`，再打开面板。地址要精确匹配协议、主机和端口，不能含子路径。遇到拒绝连接先查 `rk panel status`。默认的 `RK_PANEL_HOST_GATEWAY: docker` 只适用于宿主回环映射和可识别的私有 IPv4 网关。若网络模式不符，改用 HTTPS。使用较早的 Docker Engine 时请留意[官方关于 28.0.0 之前回环端口的提示](https://docs.docker.com/engine/network/port-publishing/)。
+
+## 3. 只填写需要的项目
+
+1. 选择「在线播放」「保存到本地」或两者都选。媒体目录使用 `/data/media`。
+2. 播放时填电视能访问的地址，例如 `http://nas.example:7570`，添加获准使用的 CMS 来源。在线匹配剧名再填 TMDB 密钥。保存时选[下载器或网盘](bt.md)。可以先只设置文件交接。
+3. 在「测试与应用」核对检查范围。只选在线播放时，面板不会联系下载器或检查验片工具。展开「作品识别」或「飞牛影视」可单独检查授权。点击「测试连接与环境」。检查写入能力时需勾选本次允许创建临时文件。核对「预览更改」，再点「确认并应用」。检查受阻的具体项目，已保存配置不代表外部服务已通过测试。
+4. 点「完成并关闭」。也可以在终端执行 `rk panel close`。仅关浏览器标签时，面板会在连续 15 分钟无请求后关闭。关停会撤销登录，未完成的绑定也会取消。重启后不会自动开放管理端口。
+
+```bash
+docker compose exec reelkeeper rk panel status
+docker compose exec reelkeeper rk agent status --json
+```
+
+即使 Docker 仍列出 `7571` 映射，关闭后也不能访问设置页。再次运行 `rk panel open` 即可修改。面板应用的配置会由服务重新加载。若提示重启或版本冲突，先重新读取状态。部署指定的字段需改启动参数或环境变量。
 
 ## 4. 开启自动追剧
 
-试播成功后，确认 `discover: []` 仍然保留。从 `compose.yaml` 删除第 2 步添加的整行 `command`，在部署目录执行以下命令。
+模板默认每 15 分钟检查已登记作品。按[第一集试播](streaming.md)登记作品。媒体服务器应监控媒体目录或定期扫描。无需自动发现新作品时，保持 `discover` 为空。
 
-```bash
-docker compose up -d reelkeeper
-docker compose logs --tail 50 reelkeeper
+只试一集或准备暂停定时任务时，先在 `compose.yaml` 的 `services.reelkeeper` 下设置与 `build` 同级的字段。
+
+```yaml
+command: ["serve", "--addr", "0.0.0.0:7570", "--auto-interval", "0", "--download-interval", "0"]
 ```
 
-日志出现 `auto timer on` 和 `discover=false`，说明服务会定时处理登记库中的作品。默认启动 15 分钟后跑第一轮，之后每 15 分钟一轮，分批检查已登记电视剧的第一季。找到符合规则的新集时，服务会新增播放链接。让媒体服务器监控这个目录或定期扫描，电视上才能看到新集。
+运行 `docker compose up -d reelkeeper` 生效。恢复时删除这行再运行同一命令。显式的零会覆盖面板设置，参见[定时任务](configuration.md#定时任务)。外部下载器已经接到的任务可能继续执行。`docker compose stop reelkeeper` 会停止整个服务，包括播放。
 
-想按榜单添加新作品，可以在 `discover` 中只保留需要的条目，见[来源模板](../configs/sources.example.yaml)。修改挂载的配置文件后运行 `docker compose restart reelkeeper` 重新加载。修改 `.env` 或 `compose.yaml` 后运行 `docker compose up -d reelkeeper`。
-
-只想暂停自动更新，可以恢复第 2 步的 `command` 后重新运行 `docker compose up -d reelkeeper`。执行 `docker compose stop reelkeeper` 会停掉整个服务，指向它的 `.strm` 也会暂停播放。
+后续可用[受限 Agent](agent.md)查询进度和提交已经授权的操作。运维请看[业务健康与快照](operations.md)。

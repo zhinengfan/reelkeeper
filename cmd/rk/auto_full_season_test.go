@@ -1172,13 +1172,10 @@ func TestFullSeasonSkipsTMDBLookupForMovies(t *testing.T) {
 	env.addSite(t, fakeCMSSite{key: "siteA", vodID: 7788, title: "某电影", remarks: "HD 1080P", episodes: 1})
 	env.writeSources(t)
 
-	finder, err := newAutoSourceFinder([]config.CMSSource{{
+	finder := newAutoSourceFinder([]config.CMSSource{{
 		Key: "siteA", Name: "站一", API: env.cms.URL + "/siteA/api.php/provide/vod/",
 		Referer: env.cms.URL + "/", Alive: true,
-	}}, nil, nil, nil, 5*time.Second, func(string, ...any) {})
-	if err != nil {
-		t.Fatalf("newAutoSourceFinder: %v", err)
-	}
+	}}, nil, 5*time.Second, func(string, ...any) {})
 	finder.season = 1
 	finder.episodeList = tmdb.New(tmdb.Config{APIKey: "test-key", BaseURL: env.tmdb.server.URL})
 

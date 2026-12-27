@@ -4,6 +4,8 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"io"
+	"os"
 	"path/filepath"
 	"regexp"
 	"strconv"
@@ -46,7 +48,7 @@ func resolveManualBTRuntime(global *globalOptions, opts *episodeFetchOptions) (*
 			return store.OpenReadOnly(path, "download_job", "local_save_exclusion")
 		}
 	}
-	st, err := openExistingRegistry(global, "episode fetch --source bt", open)
+	st, err := openExistingRegistry(global, "episode fetch", open)
 	if err != nil {
 		return nil, err
 	}
@@ -69,7 +71,7 @@ func resolveManualBTRuntime(global *globalOptions, opts *episodeFetchOptions) (*
 	if err != nil {
 		rt.shutdown()
 		if errors.Is(err, errNoBTSource) {
-			return nil, invalidArgument("episode fetch: manual BT requires a bt[] source")
+			return nil, invalidArgument("episode fetch: manual delivery requires a configured downloader or drive")
 		}
 		return nil, fmt.Errorf("episode fetch: %w", err)
 	}
@@ -85,18 +87,18 @@ var closedBTEpisodes = regexp.MustCompile(`^[0-9]+(-[0-9]+)?(,\s*[0-9]+(-[0-9]+)
 
 func validateManualBTOpts(opts *episodeFetchOptions) error {
 	if opts.tmdbID <= 0 && strings.TrimSpace(opts.title) == "" && len(opts.aliases) == 0 {
-		return invalidArgument("episode fetch: BT requires --tmdb-id or a unique registered --title/--year/--alias")
+		return invalidArgument("episode fetch: saving requires --tmdb-id or a unique registered --title/--year/--alias")
 	}
 	if mediaType := strings.ToLower(strings.TrimSpace(opts.mediaType)); mediaType != "" && mediaType != "tv" {
 		return invalidArgument("episode fetch: BT supports TV only, got --media-type %q", opts.mediaType)
 	}
 	if !opts.seasonSet || opts.season < 1 {
-		return invalidArgument("episode fetch: BT requires explicit --season N")
+		return invalidArgument("episode fetch: saving requires explicit --season N")
 	}
 	spec := strings.TrimSpace(opts.episodes)
 	if !strings.EqualFold(spec, "all") {
 		if !closedBTEpisodes.MatchString(spec) {
-			return invalidArgument("episode fetch: BT requires --episodes 12, 8-14, 8,12,14 or all")
+			return invalidArgument("episode fetch: saving requires --episodes 12, 8-14, 8,12,14 or all")
 		}
 		if _, err := parseEpisodeNumbers(spec, 999); err != nil {
 			return err
@@ -206,7 +208,24 @@ func runManualBTFetch(ctx context.Context, rt *manualBTRuntime, opts *episodeFet
 		return nil, err
 	}
 	spec := strings.TrimSpace(opts.episodes)
-	req := download.ManualRequest{TMDBID: tmdbID, Season: opts.season, All: strings.EqualFold(spec, "all"), Upgrade: opts.upgrade, DryRun: opts.dryRun}
+	source := opts.source
+	if source == "" {
+		source = rules.SourceKindBT
+	}
+	req := download.ManualRequest{Source: source, File: opts.handoffFile, DriveID: opts.handoffID, TMDBID: tmdbID, Season: opts.season, All: strings.EqualFold(spec, "all"), Upgrade: opts.upgrade, DryRun: opts.dryRun}
+	if opts.shareID != 0 {
+		req.ShareRef, err = rt.st.ShareRef(ctx, opts.shareID, tmdbID, opts.season)
+		if err != nil {
+			return nil, errors.New("episode fetch: private share unavailable or registered for another title or season")
+		}
+	}
+	if opts.torrentFile != "" {
+		req.Torrent, err = readTorrentFile(opts.torrentFile)
+		if err != nil {
+			return nil, err
+		}
+		req.AcceptUnknownSeeders = opts.acceptUnknownSeeders
+	}
 	if !req.All {
 		req.Episodes, err = parseEpisodeNumbers(spec, 999)
 		if err != nil {
@@ -224,11 +243,14 @@ func runManualBTFetch(ctx context.Context, rt *manualBTRuntime, opts *episodeFet
 		display = *title.NameEN
 	}
 	result := &btFetchResult{
-		Source: "bt", Site: rt.wiring.InstanceID, Title: display, TMDBID: tmdbID,
+		Source: source, Site: rt.wiring.InstanceID, Title: display, TMDBID: tmdbID,
 		Season: opts.season, Authorization: "manual", DryRun: opts.dryRun,
 		MediaRoot: strings.TrimSpace(opts.mediaRoot), SavePath: rt.wiring.SavePath,
 	}
 
+	if source == rules.SourceKindPan || opts.handoffID != "" {
+		result.Site, result.SavePath = opts.handoffID, ""
+	}
 	batch, err := rt.runner.PlanEpisodes(ctx, time.Now(), req)
 	if len(batch.Plans) == 0 {
 		return result, err
@@ -236,6 +258,7 @@ func runManualBTFetch(ctx context.Context, rt *manualBTRuntime, opts *episodeFet
 	result.TargetQuality = batch.Plans[0].TargetQuality
 	result.AliasSources = batch.Plans[0].AliasSources
 	result.Candidates = batch.Candidates
+	result.Files = batch.Files
 	result.Queries = batch.Queries
 	result.Partial = batch.Partial
 	result.Warnings = batch.Warnings
@@ -351,6 +374,10 @@ func (rt *manualBTRuntime) refreshEvidence(ctx context.Context, result *btFetchR
 			Generation: attempt.Generation, SubmissionState: attempt.SubmissionState,
 			SubmitCount: attempt.SubmitCount,
 		}
+		if attempt.IsDelivery() {
+			result.Attempts = append(result.Attempts, item)
+			continue
+		}
 		if attempt.ExternalID != nil {
 			item.ExternalID = *attempt.ExternalID
 		}
@@ -404,4 +431,25 @@ func (rt *manualBTRuntime) refreshEvidence(ctx context.Context, result *btFetchR
 		result.Artifacts = append(result.Artifacts, item)
 		result.Dir = filepath.Dir(*artifact.Path)
 	}
+}
+
+func readTorrentFile(path string) ([]byte, error) {
+	info, err := os.Lstat(path)
+	if err != nil || !info.Mode().IsRegular() || !strings.EqualFold(filepath.Ext(path), ".torrent") || info.Size() > download.MaxTorrentBytes {
+		return nil, invalidArgument("episode fetch: use a regular .torrent file up to 16 MiB; a magnet has no verified file list")
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, errors.New("episode fetch: cannot open the torrent")
+	}
+	defer f.Close()
+	current, err := f.Stat()
+	if err != nil || !os.SameFile(info, current) {
+		return nil, errors.New("episode fetch: torrent changed while opening")
+	}
+	body, err := io.ReadAll(io.LimitReader(f, download.MaxTorrentBytes+1))
+	if err != nil || len(body) == 0 || len(body) > download.MaxTorrentBytes {
+		return nil, errors.New("episode fetch: invalid torrent size or contents")
+	}
+	return body, nil
 }

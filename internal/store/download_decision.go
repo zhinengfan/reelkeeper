@@ -83,9 +83,16 @@ WHERE e.topic GLOB 'download.decision.*' AND e.topic = ? AND e.id < ? ORDER BY e
 // remote identifiers, rollback reason and error details never leave SQLite.
 type DownloadJobStatus struct {
 	ID              int64                   `json:"id"`
+	Version         int64                   `json:"-"`
+	AttemptID       int64                   `json:"-"` // A search can advance attempt_no without creating an attempt.
 	State           string                  `json:"state"`
 	Authorization   string                  `json:"authorization"`
 	TargetQuality   string                  `json:"target_quality"`
+	MinQuality      string                  `json:"min_quality"`
+	QualityUpgrade  string                  `json:"quality_upgrade"`
+	MinWidth        int                     `json:"min_width,omitempty"`
+	MinHeight       int                     `json:"min_height,omitempty"`
+	LegacyQuality   bool                    `json:"legacy_quality,omitempty"`
 	WaitReason      string                  `json:"wait_reason,omitempty"`
 	NextAttemptAt   *int64                  `json:"next_attempt_at,omitempty"`
 	ErrorClass      string                  `json:"error_class,omitempty"`
@@ -101,15 +108,19 @@ type DownloadAttemptStatus struct {
 	FileError       string `json:"file_error,omitempty"`
 	FileIndex       *int   `json:"file_index,omitempty"`
 	MeasuredQuality string `json:"measured_quality,omitempty"`
+	MeasuredWidth   int    `json:"measured_width,omitempty"`
+	MeasuredHeight  int    `json:"measured_height,omitempty"`
 	ID              int64  `json:"id"`
 	SubmissionState string `json:"submission_state"`
 	FailureClass    string `json:"failure_class,omitempty"`
 }
 
 type DownloadIngestStatus struct {
-	ID        int64  `json:"id"`
-	AttemptID int64  `json:"attempt_id"`
-	State     string `json:"state"`
+	ScanNotified bool   `json:"scan_notified,omitempty"`
+	ScanState    string `json:"scan_state,omitempty"`
+	ID           int64  `json:"id"`
+	AttemptID    int64  `json:"attempt_id"`
+	State        string `json:"state"`
 }
 
 func (s *Store) DownloadDecisionContext(ctx context.Context, tmdbID int64, season, episode int) (favorite *bool, registered bool, err error) {
@@ -121,8 +132,10 @@ func (s *Store) DownloadDecisionContext(ctx context.Context, tmdbID int64, seaso
 // DownloadDecisionJobs returns active jobs first, then newest history.
 func (s *Store) DownloadDecisionJobs(ctx context.Context, tmdbID int64, season, episode int) ([]DownloadJobStatus, int, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, state, authorization, target_quality, COALESCE(wait_reason, ''),
-       next_attempt_at, COALESCE(error_class, ''), count(*) OVER ()
+SELECT id, version, COALESCE((SELECT a.id FROM download_attempt a
+       WHERE a.job_id = download_job.id AND a.generation = download_job.attempt_no), 0),
+       state, authorization, target_quality, COALESCE(wait_reason, ''),
+       next_attempt_at, COALESCE(error_class, ''), `+s.jobQualityColumns()+`, count(*) OVER ()
 FROM download_job WHERE media_type = 'tv' AND tmdb_id = ? AND season = ? AND episode = ?
 ORDER BY state IN ('completed', 'failed', 'canceled'), id DESC LIMIT 10`, tmdbID, season, episode)
 	if err != nil {
@@ -133,8 +146,10 @@ ORDER BY state IN ('completed', 'failed', 'canceled'), id DESC LIMIT 10`, tmdbID
 	var count int
 	for rows.Next() {
 		j := DownloadJobStatus{Attempts: []DownloadAttemptStatus{}, Ingests: []DownloadIngestStatus{}}
-		if err := rows.Scan(&j.ID, &j.State, &j.Authorization, &j.TargetQuality, &j.WaitReason,
-			&j.NextAttemptAt, &j.ErrorClass, &count); err != nil {
+		var revision string
+		if err := rows.Scan(&j.ID, &j.Version, &j.AttemptID, &j.State, &j.Authorization, &j.TargetQuality, &j.WaitReason,
+			&j.NextAttemptAt, &j.ErrorClass, &j.MinQuality, &j.QualityUpgrade, &revision,
+			&j.MinWidth, &j.MinHeight, &j.LegacyQuality, &count); err != nil {
 			return nil, 0, err
 		}
 		jobs = append(jobs, j)
@@ -157,7 +172,7 @@ ORDER BY state IN ('completed', 'failed', 'canceled'), id DESC LIMIT 10`, tmdbID
 func (s *Store) downloadDecisionAttempts(ctx context.Context, j *DownloadJobStatus) error {
 	rows, err := s.db.QueryContext(ctx, `
 SELECT a.id, a.submission_state, COALESCE(a.failure_class, ''), COALESCE(t.selection_state,''),
- COALESCE(e.state,''), COALESCE(e.error_class,''), e.source_file_index, COALESCE(e.measured_quality,''), count(*) OVER ()
+ COALESCE(e.state,''), COALESCE(e.error_class,''), e.source_file_index, COALESCE(e.measured_quality,''), `+s.measuredDimensions()+`, count(*) OVER ()
 FROM download_attempt a JOIN download_job j ON j.id=a.job_id
 LEFT JOIN download_attempt_episode e ON e.attempt_id=a.id AND e.season=j.season AND e.episode=j.episode
 LEFT JOIN download_torrent t ON t.downloader_kind=a.downloader_kind AND t.downloader_instance_id=a.downloader_instance_id AND t.infohash=a.external_id
@@ -169,7 +184,7 @@ WHERE a.job_id = ? ORDER BY a.generation DESC LIMIT 10`, j.ID)
 	var count int
 	for rows.Next() {
 		var a DownloadAttemptStatus
-		if err := rows.Scan(&a.ID, &a.SubmissionState, &a.FailureClass, &a.SelectionState, &a.FileState, &a.FileError, &a.FileIndex, &a.MeasuredQuality, &count); err != nil {
+		if err := rows.Scan(&a.ID, &a.SubmissionState, &a.FailureClass, &a.SelectionState, &a.FileState, &a.FileError, &a.FileIndex, &a.MeasuredQuality, &a.MeasuredWidth, &a.MeasuredHeight, &count); err != nil {
 			return err
 		}
 		j.Attempts = append(j.Attempts, a)
@@ -180,8 +195,11 @@ WHERE a.job_id = ? ORDER BY a.generation DESC LIMIT 10`, j.ID)
 
 func (s *Store) downloadDecisionIngests(ctx context.Context, j *DownloadJobStatus, tmdbID int64, season, episode int) error {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT i.id, i.attempt_id, i.state, count(*) OVER ()
+SELECT i.id, i.attempt_id, i.state, i.scan_notified_at IS NOT NULL,
+ CASE WHEN i.state != 'committed' OR f.id IS NULL THEN ''
+      WHEN f.scanned = 1 THEN 'confirmed' ELSE 'awaiting_confirmation' END, count(*) OVER ()
 FROM library_ingest i JOIN download_attempt a ON a.id = i.attempt_id
+LEFT JOIN artifact f ON f.path = i.final_path AND f.task_id = a.job_id
 WHERE a.job_id = ? AND i.media_type = 'tv' AND i.tmdb_id = ? AND i.season = ? AND i.episode = ?
 ORDER BY i.id DESC LIMIT 10`, j.ID, tmdbID, season, episode)
 	if err != nil {
@@ -191,7 +209,7 @@ ORDER BY i.id DESC LIMIT 10`, j.ID, tmdbID, season, episode)
 	var count int
 	for rows.Next() {
 		var i DownloadIngestStatus
-		if err := rows.Scan(&i.ID, &i.AttemptID, &i.State, &count); err != nil {
+		if err := rows.Scan(&i.ID, &i.AttemptID, &i.State, &i.ScanNotified, &i.ScanState, &count); err != nil {
 			return err
 		}
 		j.Ingests = append(j.Ingests, i)

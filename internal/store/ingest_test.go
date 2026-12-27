@@ -85,13 +85,11 @@ func TestPrepareIngestPersistsEvidenceBeforePublish(t *testing.T) {
 	}
 }
 
-// TestIngestPublishFlow: prepared → published → committed records
-// committed_version, and the terminal row leaves the active set.
-func TestIngestPublishFlow(t *testing.T) {
+func TestPublishedIngestRequiresRegistrationEvidence(t *testing.T) {
 	s, ctx := newStore(t)
 	_, ingest := ingestFixture(t, s, ctx, 8802)
 
-	if _, err := s.CommitIngest(ctx, ingest.ID, ingest.Version); !errors.Is(err, store.ErrInvalidTransition) {
+	if _, err := s.CommitDownloadIngest(ctx, ingest.ID, ingest.Version); !errors.Is(err, store.ErrInvalidTransition) {
 		t.Fatalf("prepared → committed = %v, want ErrInvalidTransition", err)
 	}
 
@@ -104,9 +102,23 @@ func TestIngestPublishFlow(t *testing.T) {
 			published.State, published.Version, ingest.Version+1)
 	}
 
-	committed, err := s.CommitIngest(ctx, published.ID, published.Version)
-	if err != nil {
-		t.Fatalf("CommitIngest: %v", err)
+	for _, next := range []registry.IngestState{registry.IngestRollingBack, registry.IngestRolledBack, registry.IngestCommitted} {
+		if _, err := s.TransitionIngest(ctx, published.ID, published.Version, next, "test"); !errors.Is(err, store.ErrInvalidTransition) {
+			t.Fatalf("direct transition to %s: %v", next, err)
+		}
+	}
+	if _, err := s.CommitDownloadIngest(ctx, published.ID, published.Version); !errors.Is(err, store.ErrInvalidTransition) {
+		t.Fatalf("registration without ledger evidence: %v", err)
+	}
+}
+
+func assertCommittedIngest(t *testing.T, s *store.Store, ctx context.Context, committed registry.LibraryIngest) {
+	t.Helper()
+	if !committed.State.Terminal() {
+		t.Fatal("committed not terminal")
+	}
+	if _, err := s.RollbackIngest(ctx, committed.ID, committed.Version, "local file missing"); !errors.Is(err, store.ErrInvalidTransition) {
+		t.Fatalf("rolled back a committed file: %v", err)
 	}
 	if committed.State != registry.IngestCommitted || committed.CommittedVersion == nil ||
 		*committed.CommittedVersion != committed.Version {
@@ -116,14 +128,14 @@ func TestIngestPublishFlow(t *testing.T) {
 		t.Fatalf("committed row has no finished_at")
 	}
 
-	active, err := s.ListIngests(ctx, store.IngestFilter{AttemptID: ingest.AttemptID, ActiveOnly: true})
+	active, err := s.ListIngests(ctx, store.IngestFilter{AttemptID: committed.AttemptID, ActiveOnly: true})
 	if err != nil {
 		t.Fatalf("ListIngests(ActiveOnly): %v", err)
 	}
 	if len(active) != 0 {
 		t.Fatalf("active ingests = %d rows, want 0 after commit", len(active))
 	}
-	all, err := s.ListIngests(ctx, store.IngestFilter{AttemptID: ingest.AttemptID})
+	all, err := s.ListIngests(ctx, store.IngestFilter{AttemptID: committed.AttemptID})
 	if err != nil {
 		t.Fatalf("ListIngests: %v", err)
 	}
@@ -138,7 +150,7 @@ func TestIngestVersionConflict(t *testing.T) {
 	s, ctx := newStore(t)
 	_, ingest := ingestFixture(t, s, ctx, 8803)
 
-	if _, err := s.CommitIngest(ctx, ingest.ID, ingest.Version+9); !errors.Is(err, store.ErrVersionConflict) {
+	if _, err := s.CommitDownloadIngest(ctx, ingest.ID, ingest.Version+9); !errors.Is(err, store.ErrVersionConflict) {
 		t.Fatalf("stale version = %v, want ErrVersionConflict", err)
 	}
 	after, err := s.GetIngest(ctx, ingest.ID)
@@ -153,11 +165,11 @@ func TestIngestVersionConflict(t *testing.T) {
 	if err != nil {
 		t.Fatalf("TransitionIngest(published): %v", err)
 	}
-	if _, err := s.CommitIngest(ctx, ingest.ID, ingest.Version); !errors.Is(err, store.ErrVersionConflict) {
+	if _, err := s.CommitDownloadIngest(ctx, ingest.ID, ingest.Version); !errors.Is(err, store.ErrVersionConflict) {
 		t.Fatalf("commit with the pre-published version = %v, want ErrVersionConflict", err)
 	}
-	if _, err := s.CommitIngest(ctx, published.ID, published.Version); err != nil {
-		t.Fatalf("CommitIngest: %v", err)
+	if got, err := s.GetIngest(ctx, published.ID); err != nil || got.Version != published.Version || got.State != registry.IngestPublished {
+		t.Fatalf("stale commit altered the publication: %+v %v", got, err)
 	}
 }
 
@@ -190,7 +202,7 @@ func TestIngestRollbackRequiresReasonAndTerminal(t *testing.T) {
 	if !rolled.State.Terminal() || rolled.FinishedAt == nil {
 		t.Fatalf("rolled row = %+v, want terminal with finished_at", rolled)
 	}
-	if _, err := s.CommitIngest(ctx, rolled.ID, rolled.Version); !errors.Is(err, store.ErrInvalidTransition) {
+	if _, err := s.CommitDownloadIngest(ctx, rolled.ID, rolled.Version); !errors.Is(err, store.ErrInvalidTransition) {
 		t.Fatalf("transition out of rolled_back = %v, want ErrInvalidTransition", err)
 	}
 
@@ -213,30 +225,6 @@ func TestIngestRollbackRequiresReasonAndTerminal(t *testing.T) {
 
 // TestIngestRejectsIncompleteEvidence: the prepared row is the crash-recovery
 // contract, so a row without staging fingerprint or final path must not exist.
-func TestIngestRollbackRetainsCommittedVersion(t *testing.T) {
-	s, ctx := newStore(t)
-	_, ingest := ingestFixture(t, s, ctx, 8806)
-	published, err := s.TransitionIngest(ctx, ingest.ID, ingest.Version, registry.IngestPublished, "")
-	if err != nil {
-		t.Fatalf("TransitionIngest(published): %v", err)
-	}
-	committed, err := s.CommitIngest(ctx, published.ID, published.Version)
-	if err != nil {
-		t.Fatalf("CommitIngest: %v", err)
-	}
-	rolling, err := s.RollbackIngest(ctx, committed.ID, committed.Version, "local file missing")
-	if err != nil {
-		t.Fatalf("RollbackIngest: %v", err)
-	}
-	wantCommittedVersion := int64(0)
-	if committed.CommittedVersion != nil {
-		wantCommittedVersion = *committed.CommittedVersion
-	}
-	if rolling.CommittedVersion == nil || *rolling.CommittedVersion != wantCommittedVersion {
-		t.Fatalf("rollback lost committed_version: got %v, want %d", rolling.CommittedVersion, wantCommittedVersion)
-	}
-}
-
 func TestIngestRejectsIncompleteEvidence(t *testing.T) {
 	s, ctx := newStore(t)
 	job, err := s.CreateJob(ctx, tvJob(8805, 1, 1, "1080p"))

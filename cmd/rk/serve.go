@@ -13,18 +13,18 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 
 	"github.com/spf13/cobra"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
-	"github.com/zhinengfan/reelkeeper/internal/fntv"
 	"github.com/zhinengfan/reelkeeper/internal/lifecycle"
-	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/pipeline"
 	"github.com/zhinengfan/reelkeeper/internal/play"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
 	selector "github.com/zhinengfan/reelkeeper/internal/select"
 	"github.com/zhinengfan/reelkeeper/internal/source/cms"
 	"github.com/zhinengfan/reelkeeper/internal/store"
@@ -36,12 +36,15 @@ const defaultDataDir = "/var/lib/reelkeeper"
 
 // serveOptions holds the flags of "rk serve".
 type serveOptions struct {
+	panel   panelFlags
 	addr    string
 	sources string
 
 	// autoInterval is the `rk auto` timer cadence. 0 disables the
 	// timer entirely, which keeps the previous "HTTP only" behaviour.
-	autoInterval time.Duration
+	autoInterval     time.Duration
+	autoExplicit     bool
+	downloadExplicit bool
 	// autoServeURL is the address written into strm by the auto timer. It must be
 	// reachable from the player (the TV), NOT 127.0.0.1 — the default is only
 	// correct when the player runs on the same host as rk.
@@ -56,8 +59,6 @@ type serveOptions struct {
 	// downloadInterval is the separate download-executor cadence. 0 (default)
 	// starts no goroutine, opens no BT clients and creates no jobs.
 	downloadInterval time.Duration
-	// downloadSavePath / downloadCategory override bt[].downloader values when
-	// an operator must point the executor at a different qB label/directory.
 	downloadSavePath string
 	downloadCategory string
 }
@@ -69,10 +70,19 @@ func newServeCmd(global *globalOptions) *cobra.Command {
 		Short: "Serve playback and schedule automatic and download rounds",
 		Long:  "Serve /health, /hls and /seg.ts over HTTP. Playback by TMDB ID requires registry.db or /hls returns 503.\nUse --auto-interval and --download-interval to schedule background work.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
-			return runServe(cmd.Context(), global, opts)
+			opts.autoExplicit = cmd.Flags().Changed("auto-interval")
+			opts.downloadExplicit = cmd.Flags().Changed("download-interval")
+			if opts.autoInterval < 0 || opts.downloadInterval < 0 {
+				return invalidArgument("serve intervals cannot be negative")
+			}
+			if err := runServe(cmd.Context(), global, opts); err != nil {
+				return dbError(cmd, global, err)
+			}
+			return nil
 		},
 	}
 
+	opts.panel.bind(cmd)
 	cmd.Flags().StringVar(&opts.addr, "addr", ":7570", "HTTP listen address")
 	cmd.Flags().StringVar(&opts.sources, "sources", "",
 		sourcesHelp)
@@ -84,19 +94,135 @@ func newServeCmd(global *globalOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.autoMediaRoot, "media-root", "",
 		"Absolute local media root for automatic writes (defaults to fntv.media_root)")
 	cmd.Flags().DurationVar(&opts.downloadInterval, "download-interval", 0,
-		"Time between download rounds (0 disables). Recover first. Continuous saving also requires auto rounds")
+		"Override the saved execution interval (explicit 0 disables downloads)")
 	cmd.Flags().StringVar(&opts.downloadSavePath, "download-save-path", "",
-		"Override bt[].downloader.save_path with an absolute path visible to qBittorrent")
+		"Override the shared absolute download directory for all BT downloaders")
 	cmd.Flags().StringVar(&opts.downloadCategory, "download-category", "",
-		"Override bt[].downloader.category for reconciliation")
+		"Override the category used by all BT downloaders")
 	return cmd
 }
 
-// runServe starts the HTTP server and blocks until a signal arrives.
 func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) error {
-	sites, siteList, playbackRules, err := loadPlaybackSetup(global, opts)
+	dir := resolveDataDir(global)
+	if err := store.CheckStartup(ctx, dir); err != nil {
+		return err
+	}
+	if err := os.MkdirAll(dir, 0700); err != nil {
+		return fmt.Errorf("serve: create configuration directory: %w", err)
+	}
+	if err := rules.RecoverDocuments(ctx, dir); err != nil {
+		return fmt.Errorf("serve: recover configuration: %w", err)
+	}
+	// Resolve titles lazily within each playback request budget.
+	playbackStore := newPlaybackRegistry(filepath.Join(dir, "registry.db"))
+	defer playbackStore.Close()
+
+	// Playback failures use the same event stream + webhook subscribers as the
+	// lifecycle. The sink opens the registry lazily, so `--auto-interval 0`
+	// playback keeps working without one; endpoint observations are persisted
+	// from a bounded background queue (see playback_events.go).
+	playEvents := newPlaybackEvents(playbackStore, playbackHooksPath(dir), log.Default())
+	defer playEvents.Close()
+	if playEvents.WebhookSubscribers() > 0 {
+		log.Printf("rk serve: loaded %d webhook subscriptions for play.failed and source.endpoint",
+			playEvents.WebhookSubscribers())
+	}
+	// The observer only enqueues (see playback_events.go); stop it before the
+	// sink drains so no new observation races the queue close.
+	stopHealthObserver := playEvents.StartHealthObserver()
+	defer stopHealthObserver()
+
+	saves := newSaveController(global, opts)
+	rt := &serveRuntime{saves: saves, store: playbackStore, events: playEvents}
+	if current, err := rules.ReadSnapshot(dir); err == nil {
+		rt.initialRevision = current.Revision()
+	}
+	initial, err := rt.prepare()
 	if err != nil {
 		return err
+	}
+	rt.initial = initial
+	rt.active.Store(initial)
+	saves.runtime = rt
+
+	shutdownCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
+	downloadDone := saves.start(shutdownCtx)
+	snapshotDone := startSnapshotLoop(shutdownCtx, dir)
+	defer func() {
+		stop()
+		waitDownloadLoop(downloadDone, 5*time.Second)
+		waitAutoLoop(snapshotDone, 5*time.Second)
+	}()
+	service, err := startPanel(saves)
+	if err != nil {
+		log.Printf("rk serve: local setup and agent control unavailable: %v", err)
+	} else {
+		defer service.Close()
+	}
+	httpServer := &http.Server{
+		Addr:              opts.addr,
+		Handler:           rt,
+		ReadHeaderTimeout: 10 * time.Second,
+	}
+
+	errCh := make(chan error, 1)
+	go func() {
+		log.Printf("rk serve: listening on %s (%d CMS sites)", opts.addr, initial.sites)
+		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
+			errCh <- err
+			return
+		}
+		errCh <- nil
+	}()
+
+	select {
+	case err := <-errCh:
+		if err != nil {
+			return fmt.Errorf("serve on %s: %w", opts.addr, err)
+		}
+		return nil
+	case <-shutdownCtx.Done():
+		timeoutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
+		defer cancel()
+		if err := httpServer.Shutdown(timeoutCtx); err != nil {
+			return fmt.Errorf("shutdown server: %w", err)
+		}
+		<-errCh
+		return nil
+	}
+}
+
+type serveGeneration struct {
+	handler  http.Handler
+	stack    *autoStack
+	sites    int
+	discover bool
+}
+
+type serveRuntime struct {
+	saves           *saveController
+	store           *playbackRegistry
+	events          *playbackEvents
+	initial         *serveGeneration
+	initialRevision string
+	active          atomic.Pointer[serveGeneration]
+}
+
+func (rt *serveRuntime) ServeHTTP(w http.ResponseWriter, req *http.Request) {
+	rt.active.Load().handler.ServeHTTP(w, req)
+}
+
+func (rt *serveRuntime) prepare() (*serveGeneration, error) {
+	saves := rt.saves
+	global, opts := saves.global, saves.opts
+	newInstall := false
+	sites, siteList, playbackRules, err := loadPlaybackSetup(global, opts)
+	if err != nil {
+		if !missingInitialSources(global, opts) {
+			return nil, err
+		}
+		newInstall = true
+		playbackRules = config.PlaybackRules{}.WithDefaults()
 	}
 	serveURL := resolveServeURL(opts.autoServeURL, playbackRules)
 	if serveURL.Source == "--serve-url" {
@@ -116,36 +242,17 @@ func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) er
 		selectionRules = nil
 	}
 
-	// Resolve titles lazily within each playback request budget.
-	playbackStore := newPlaybackRegistry(filepath.Join(resolveDataDir(global), "registry.db"))
-	defer playbackStore.Close()
-
-	// Playback failures use the same event stream + webhook subscribers as the
-	// lifecycle. The sink opens the registry lazily, so `--auto-interval 0`
-	// playback keeps working without one; endpoint observations are persisted
-	// from a bounded background queue (see playback_events.go).
-	playEvents := newPlaybackEvents(playbackStore, playbackHooksPath(resolveDataDir(global)), log.Default())
-	defer playEvents.Close()
-	if playEvents.WebhookSubscribers() > 0 {
-		log.Printf("rk serve: loaded %d webhook subscriptions for play.failed and source.endpoint",
-			playEvents.WebhookSubscribers())
-	}
-	// The observer only enqueues (see playback_events.go); stop it before the
-	// sink drains so no new observation races the queue close.
-	stopHealthObserver := playEvents.StartHealthObserver()
-	defer stopHealthObserver()
-
 	playServer := play.NewServer(func(site string) (cms.Config, bool) {
 		cfg, ok := sites[site]
 		return cfg, ok
 	})
 	playServer.Sites = siteList
-	playServer.LookupTitle = playbackStore.LookupTitle
+	playServer.LookupTitle = rt.store.LookupTitle
 	// The stable entry's persisted broadcast date (registry read only).
-	playServer.EpisodeAirDate = playbackStore.EpisodeAirDate
+	playServer.EpisodeAirDate = rt.store.EpisodeAirDate
 	// One bounded async sink for play.failed on both entries (SQLite event
 	// plus webhook), so a request never waits on a slow registry/webhook write.
-	playServer.Events = playEvents
+	playServer.Events = rt.events
 	playServer.Selection = selectionRules
 	playServer.SelectionError = selectionErr
 	playServer.Playback = playbackRules
@@ -154,31 +261,11 @@ func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) er
 		playbackRules.MaxCandidates, playbackRules.SampleBytes/1024,
 		playbackRules.EffectiveCacheTTL(), playbackRules.EffectiveFailureTTL())
 
-	shutdownCtx, stop := signal.NotifyContext(ctx, os.Interrupt, syscall.SIGTERM)
-	defer stop()
-
-	// The automation timer. --auto-interval 0 starts nothing at
-	// all: no timer, no registry handle, no event bus — the previous HTTP-only
-	// behaviour, unchanged.
-	var (
-		stack    *autoStack
-		loopDone <-chan struct{}
-		// autoDegraded is non-empty when the timer could not start because
-		// registry.db cannot be opened. Playback keeps working in that state
-		// — /hls and /seg.ts read sources.yaml + CMS and never touch
-		// the registry, so taking them down would turn a queue problem into a
-		// black TV screen.
-		autoDegraded string
-	)
-	if opts.autoInterval > 0 || opts.downloadInterval > 0 {
-		// L0: a loopback --serve-url makes every strm the timer writes a
-		// dead reference on the TV, so the materializer refuses to write at all.
-		// Say so once at start-up instead of leaving the operator with a silent
-		// "failed=N" every 15 minutes.
-		if opts.autoInterval > 0 {
-			if rejection := serveURL.rejection("serve"); rejection != "" {
-				log.Printf("warn: %s. Auto rounds cannot write episodes.", rejection)
-			}
+	var stack *autoStack
+	var autoDegraded string
+	if opts.autoInterval > 0 && !newInstall {
+		if rejection := serveURL.rejection("serve"); rejection != "" {
+			log.Printf("warn: %s. Auto rounds cannot write episodes.", rejection)
 		}
 		stack, err = newAutoStack(global, autoBuildOptions{
 			sourcesPath:      opts.sources,
@@ -187,13 +274,11 @@ func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) er
 			// The timer runs the same favorites-first catch-up as `rk auto`,
 			// with the shared default budget (no separate flag to keep the timer
 			// and the CLI on one number).
-			maintainLimit:    defaultMaintainLimit,
-			download:         opts.downloadInterval > 0,
-			downloadSavePath: opts.downloadSavePath,
-			downloadCategory: opts.downloadCategory,
-			timeout:          autoSourceTimeout,
-			warnf:            func(format string, args ...any) { log.Printf("warn: "+format, args...) },
-			infof:            func(format string, args ...any) { log.Printf("rk serve: "+format, args...) },
+			maintainLimit: defaultMaintainLimit,
+			reports:       &saves.reports,
+			timeout:       autoSourceTimeout,
+			warnf:         func(format string, args ...any) { log.Printf("warn: "+format, args...) },
+			infof:         func(format string, args ...any) { log.Printf("rk serve: "+format, args...) },
 		})
 		if err != nil {
 			// Distinguish "the registry itself is unusable" (degrade) from every
@@ -207,43 +292,26 @@ func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) er
 				log.Printf("rk serve: /health available. /hls returns 503 while the registry is unavailable." +
 					"hint: restart with a compatible registry to resume auto rounds")
 			} else {
-				return fmt.Errorf("serve: start auto/download timer: %w", err)
+				return nil, fmt.Errorf("serve: start auto/download timer: %w", err)
 			}
 		}
 	}
-	// The stack owns the registry, the aux handle and the event bus for the
-	// whole serve lifetime — not just the auto-timer branch. Deferring here, at
-	// runServe scope, closes them in every mode (HTTP-only never builds a
-	// stack; auto, download-only and combined all do). It still runs after both
-	// loops have been waited, and autoStack.Close keeps bus → aux → store order.
-	if stack != nil {
-		defer stack.Close()
+	gen := &serveGeneration{handler: playServer.Handler(), stack: stack, sites: len(sites)}
+	if autoDegraded != "" {
+		gen.handler = withHealthDegradation(gen.handler, autoDegraded)
 	}
-	if opts.autoInterval > 0 && stack == nil {
+	if newInstall {
+		log.Print("rk serve: run rk panel open in the local administrator terminal to configure this installation")
+	} else if opts.autoInterval > 0 && stack == nil {
 		log.Printf("rk serve: auto timer off (registry unavailable; HTTP listener still on)")
 	} else if opts.autoInterval > 0 {
-		// the timer's first step of every round is a 飞牛
-		// favorites/progress sync. It is wired here (not in newAutoStack) so that
-		// `rk auto` — an explicit single round — keeps its exact meaning.
-		stack.librarySync = newRoundLibrarySync(resolveSourcesPath(global, opts.sources), func(format string, args ...any) {
-			log.Printf("rk serve: "+format, args...)
-		})
-		if stack.librarySync.enabled {
-			log.Printf("rk serve: sync FNTV favorites and progress before each round")
-		} else {
-			log.Printf("rk serve: FNTV sync disabled (fntv.sync_user_state: false). " +
-				"Run rk library sync to update user_state")
-		}
+		stack.syncController = saves
 		// rows in sources.yaml mean the deployment wants automatic
 		// discovery, so a production compose without --auto-discover is no longer
 		// silently discovery-less. Without the section nothing changes: the flag is
 		// the only switch, exactly as before.
 		discoverEnabled := opts.autoDiscover || stack.discoverConfigured()
-		loopDone = startAutoLoop(shutdownCtx, stack, opts.autoInterval, pipeline.Options{
-			Discover:     discoverEnabled,
-			MatchLimit:   20,
-			AdvanceLimit: 50,
-		})
+		gen.discover = discoverEnabled
 		log.Printf("rk serve: auto timer on, every %s (discover=%t)", opts.autoInterval, discoverEnabled)
 		// Say *why* discovery is on: "the config asked for it" and "the operator
 		// passed the flag" are very different signals during an incident.
@@ -264,66 +332,62 @@ func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) er
 		log.Printf("rk serve: auto timer off (--auto-interval 0)")
 	}
 
-	// Download executor timer. It is completely separate from the CMS playback
-	// round: it owns no ResultCache/SiteGateRegistry and never calls the auto
-	// pipeline. interval 0 starts no goroutine at all.
-	var downloadDone <-chan struct{}
-	if opts.downloadInterval <= 0 {
-		log.Printf("rk serve: download timer off (--download-interval 0)")
-	} else if stack == nil {
-		log.Printf("warn: download timer off (registry unavailable)")
-	} else if stack.downloadRunner == nil {
-		log.Printf("warn: download timer off (BT executor unavailable). " +
-			"Check bt[] in sources.yaml and rules.yaml")
-	} else {
-		downloadDone = startDownloadLoop(shutdownCtx, stack.downloadRunner, opts.downloadInterval)
-		log.Printf("rk serve: download timer on, every %s (recover first)", opts.downloadInterval)
-	}
+	return gen, nil
+}
 
-	// The normal path is wrapped by nothing: /health keeps answering the exact
-	// bytes it always did. Only the degraded startup appends the marker.
-	rootHandler := playServer.Handler()
-	if autoDegraded != "" {
-		rootHandler = withHealthDegradation(rootHandler, autoDegraded)
+func missingInitialSources(global *globalOptions, opts *serveOptions) bool {
+	path := resolveSourcesPath(global, opts.sources)
+	if opts.sources != "" || path != filepath.Join(resolveDataDir(global), rules.SourcesFile) {
+		return false
 	}
-	httpServer := &http.Server{
-		Addr:              opts.addr,
-		Handler:           rootHandler,
-		ReadHeaderTimeout: 10 * time.Second,
+	_, err := os.Stat(path)
+	return errors.Is(err, os.ErrNotExist)
+}
+
+func (rt *serveRuntime) releaseInitial() {
+	if rt.initial != nil {
+		rt.initial.stack.Close()
+		rt.initial = nil
 	}
+}
 
-	errCh := make(chan error, 1)
-	go func() {
-		log.Printf("rk serve: listening on %s (%d CMS sites)", opts.addr, len(sites))
-		if err := httpServer.ListenAndServe(); err != nil && !errors.Is(err, http.ErrServerClosed) {
-			errCh <- err
-			return
-		}
-		errCh <- nil
-	}()
-
-	select {
-	case err := <-errCh:
-		// The HTTP listener failed on its own: still stop both timers before
-		// stack.Close() runs, so no tick can touch a closed registry.
-		waitAutoLoop(loopDone, 5*time.Second)
-		waitDownloadLoop(downloadDone, 5*time.Second)
+func (rt *serveRuntime) activate(ctx context.Context, revision string) (func(), error) {
+	if rt.initial != nil && rt.initialRevision != revision {
+		rt.releaseInitial()
+	}
+	gen := rt.initial
+	rt.initial = nil
+	if gen == nil {
+		var err error
+		gen, err = rt.prepare()
 		if err != nil {
-			return fmt.Errorf("serve on %s: %w", opts.addr, err)
+			if ctx.Err() == nil {
+				// Never use removed credentials for new playback requests after a failed reload.
+				unavailable := http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+					http.Error(w, "configuration unavailable", http.StatusServiceUnavailable)
+				})
+				rt.active.Store(&serveGeneration{handler: withHealthDegradation(unavailable, "configuration_reload_failed")})
+			}
+			return nil, err
 		}
-		return nil
-	case <-shutdownCtx.Done():
-		stop()
-		timeoutCtx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
-		defer cancel()
-		if err := httpServer.Shutdown(timeoutCtx); err != nil {
-			return fmt.Errorf("shutdown server: %w", err)
-		}
-		<-errCh
-		waitAutoLoop(loopDone, 5*time.Second)
-		waitDownloadLoop(downloadDone, 5*time.Second)
-		return nil
 	}
+	if ctx.Err() != nil {
+		gen.stack.Close()
+		return nil, ctx.Err()
+	}
+	rt.active.Store(gen)
+	if rt.saves.opts.autoInterval <= 0 {
+		saveSamples(resolveDataDir(rt.saves.global), time.Now(), roundSample("maintenance", 0, 0, "auto_interval_zero"))
+	}
+	done := startAutoLoop(ctx, gen.stack, rt.saves.opts.autoInterval, pipeline.Options{
+		Discover: gen.discover, MatchLimit: 20, AdvanceLimit: 50,
+	})
+	return func() {
+		if done != nil {
+			<-done
+		}
+		gen.stack.Close()
+	}, nil
 }
 
 // probeRegistryOpen answers the one question that decides between degradation
@@ -423,63 +487,6 @@ func startAutoLoop(ctx context.Context, stack *autoStack, interval time.Duration
 	return done
 }
 
-// startDownloadLoop drives the download executor on its own ticker. It shares
-// no CMS round state with startAutoLoop: no ResultCache, no SiteGateRegistry,
-// no pipeline.Options. Recover runs once before the first RunDue so a restart
-// finishes an interrupted ingest before new work is started.
-//
-// A non-positive interval (or a missing executor) returns a nil channel and
-// starts no goroutine — that is the --download-interval 0 default.
-func startDownloadLoop(ctx context.Context, ops downloadOps, interval time.Duration) <-chan struct{} {
-	if interval <= 0 || ops == nil {
-		return nil
-	}
-	done := make(chan struct{})
-	go func() {
-		defer close(done)
-		ticker := time.NewTicker(interval)
-		defer ticker.Stop()
-		first := true
-		for {
-			select {
-			case <-ctx.Done():
-				return
-			case <-ticker.C:
-				runDownloadRound(ctx, ops, first)
-				first = false
-			}
-		}
-	}()
-	return done
-}
-
-// runDownloadRound is one bounded executor tick. RunDue(ctx, 0) uses the
-// rules.yaml max_tasks_per_round ceiling, so one tick can never advance more
-// tasks than the operator configured. The round id is stamped once here so the
-// recover pass and the due pass below are one round in the log — Recover and
-// RunDue only fill in a missing id, they cannot see the derived context.
-func runDownloadRound(ctx context.Context, ops downloadOps, recoverFirst bool) {
-	ctx, _ = rklog.EnsureRound(ctx)
-	if recoverFirst {
-		recovery, err := ops.Recover(ctx)
-		if err != nil {
-			log.Printf("rk serve: download recover failed: %v", err)
-		} else {
-			log.Printf("rk serve: download recover ingests=%d reconciled=%d errors=%d",
-				recovery.Ingests, recovery.Reconciled, len(recovery.Errors))
-		}
-	}
-	report, err := ops.RunDue(ctx, 0)
-	if err != nil {
-		log.Printf("rk serve: download round failed: %v", err)
-		return
-	}
-	log.Printf("rk serve: download round advanced=%d errors=%d", report.Advanced, len(report.Errors))
-	for _, message := range report.Errors {
-		log.Printf("rk serve: download: %s", message)
-	}
-}
-
 // waitDownloadLoop is the executor twin of waitAutoLoop. It keeps shutdown
 // bounded so a stuck qB request cannot hold the process forever.
 func waitDownloadLoop(done <-chan struct{}, timeout time.Duration) {
@@ -498,15 +505,10 @@ func waitDownloadLoop(done <-chan struct{}, timeout time.Duration) {
 // runAutoRound runs one round and logs its summary. A round error never stops
 // the timer: the next tick simply tries again.
 func runAutoRound(ctx context.Context, stack *autoStack, opts pipeline.Options) {
-	// refresh 飞牛 favorites/progress before the pipeline, so the
-	// routing rules ("download only what is favorited") and the lifecycle edge
-	// "watched → Watching" see this round's user_state instead of whatever the
-	// last manual `rk library sync` left behind. The sync never returns an error:
-	// a missing token, an unreachable host or an expired token is logged and the
-	// round below runs exactly as it would have without this step.
-	stack.librarySync.run(ctx, stack)
-
 	report, err := stack.Run(ctx, opts)
+	if ctx.Err() == nil {
+		stack.syncController.recordMaintenance(report, err)
+	}
 	if err != nil {
 		log.Printf("rk serve: auto round failed: %v", err)
 		return
@@ -533,15 +535,6 @@ func runAutoRound(ctx context.Context, stack *autoStack, opts pipeline.Options) 
 // so a slow 飞牛 must not hold the timer far past a minute.
 const roundLibrarySyncTimeout = 20 * time.Second
 
-// roundLibrarySync is the 飞牛 favorites/progress sync that runs at the head of
-// every `rk serve` round. It exists because SyncLibrary used to
-// have exactly one caller — the manual `rk library sync` — so the user_state
-// table stayed empty unless someone typed the command, which left favorited
-// always false and watched_to always null.
-//
-// Everything that cannot change without a restart (switch, token, address) is
-// resolved once, exactly like the rest of `rk serve`'s startup: the site table,
-// the media root and the discovery plan.
 type roundLibrarySync struct {
 	// enabled is sources.yaml fntv.sync_user_state (default true).
 	// false = the timer makes no request and prints no per-round line.
@@ -554,41 +547,28 @@ type roundLibrarySync struct {
 	logf       func(format string, args ...any)
 }
 
-// newRoundLibrarySync resolves the switch, the token and the address once.
-// sourcesPath is the document this process serves from (--sources wins), not
-// the global --config one: serving a site table from one file and a sync
-// address from another would be two answers to one question.
-func newRoundLibrarySync(sourcesPath string, logf func(string, ...any)) *roundLibrarySync {
+func roundSyncForSources(doc *config.Sources, sourcesPath string, logf func(string, ...any)) *roundLibrarySync {
+	return roundSyncWithCredentials(doc, sourcesPath, config.Credentials{DataDir: filepath.Dir(sourcesPath)}, logf)
+}
+
+func roundSyncWithCredentials(doc *config.Sources, sourcesPath string, vault config.Credentials, logf func(string, ...any)) *roundLibrarySync {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	sync := &roundLibrarySync{enabled: config.DefaultSyncUserState, logf: logf}
-
-	doc, err := config.LoadSources(sourcesPath)
-	if err != nil {
-		// loadPlaySites already refused an unreadable document at startup, so this
-		// branch is unreachable in practice. Keep the default (on) and let the
-		// token / address checks below produce the skip reason.
-		doc = &config.Sources{}
-	}
-	sync.enabled = doc.SyncUserStateEnabled()
+	sync := &roundLibrarySync{enabled: librarySyncEnabled(doc), logf: logf}
 	if !sync.enabled {
 		return sync
 	}
 
-	token := fntv.TokenFromEnv()
-	if token == "" {
-		// Same graceful degradation as `rk library sync`: no token means no
-		// network at all. The media library still fills through inotify.
-		sync.skipReason = "FNTV_TOKEN missing"
+	base := fntvBase("", doc)
+	settings, err := fntvWithCredentials(vault, doc, base)
+	if err != nil {
+		sync.skipReason = err.Error()
 		return sync
 	}
-
-	// Precedence is FNTV_BASE > sources.yaml fntv.base, the same as
-	// `rk library sync` minus its --base flag (serve has none).
-	base := fntv.BaseFromEnv()
-	if base = strings.TrimSpace(base); base == "" {
-		base = strings.TrimSpace(doc.FNTv.Base)
+	if settings.Token == "" {
+		sync.skipReason = "FNTV_TOKEN missing"
+		return sync
 	}
 	if base == "" {
 		sync.skipReason = fmt.Sprintf("%s has no fntv.base and FNTV_BASE is unset", sourcesPath)
@@ -596,7 +576,8 @@ func newRoundLibrarySync(sourcesPath string, logf func(string, ...any)) *roundLi
 	}
 	sync.client = lifecycle.NewFeiniuClient(lifecycle.FeiniuConfig{
 		BaseURL: base,
-		Token:   token,
+		Token:   settings.Token,
+		Signing: settings.Signing,
 		Timeout: roundLibrarySyncTimeout,
 	})
 	if err := sync.client.SigningError(); err != nil {
@@ -605,16 +586,13 @@ func newRoundLibrarySync(sourcesPath string, logf func(string, ...any)) *roundLi
 	return sync
 }
 
-// run performs one round's sync and never reports success or failure through a
-// return value: every outcome — skipped, failed, partial — is a log line, and
-// the pipeline below always runs (a sync failure must never fail the whole round).
-func (s *roundLibrarySync) run(ctx context.Context, stack *autoStack) {
+func (s *roundLibrarySync) run(ctx context.Context, stack *autoStack) (int, string) {
 	if s == nil || !s.enabled || stack == nil || stack.engine == nil {
-		return
+		return 0, "sync_disabled"
 	}
 	if s.skipReason != "" {
 		s.logf("sync skipped: %s (FNTV still detects new files via inotify)", s.skipReason)
-		return
+		return 0, "sync_not_configured"
 	}
 
 	// Snapshot before the sync: SyncResult carries only a count of the
@@ -634,11 +612,11 @@ func (s *roundLibrarySync) run(ctx context.Context, stack *autoStack) {
 		// tries again and this round's discovery, matching and sourcing are
 		// untouched: user_state is an input, not a precondition.
 		s.logf("warn: sync failed, continuing: %v", err)
-		return
+		return 0, "sync_failed"
 	}
 	if result == nil {
 		s.logf("warn: sync returned no result, continuing")
-		return
+		return 0, "sync_no_result"
 	}
 
 	// favorited is the whole user_state table, not just this round's records:
@@ -655,6 +633,13 @@ func (s *roundLibrarySync) run(ctx context.Context, stack *autoStack) {
 	if names := newWatchingNames(before, watchingTitles(ctx, stack.store)); len(names) > 0 {
 		s.logf("sync: now Watching: %s", strings.Join(names, ", "))
 	}
+	if result.Favorites != nil && result.Favorites.Reason != "" {
+		return result.UserStates, result.Favorites.Reason
+	}
+	if !result.FavoritesRead || !result.PlaybackRead {
+		return result.UserStates, "sync_incomplete"
+	}
+	return result.UserStates, ""
 }
 
 // watchingTitles snapshots the titles currently in Watching, keyed by TMDB id.
