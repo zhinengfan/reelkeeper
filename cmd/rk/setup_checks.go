@@ -6,6 +6,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strings"
 	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
@@ -55,7 +56,8 @@ func existingAncestor(path string) (string, error) {
 	}
 }
 
-func storageChecks(ctx context.Context, dir, media string, doc *config.Sources, write bool) []setupCheck {
+func storageChecks(ctx context.Context, dir string, opts *serveOptions, doc *config.Sources, write bool) []setupCheck {
+	media := strings.TrimSpace(opts.autoMediaRoot)
 	if media == "" {
 		media = doc.FNTv.MediaRoot
 	}
@@ -66,7 +68,7 @@ func storageChecks(ctx context.Context, dir, media string, doc *config.Sources, 
 		result = append(result, pendingCheck("snapshot", "", "write_test_required"))
 	}
 	if len(doc.CMS) > 0 {
-		result = append(result, checkResult("playback", "", "player_address_required", resolveServeURL("", doc.PlaybackSettings()).Valid))
+		result = append(result, checkResult("playback", "", "player_address_required", resolveServeURL(opts.autoServeURL, doc.PlaybackSettings()).Valid))
 	}
 	root, err := libraryfile.NewRootGuard(media)
 	absolute, absErr := filepath.Abs(dir)

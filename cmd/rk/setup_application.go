@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"slices"
+	"strings"
 	"sync"
 	"time"
 
@@ -114,10 +115,32 @@ func (a *setupApplication) AdminStatus(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
+	root, url := a.overrides()
+	if root.Source != "" {
+		v.Managed = append(v.Managed, "media_root")
+		v.Draft.MediaRoot = root.Value
+	}
+	if url.Source != "unset" {
+		v.Managed = append(v.Managed, "serve_url")
+		v.Draft.ServeURL = url.Value
+	}
 	status := setupStatus{SearchSources: pan.BuiltinSources(), View: v, setupReport: a.statusReport(base)}
 	status.Favorites = a.favoriteStatus(ctx)
 	status.BusinessHealth = readBusinessHealth(ctx, a.dir, time.Now())
 	return status, nil
+}
+
+func (a *setupApplication) overrides() (writeSetting, writeSetting) {
+	opts := a.saves.opts
+	var root writeSetting
+	if path := strings.TrimSpace(opts.autoMediaRoot); path != "" {
+		root.Source = "--media-root"
+		if filepath.IsAbs(path) && filepath.Dir(path) != path && !strings.ContainsAny(path, "\x00\r\n") {
+			root.Value = filepath.Clean(path)
+			root.Valid = true
+		}
+	}
+	return root, resolveServeURL(opts.autoServeURL, config.PlaybackRules{})
 }
 
 func checkSetup(dir string) error {
@@ -128,6 +151,19 @@ func checkSetup(dir string) error {
 }
 
 func (a *setupApplication) prepare(base *rules.Snapshot, d setup.Draft) (*setup.Plan, error) {
+	root, url := a.overrides()
+	if root.Source != "" {
+		if d.MediaRoot != "" && d.MediaRoot != root.Value {
+			return nil, setup.ErrManaged
+		}
+		d.MediaRoot = ""
+	}
+	if url.Source != "unset" {
+		if d.ServeURL != "" && d.ServeURL != url.Value {
+			return nil, setup.ErrManaged
+		}
+		d.ServeURL = ""
+	}
 	var migrated *config.Services
 	if d.MigrateBT {
 		old, err := config.ParseSources(base.Files[rules.SourcesFile])
@@ -257,7 +293,7 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 	report.ChangedRules, report.ProtectedRules = p.ChangedRules, p.ProtectedRules
 	report.Stages = saveIntervals(p.Sources, a.saves.opts)
 	if op == "test" {
-		report.Checks = storageChecks(ctx, a.dir, p.Sources.FNTv.MediaRoot, p.Sources, d.TestPaths)
+		report.Checks = storageChecks(ctx, a.dir, a.saves.opts, p.Sources, d.TestPaths)
 		report.Checks = append(report.Checks, connectionChecks(ctx, p, d)...)
 		if d.Saving != nil && d.Saving.Follow {
 			snap, err := readAccount(ctx, p)
