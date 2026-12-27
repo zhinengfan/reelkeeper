@@ -46,6 +46,18 @@ const reasons = {
   deadline_exceeded: "本次检查超时。",
   budget_exhausted: "本轮检查时间已用完。",
   episode_date_pending: "尚不能确认分集播出日期。",
+  episode_dates_missing: "缺少分集播出日期，暂时无法安排保存。",
+  tmdb_key_missing: "作品识别还没配置 TMDB 密钥。",
+  tmdb_no_record: "TMDB 没有返回这一季的分集资料。",
+  tmdb_no_date: "TMDB 暂未提供部分集数的播出日期。",
+  season_required: "补充分集资料需要指定季号。",
+  tmdb_timeout: "查询 TMDB 超时。",
+  tmdb_unavailable: "暂时无法读取 TMDB 的分集资料。",
+  metadata_pending: "正在等候分集资料。",
+  metadata_budget: "本轮查询已达上限，剩余资料留到下轮补充。",
+  episode_dates_deferred: "部分播出日期尚未更新。",
+  episode_dates_write_failed: "未能将播出日期写入登记库。",
+  verification: "有分集未通过验播。",
   episode_unregistered: "分集尚未登记。",
   metadata_failed: "未能读取作品资料。",
   no_source: "没有可用来源。",
@@ -272,10 +284,12 @@ const nextSteps = {
   review_evidence: "核对任务记录", back_up_and_move_older_copies: "备份后移走较早的快照",
   check_registry_and_snapshots: "核对登记库和快照", check_registry: "检查登记库",
   check_owner_and_permissions: "检查目录所有者和权限", check_snapshot_schedule: "检查快照定时任务",
-  check_snapshot_storage: "检查快照存储"
+  check_snapshot_storage: "检查快照存储", check_tmdb_key: "在第一步展开「作品识别」检查授权",
+  check_episode_dates: "核对季号和分集播出日期", check_playback: "核对分集匹配与播放列表是否可用"
 };
 
-function healthBadge(state) {
+function healthBadge(state, stage) {
+  if (stage === "maintenance" && state === "verification_failed") return badge("验播失败", "blocked");
   const label = Object.hasOwn(healthStates, state) ? healthStates[state] : "待核对";
   if (state === "ok" || state === "idle") return badge(label, "ok");
   if (state === "setup_required" || state === "disabled" || state === "no_results") return badge(label, "off");
@@ -354,7 +368,7 @@ function businessHealth(box, health) {
       if (!accounts.has(s.account)) accounts.set(s.account, accounts.size + 1);
       title.push("账号 " + accounts.get(s.account));
     }
-    const row = element("div", "result", element("strong", "", title.join(" · ")), healthBadge(s.state));
+    const row = element("div", "result", element("strong", "", title.join(" · ")), healthBadge(s.state, s.stage));
     if (s.reason && s.reason !== s.state) row.append(hint(reason(s.reason)));
     if (s.stale && s.reason !== "probe_stale") row.append(hint(reason("probe_stale")));
     healthHistory(row, s);

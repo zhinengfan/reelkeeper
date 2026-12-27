@@ -98,10 +98,13 @@ func TestWizardInputs(t *testing.T) {
 	cmd.Stdin = strings.NewReader(`
 import assert from "node:assert/strict";
 import { officialURL } from "./drive.js";
-import { waitingForApply } from "./report.js";
 import { createHash, webcrypto } from "node:crypto";
 import { panSouNames, sourceFilter, validDriveFolder } from "./editor.js";
-import { matchReview, previewReport } from "./report.js";
+import { matchReview, previewReport, reason, waitingForApply } from "./report.js";
+
+assert.match(reason("tmdb_key_missing"), /作品识别.*TMDB/);
+assert.match(reason("episode_dates_missing"), /播出日期/);
+assert.match(reason("verification"), /验播/);
 
 const saved = { revision: "new", running_revision: "new" };
 const check = snapshot => waitingForApply({ ...saved, business_health: { snapshot } }, "new");
