@@ -98,9 +98,6 @@ func (r *Runner) advanceTransfer(ctx context.Context, j registry.DownloadJob, a 
 		if err != nil || reason != "" {
 			return out, reason, err
 		}
-		if err = r.hook(ctx, "transfer_reserved", map[string]any{"attempt_id": a.ID}); err != nil {
-			return j, "transfer_reserved", err
-		}
 		receipt, callErr := r.delivery.Client.Transfer(ctx, s.Share.input(), s.selected(), s.Selection)
 		if receipt.State == drive.NotSent {
 			return r.remotePending(ctx, j, step, DriveReason(callErr, "transfer_not_sent"), true)

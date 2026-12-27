@@ -43,6 +43,7 @@ type Policy interface {
 // The executor keeps transactions short and never invokes adapter/file/tool
 // operations while a Store transaction is open.
 type Store interface {
+	CheckDispatch() error
 	IsFavorited(context.Context, int64) (bool, error)
 	DecideEpisodeSave(context.Context, registry.EpisodeKey) (registry.SaveDecision, error)
 	DeliveryStep(context.Context, int64, string) (registry.DeliveryStep, error)

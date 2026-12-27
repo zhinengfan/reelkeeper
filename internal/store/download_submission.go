@@ -11,6 +11,17 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 )
 
+// Check after taking the write lock. A recovery barrier can appear while
+// this writer waits. Receipts for calls already made still need to be recorded.
+func (s *Store) withDispatchTx(ctx context.Context, fn func(context.Context, *sql.Tx) error) error {
+	return s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if err := s.CheckDispatch(); err != nil {
+			return err
+		}
+		return fn(ctx, tx)
+	})
+}
+
 // DownloadSubmission binds a candidate to one episode before any external
 // action. Only BT attempts have a torrent. Drive deliveries have separate
 // optional transfer and mandatory fetch receipts.
@@ -31,7 +42,7 @@ type SubmittedEpisode struct {
 // between registering its first and last selected files.
 func (s *Store) CreateDownloadSubmissions(ctx context.Context, submissions []DownloadSubmission) ([]SubmittedEpisode, error) {
 	out := make([]SubmittedEpisode, len(submissions))
-	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.withDispatchTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		for i, submission := range submissions {
 			if err := submission.reserve(ctx, tx, &out[i]); err != nil {
 				return err
@@ -238,7 +249,7 @@ INSERT INTO download_torrent (
 // A persisted send marker survives a crash even if no receipt arrives.
 func (s *Store) MarkAttemptSubmitted(ctx context.Context, attemptID int64, tag string) (registry.DownloadAttempt, error) {
 	var out registry.DownloadAttempt
-	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.withDispatchTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		current, err := getAttempt(ctx, tx, attemptID)
 		if err != nil {
 			return err
@@ -474,7 +485,7 @@ func (s *Store) UpdateDownloadObservation(ctx context.Context, attemptID int64, 
 // or network operation happens inside this transaction.
 func (s *Store) CommitDownloadIngest(ctx context.Context, ingestID, expectedVersion int64) (registry.LibraryIngest, error) {
 	var out registry.LibraryIngest
-	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.withDispatchTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		ingest, err := getIngest(ctx, tx, ingestID)
 		if err != nil {
 			return err

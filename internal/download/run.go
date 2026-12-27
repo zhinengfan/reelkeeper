@@ -16,6 +16,9 @@ import (
 )
 
 func (r *Runner) RunDue(ctx context.Context, limit int) (RunReport, error) {
+	if err := r.cfg.Store.CheckDispatch(); err != nil {
+		return RunReport{}, err
+	}
 	// One executor tick is one round: stamp it so every transition line of the
 	// tick shares an id. A caller that already stamped the round (`rk auto`
 	// does) keeps its id.
@@ -199,6 +202,9 @@ func (r *Runner) advanceOne(ctx context.Context, job registry.DownloadJob, scope
 }
 
 func (r *Runner) Recover(ctx context.Context) (RecoveryReport, error) {
+	if err := r.cfg.Store.CheckDispatch(); err != nil {
+		return RecoveryReport{}, err
+	}
 	// A recovery pass is one round for the executor; it shares the id when the
 	// caller already stamped one (the serve tick recovers then runs due in one).
 	ctx, _ = rklog.EnsureRound(ctx)
@@ -308,6 +314,9 @@ func (r *Runner) recoverIngest(ctx context.Context, job registry.DownloadJob, at
 }
 
 func (r *Runner) Cancel(ctx context.Context, jobID, expectedVersion int64) (registry.DownloadJob, error) {
+	if err := r.cfg.Store.CheckDispatch(); err != nil {
+		return registry.DownloadJob{}, err
+	}
 	job, err := r.cfg.Store.GetJob(ctx, jobID)
 	if err != nil {
 		return registry.DownloadJob{}, err

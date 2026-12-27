@@ -64,6 +64,9 @@ func (t *transfer) setRunning(ctx context.Context, start bool, files []ExternalF
 	if err := t.remember(ctx, phase, files); err != nil {
 		return ExternalState{}, err
 	}
+	if err := t.runner.cfg.Store.CheckDispatch(); err != nil {
+		return ExternalState{}, err
+	}
 	var requestErr error
 	if start {
 		requestErr = t.driver.Start(ctx, t.handle)
@@ -99,6 +102,9 @@ func (t *transfer) setPriority(ctx context.Context, files []ExternalFile, wanted
 		return nil
 	}
 	if err := t.remember(ctx, t.row.SelectionState, next); err != nil {
+		return err
+	}
+	if err := t.runner.cfg.Store.CheckDispatch(); err != nil {
 		return err
 	}
 	writeErr := t.driver.SetFilePriority(ctx, t.handle, ids, priority)

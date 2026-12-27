@@ -104,6 +104,9 @@ func newServeCmd(global *globalOptions) *cobra.Command {
 
 func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) error {
 	dir := resolveDataDir(global)
+	if err := store.CheckDispatch(dir); err != nil {
+		return err
+	}
 	if err := os.MkdirAll(dir, 0700); err != nil {
 		return fmt.Errorf("serve: create configuration directory: %w", err)
 	}

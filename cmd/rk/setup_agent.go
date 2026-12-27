@@ -49,6 +49,11 @@ func (a *setupApplication) AgentApply(ctx context.Context, c panel.Change[panel.
 }
 
 func (a *setupApplication) agent(ctx context.Context, c panel.Change[panel.AgentDraft], apply bool) (panel.AgentReport, error) {
+	if apply {
+		if err := store.CheckDispatch(a.dir); err != nil {
+			return panel.AgentReport{}, err
+		}
+	}
 	var r panel.AgentReport
 	if !panel.ValidAgentChange(c, apply) {
 		return r, panel.ErrInvalid

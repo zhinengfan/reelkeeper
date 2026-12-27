@@ -79,6 +79,9 @@ func (s *Store) TorrentBindings(ctx context.Context, t registry.DownloadTorrent)
 // SetTorrentSelection records the intended effect before the network call.
 // Recovery requires an exact readback before it can advance the next phase.
 func (s *Store) SetTorrentSelection(ctx context.Context, t registry.DownloadTorrent, phase, fingerprint string) error {
+	if err := s.CheckDispatch(); err != nil {
+		return err
+	}
 	switch phase {
 	case "staged", "starting", "running", "stopping", "adjusting", "stopped":
 	default:

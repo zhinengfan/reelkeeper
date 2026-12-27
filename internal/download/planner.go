@@ -55,6 +55,11 @@ func (r *Runner) PlanSelection(ctx context.Context, now time.Time, key registry.
 // to that one title. Everything else — permission, save-mode, withdrawal,
 // exclusion, aired/quality checks and active-job de-duplication — is shared.
 func (r *Runner) plan(ctx context.Context, now time.Time, scope planScope) (PlanReport, error) {
+	if !scope.preview {
+		if err := r.cfg.Store.CheckDispatch(); err != nil {
+			return PlanReport{}, err
+		}
+	}
 	onlyTMDBID := scope.tmdb
 	report := PlanReport{Now: now.Unix()}
 	if now.IsZero() {

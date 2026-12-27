@@ -138,6 +138,9 @@ func (r *Runner) advanceDelivery(ctx context.Context, j registry.DownloadJob) (r
 	if step.State != registry.SubmissionSubmitted {
 		return r.waitDelivery(ctx, j, "handoff_unconfirmed", step.Checks)
 	}
+	if err := r.cfg.Store.CheckDispatch(); err != nil {
+		return j, "maintenance", err
+	}
 	receipt, err := spec.stage(ctx, *r.delivery, dst)
 	if err != nil {
 		if ctx.Err() != nil {
@@ -159,12 +162,20 @@ func (r *Runner) reserveDelivery(ctx context.Context, j registry.DownloadJob, a 
 	if err != nil {
 		return step, j, "delivery_reservation", err
 	}
-	// Recheck capacity after making this reservation visible to other instances.
-	if out, reason, err := r.deliveryReady(ctx, j, a, spec, cfg); reason != "" || err != nil {
-		_, resetErr := r.cfg.Store.AdvanceDelivery(context.WithoutCancel(ctx), sent, j.Version, registry.SubmissionPending, "", "")
-		return sent, out, reason, errors.Join(err, resetErr)
+	boundary := step.Phase + "_reserved"
+	if err = r.hook(ctx, boundary, map[string]any{"attempt_id": a.ID}); err != nil {
+		return sent, j, boundary, err
 	}
-	return sent, j, "", nil
+	// Recheck capacity after making this reservation visible to other instances.
+	out, reason, err := r.deliveryReady(ctx, j, a, spec, cfg)
+	if reason == "" && err == nil {
+		if err = r.cfg.Store.CheckDispatch(); err == nil {
+			return sent, j, "", nil
+		}
+		reason = "maintenance"
+	}
+	_, resetErr := r.cfg.Store.AdvanceDelivery(context.WithoutCancel(ctx), sent, j.Version, registry.SubmissionPending, "", "")
+	return sent, out, reason, errors.Join(err, resetErr)
 }
 
 func (r *Runner) deliveryReady(ctx context.Context, j registry.DownloadJob, a registry.DownloadAttempt, spec deliverySpec, cfg rules.DownloadRules) (registry.DownloadJob, string, error) {

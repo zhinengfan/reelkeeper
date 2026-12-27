@@ -67,6 +67,9 @@ type ManualBatch struct {
 
 // All is a snapshot of registered episodes. It never creates a save intent.
 func (r *Runner) PlanEpisodes(ctx context.Context, now time.Time, req ManualRequest) (ManualBatch, error) {
+	if err := r.cfg.Store.CheckDispatch(); err != nil {
+		return ManualBatch{}, err
+	}
 	if req.Source != "" && req.Source != rules.SourceKindBT && req.Source != rules.SourceKindPan {
 		return ManualBatch{}, ErrUnsupported
 	}
@@ -310,6 +313,9 @@ func (r *Runner) trustedTitles(ctx context.Context, title *registry.Title) ([]st
 
 // AdvanceJob limits joint searches to the command's own jobs.
 func (r *Runner) AdvanceJob(ctx context.Context, jobID int64, batch ...int64) (registry.DownloadJob, JobStep, error) {
+	if err := r.cfg.Store.CheckDispatch(); err != nil {
+		return registry.DownloadJob{}, JobStep{}, err
+	}
 	if len(batch) == 0 {
 		batch = []int64{jobID}
 	}

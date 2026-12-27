@@ -58,7 +58,7 @@ func (s *Store) PrepareIngest(ctx context.Context, ingest registry.LibraryIngest
 	}
 
 	var id int64
-	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+	err := s.withDispatchTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		result, err := tx.ExecContext(ctx, `
 INSERT INTO library_ingest (
   attempt_id, media_type, tmdb_id, season, episode, state, media_root_id,

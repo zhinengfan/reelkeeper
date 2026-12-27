@@ -79,7 +79,9 @@ func (a *setupApplication) report(base *rules.Snapshot) setupReport {
 
 func (a *setupApplication) statusReport(base *rules.Snapshot) setupReport {
 	r := a.report(base)
-	if r.Reason == "" && r.Stages.ReloadFailed {
+	if store.CheckDispatch(a.dir) != nil {
+		r.Reason = "maintenance"
+	} else if r.Reason == "" && r.Stages.ReloadFailed {
 		r.Reason = "configuration_reload_failed"
 	}
 	return r
@@ -202,6 +204,9 @@ func lookupSetup[T any](dir, role, id string, body any) (*setup.Receipt, *T, err
 }
 
 func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft], op string) (any, error) {
+	if err := store.CheckDispatch(a.dir); err != nil {
+		return nil, err
+	}
 	if !c.Valid() {
 		return nil, panel.ErrInvalid
 	}

@@ -93,6 +93,9 @@ func (s *Store) AdvanceDelivery(ctx context.Context, before registry.DeliverySte
 		send := to == registry.SubmissionSubmitted
 		switch {
 		case send:
+			if err := s.CheckDispatch(); err != nil {
+				return err
+			}
 			if current.State != registry.SubmissionPending || ref != "" || sha != "" {
 				return ErrInvalidTransition
 			}

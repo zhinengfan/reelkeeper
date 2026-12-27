@@ -406,6 +406,9 @@ func (r *Runner) publishIngest(ctx context.Context, job registry.DownloadJob, at
 			return r.ingestFailure(ctx, job, ingest, err)
 		}
 		if job.UpgradeFrom != nil {
+			if err := r.cfg.Store.CheckDispatch(); err != nil {
+				return job, "maintenance", err
+			}
 			if err := r.backupUpgrade(ctx, current, ingest); err != nil {
 				return r.ingestFailure(ctx, job, ingest, err)
 			}
@@ -418,6 +421,9 @@ func (r *Runner) publishIngest(ctx context.Context, job registry.DownloadJob, at
 	source := ingest.StagingPath
 	if finalExists {
 		source = ingest.FinalPath
+	}
+	if err := r.cfg.Store.CheckDispatch(); err != nil {
+		return job, "maintenance", err
 	}
 	file, err := r.cfg.Library.Publish(ctx, source, ingest.FinalPath, prepared)
 	if err != nil {
@@ -565,6 +571,9 @@ func (r *Runner) finishCommitted(ctx context.Context, job registry.DownloadJob, 
 	// The ingest is only replaced when a mark actually lands: a failed mark
 	// returns a zero row, and overwriting the committed ingest with it would
 	// send the scan notification an empty path and mark it under id 0.
+	if err := r.cfg.Store.CheckDispatch(); err != nil {
+		return current, "maintenance", err
+	}
 	var tailErr error
 	if ingest.CleanedAt == nil {
 		if err := r.cleanupStaging(ingest); err != nil {
@@ -580,6 +589,9 @@ func (r *Runner) finishCommitted(ctx context.Context, job registry.DownloadJob, 
 		}
 	}
 	if ingest.ScanNotifiedAt == nil && r.cfg.ScanNotifier != nil {
+		if err := r.cfg.Store.CheckDispatch(); err != nil {
+			return current, "maintenance", err
+		}
 		if err := r.cfg.ScanNotifier.Notify(ctx, ingest.FinalPath); err != nil {
 			return current, "scan", joinErrors(tailErr, err)
 		}

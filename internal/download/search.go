@@ -661,6 +661,9 @@ func (r *Runner) advanceQueued(ctx context.Context, job registry.DownloadJob) (r
 		}
 		return r.waitForCandidateCapacity(ctx, job, authorization.config, candidate.Size, capacity)
 	}
+	if err := r.cfg.Store.CheckDispatch(); err != nil {
+		return job, "maintenance", joinErrors(err, r.cfg.Store.RevertUnsentDownloadSubmission(context.WithoutCancel(ctx), beforeSubmit))
+	}
 	submitErr := r.cfg.Adapter.Submit(ctx, SubmitRequest{
 		Handle: handle, Payload: payload, PayloadKind: candidate.PayloadKind, PayloadSHA256: *attempt.PayloadSHA256,
 		SavePath: r.cfg.SavePath, Category: r.cfg.Category, Stopped: candidate.Selective,
