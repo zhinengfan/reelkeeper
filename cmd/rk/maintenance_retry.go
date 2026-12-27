@@ -91,6 +91,21 @@ func (h seasonHistory) waiting(c maintainCandidate, now time.Time, recovered int
 	return h.reason != "" && h.matches(c, recovered) && (h.retryAt == nil || now.Before(*h.retryAt))
 }
 
+func earlierRetry(first, next *time.Time) *time.Time {
+	if next != nil && (first == nil || next.Before(*first)) {
+		return next
+	}
+	return first
+}
+
+func (h seasonHistory) recordCooling(report *pipeline.MaintainReport) {
+	report.Cooling++
+	report.Reasons[h.reason]++
+	if h.reason == "verification" {
+		report.CoolingVerificationAt = earlierRetry(report.CoolingVerificationAt, h.retryAt)
+	}
+}
+
 func (h seasonHistory) recheckMetadata(now time.Time) bool {
 	return h.stage == "search" && h.retryAt != nil && !now.Before(h.metadataDue)
 }

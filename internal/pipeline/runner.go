@@ -115,6 +115,8 @@ type MaintainReport struct {
 	Cooling         int              `json:"cooling,omitempty"`
 	Reasons         map[string]int   `json:"reasons,omitempty"`
 	Sources         []MaintainSource `json:"sources,omitempty"`
+	// Cooling titles have no row. Keep their earliest playback retry for stage health.
+	CoolingVerificationAt *time.Time `json:"-"`
 	// Filled is the number of episodes written (streams, not downloads).
 	Filled int `json:"filled"`
 	// AlreadyComplete counts titles whose known episodes all have a file (no

@@ -32,6 +32,8 @@ rk db snapshot --json
 - `setup_required` 表示首次启动，登记库尚未建立。完成配置后，登记库就绪时会自动备份。已有数据库、快照、配置或检查历史的目录仍会报告登记库异常。
 - `stages` 按阶段、来源和账号列出最近尝试、最近成功、最近一次完整检查、连续失败次数和恢复时间。`idle` 表示检查完整且没有新待办。超过两个检查周期没有更新时，`stale` 为 `true`。缺少周期的历史来源探测按默认 15 分钟计算。
 - `sync_incomplete` 表示飞牛影视的收藏、播放记录中只有一项读取成功。成功的部分仍会更新。可用 `rk library sync --json` 再次同步，分别查看 `favorites_read` 与 `playback_read`。收藏未读全时，不会据此判定用户取消了收藏。
+- 规划阶段出现 `missing_metadata` 时，先看 `reason`。`tmdb_key_missing` 表示需要在面板第一步的「作品识别」里配置 TMDB 密钥。若缺少某一集的播出日期，先核对季号和分集资料。已确认播出的其他集仍可保存。
+- 日常维护出现 `verification_failed` 和 `verification` 时，有分集未通过验播。核对该集的播放列表与分集匹配。维护阶段的 `next_retry_at` 给出最早重试时间，等待重试的轮次不会重复计入失败。
 - CMS 片源退避期间，未发起请求的轮次不增加失败次数。遇到 `access_denied` 时，请先检查该来源的访问权限。
 - `oldest_waiting` 给出最早创建的等待任务。`next_retry_at` 给出等待队列中最早的重试时间。时间戳使用 Unix 秒。
 - `snapshot` 显示副本数量、最近成功时间和副本年龄。出现 `inventory_error` 时无法确认数量。`missing` 表示当前没有副本，`first_copy_failed` 表示还没成功创建第一份，`overdue` 表示最近一次成功已超过 24 小时。创建失败后查看 `reason`、`next_step` 和 `next_retry_at`。登记库不可用时命令仍返回非零退出码。

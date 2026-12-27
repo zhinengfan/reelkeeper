@@ -14,6 +14,7 @@ type SearchHints struct {
 type Sample struct {
 	SearchHints
 	ObservedAt      int64         `json:"-"`
+	Cooling         bool          `json:"-"`
 	Remaining       int           `json:"remaining,omitempty"`
 	Stage           string        `json:"stage"`
 	Source          string        `json:"source,omitempty"`
@@ -130,7 +131,10 @@ func (h *Stage) ObserveSample(at int64, s Sample, defaultInterval time.Duration)
 			}
 		}
 	}
-	h.Observe(at, s.Complete, success || s.State == "no_results" && s.Complete)
+	// During backoff the next deadline can change without a new failed attempt.
+	if !s.Cooling || h.ConsecutiveFailures == 0 {
+		h.Observe(at, s.Complete, success || s.State == "no_results" && s.Complete)
+	}
 	h.Sample = s
 }
 

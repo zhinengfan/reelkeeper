@@ -37,6 +37,20 @@ func newRoundHealth(dir string, doc *config.Sources, interval time.Duration) *ro
 	return h
 }
 
+func planDateNextStep(reason string) string {
+	switch reason {
+	case "tmdb_key_missing":
+		return "check_tmdb_key"
+	case "episode_dates_missing", "tmdb_no_record", "tmdb_no_date", "season_required":
+		return "check_episode_dates"
+	case "tmdb_timeout", "tmdb_unavailable", "metadata_pending", "metadata_budget", "episode_dates_deferred":
+		return "retry"
+	case "episode_dates_write_failed":
+		return "check_registry"
+	}
+	return ""
+}
+
 func roundSample(name string, interval time.Duration, count int, reason string) health.Sample {
 	if reason == "favorite_disabled" && name == "sync" {
 		reason = ""
@@ -60,8 +74,11 @@ func roundSample(name string, interval time.Duration, count int, reason string) 
 		row.State, row.Complete = "no_results", true
 	case "capacity", "drive_quota", "disk_full", "episode_limit":
 		row.State, row.NextStep = "capacity", "check_space"
-	case "verify", "verify_failed", "verification_failed", "quality_unknown", "invalid_media", "staging_changed":
+	case "verify", "verify_failed", "verification", "verification_failed", "quality_unknown", "invalid_media", "staging_changed":
 		row.State, row.NextStep = "verification_failed", "check_media"
+		if name == "maintenance" && reason == "verification" {
+			row.NextStep = "check_playback"
+		}
 	case "register", "registration_failed", "publish_failed", "ingest_failed":
 		row.State = "registration_failed"
 	case registry.SubmissionReview, registry.VerificationReview, "transfer_unknown", "fetch_unknown", "add_unknown", "transfer_unresolved", "fetch_unresolved", "drive_ambiguous", "external_conflict", "delivery_record", "favorite_setup_pending", "favorite_baseline_pending", "manual_delivery_required", "recovery_review":
@@ -70,6 +87,9 @@ func roundSample(name string, interval time.Duration, count int, reason string) 
 		row.State = "incomplete"
 	default:
 		row.State = "failed"
+		if step := planDateNextStep(reason); name == "plan" && step != "" {
+			row.State, row.NextStep = "missing_metadata", step
+		}
 	}
 	row.Retryable = interval > 0 && !row.Complete && row.State != "disabled" && row.State != "unauthorized" && row.State != "pending_review"
 	if !row.Valid() {
@@ -188,6 +208,24 @@ func (h *roundHealth) finish(name string, status stageStatus) {
 	saveSamples(h.dir, time.Now(), rows...)
 }
 
+func planIssue(result download.PlanReport) string {
+	for _, w := range result.Waiting {
+		if w.Reason == "capacity" || w.Reason == "episode_date_pending" {
+			return w.Reason
+		}
+	}
+	for _, skip := range result.Skipped {
+		if skip.Reason != "episode_dates_missing" {
+			continue
+		}
+		if planDateNextStep(skip.Detail) != "" {
+			return skip.Detail
+		}
+		return skip.Reason
+	}
+	return ""
+}
+
 func downloadIssue(result download.RunReport) string {
 	for _, step := range result.Steps {
 		if step.To == registry.JobWaiting {
@@ -206,6 +244,39 @@ func downloadIssue(result download.RunReport) string {
 	return ""
 }
 
+func maintenanceSample(report *pipeline.RunReport, interval time.Duration) health.Sample {
+	count := report.Materialized + report.Available
+	failed := report.Failed > 0 || len(report.Errors) > 0
+	m := report.Maintain
+	if m != nil {
+		count += m.Filled
+		failed = failed || m.Failed > 0
+		retry := m.CoolingVerificationAt
+		failedVerification := false
+		for _, row := range m.Rows {
+			if row.Reason == "verification" {
+				failedVerification = true
+				retry = earlierRetry(retry, row.RetryAt)
+			}
+		}
+		if failedVerification || m.Reasons["verification"] > 0 && !failed {
+			sample := roundSample("maintenance", interval, count, "verification")
+			sample.Cooling = !failedVerification
+			if retry != nil {
+				sample.NextRetryAt = retry.Unix()
+			}
+			return sample
+		}
+	}
+	reason := ""
+	if failed {
+		reason = "maintenance_failed"
+	} else if m != nil && m.NoSource > 0 {
+		reason = "no_source"
+	}
+	return roundSample("maintenance", interval, count, reason)
+}
+
 func (c *saveController) recordMaintenance(report *pipeline.RunReport, err error) {
 	if c == nil {
 		return
@@ -215,19 +286,8 @@ func (c *saveController) recordMaintenance(report *pipeline.RunReport, err error
 		saveSamples(dir, time.Now(), roundSample("maintenance", interval, 0, "maintenance_failed"))
 		return
 	}
-	reason := ""
-	count := report.Materialized + report.Available
-	if report.Failed > 0 || len(report.Errors) > 0 {
-		reason = "maintenance_failed"
-	}
 	var samples []health.Sample
 	if m := report.Maintain; m != nil {
-		count += m.Filled
-		if m.Failed > 0 {
-			reason = "maintenance_failed"
-		} else if reason == "" && m.NoSource > 0 {
-			reason = "no_source"
-		}
 		for _, s := range m.Sources {
 			if s.LastAttempt.IsZero() {
 				continue
@@ -246,5 +306,5 @@ func (c *saveController) recordMaintenance(report *pipeline.RunReport, err error
 			}
 		}
 	}
-	saveSamples(dir, time.Now(), append(samples, roundSample("maintenance", interval, count, reason))...)
+	saveSamples(dir, time.Now(), append(samples, maintenanceSample(report, interval))...)
 }

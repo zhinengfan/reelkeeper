@@ -425,12 +425,7 @@ func (s *saveCycle) run(ctx context.Context, check <-chan struct{}, publish func
 			if err != nil || len(result.Errors) > 0 {
 				return len(result.Created), "plan_failed"
 			}
-			for _, w := range result.Waiting {
-				if w.Reason == "capacity" || w.Reason == "episode_date_pending" {
-					return len(result.Created), w.Reason
-				}
-			}
-			return len(result.Created), ""
+			return len(result.Created), planIssue(result)
 		}},
 		executor,
 	}

@@ -98,8 +98,7 @@ func (m *maintainer) run(ctx context.Context) (*pipeline.MaintainReport, error) 
 				continue
 			}
 			if before.waiting(c, m.state.now(), m.state.recovered) {
-				report.Cooling++
-				report.Reasons[before.reason]++
+				before.recordCooling(report)
 				continue
 			}
 			pending = append(pending, c)
@@ -237,8 +236,7 @@ func (m *maintainer) candidates(ctx context.Context, report *pipeline.MaintainRe
 					due = append(due, c)
 					continue
 				}
-				report.Cooling++
-				report.Reasons[h.reason]++
+				h.recordCooling(report)
 				continue
 			}
 			if len(c.missing) > 0 {
