@@ -314,6 +314,9 @@ func (t *transfer) confirmBindings(ctx context.Context, primary registry.Downloa
 		if err != nil {
 			return primary, "job", err
 		}
+		if job.Paused() {
+			continue
+		}
 		a, err := r.cfg.Store.GetAttempt(ctx, b.AttemptID)
 		if err != nil {
 			return primary, "attempt", err

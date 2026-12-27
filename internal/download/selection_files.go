@@ -206,6 +206,9 @@ func (t *transfer) wanted(ctx context.Context, files []ExternalFile) (map[string
 		if err != nil {
 			return nil, err
 		}
+		if b.LedgerState == registry.AttemptEpisodePlanned && job.Paused() {
+			continue
+		}
 		auth, err := t.runner.authorize(ctx, job)
 		if deniedGrant(err) {
 			continue

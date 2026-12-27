@@ -64,7 +64,7 @@ rk agent status --json
 | 解释进度 | `{"action":"why","tmdb":123,"season":2,"episode":3}` | 只可预览 |
 | 补一集 | `{"action":"submit","tmdb":123,"season":2,"episode":3}` | 需匹配已授权计划或允许手动指定。省略 `episode` 会检查整季 |
 | 暂停 | `{"action":"pause","job_id":7,"if_version":2}` | 只限尚未提交的排队或搜索任务 |
-| 重试 | `{"action":"retry","job_id":7,"if_version":3}` | 仅恢复失败或由 Agent 暂停的任务。须保有原授权、当前保存规则许可及可用的下载定时器 |
+| 重试 | `{"action":"retry","job_id":7,"if_version":3}` | 恢复失败、由 Agent 暂停或等待人工核对的任务。遇到 `submission_review` 或 `verification_review`，先修好下载器或验片工具，再重试原任务。仍需原授权、当前保存规则许可及可用的下载定时器 |
 | 修改偏好 | `{"action":"preference","preferred":"1080p"}` | 仅更新面板管理的保存偏好。新任务按新偏好选片。已有任务、收藏授权和最低画质要求保持不变 |
 
 有种子文件时，管理员可单独开放受限收件目录。以文件 SHA-256 的 64 位小写十六进制值为文件名，后缀 `.torrent`，放到服务的 `inbox/`。提交草稿的 `inbox_id` 填摘要。仅在获准接受未知做种人数时加入 `"accept_unknown_seeders":true`。服务会核对文件摘要、选集和授权。分享链接、令牌、账号及目录不进入草稿。

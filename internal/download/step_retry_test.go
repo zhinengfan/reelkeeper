@@ -137,3 +137,27 @@ func TestBTProbeFailureResumesExistingFile(t *testing.T) {
 		t.Fatal("did not resume original BT episode")
 	}
 }
+
+func TestSubmissionReviewKeepsSiblingOutOfSelection(t *testing.T) {
+	f, a := packFixture(t)
+	f.policy.cfg.MaxAttempts = 1
+	h := a.addPack(t, f, "A", 11, 14)
+	f.cfg.Adapter = rejectedAdd{a}
+	ids := packJobs(t, f, 12, 13)
+	packStep(t, f, ids, 0)
+	held := packStep(t, f, ids, 0)
+	if !held.Paused() || strValue(held.WaitReason) != registry.SubmissionReview {
+		t.Fatal("expected first episode to require review", held.State, strValue(held.WaitReason))
+	}
+	f.cfg.Adapter = a
+	active := packStep(t, f, ids, 1)
+	before, err := f.st.GetJob(f.ctx, held.ID)
+	if err != nil || !before.Paused() || before.Version != held.Version || active.State != registry.JobDownloading || !slices.Equal(a.selected(h), []int{13}) || a.starts != 1 || a.submit != 1 {
+		t.Fatalf("held=%s sibling=%s files=%v adds=%d starts=%d err=%v", before.State, active.State, a.selected(h), a.submit, a.starts, err)
+	}
+	retryAfterReview(t, f, before)
+	resumed := packStep(t, f, ids, 0)
+	if resumed.State != registry.JobDownloading || !slices.Equal(a.selected(h), []int{12, 13}) || a.submit != 1 {
+		t.Fatalf("retried=%s files=%v adds=%d", resumed.State, a.selected(h), a.submit)
+	}
+}
