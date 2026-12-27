@@ -123,8 +123,8 @@ func (m *maintainer) record(c maintainCandidate, row *pipeline.MaintainRow) {
 		if h.metadataDue.IsZero() {
 			h.metadataDue = s.now().Add(maintainMetadataInterval)
 		}
-		if paused, until := m.sourcesPaused(); paused {
-			h.retryAt = until
+		if blocker := m.sourceBlocker(); blocker != nil {
+			h.retryAt = blocker.RetryAt
 		}
 	}
 	row.RetryAt = h.retryAt
@@ -135,24 +135,23 @@ func sourcePaused(status pipeline.MaintainSource, now time.Time) bool {
 	return status.Failures > 0 && (status.RetryAt == nil || now.Before(*status.RetryAt))
 }
 
-// A missing probe time means every remaining site needs operator action.
-func (m *maintainer) sourcesPaused() (bool, *time.Time) {
+func (m *maintainer) sourceBlocker() *pipeline.MaintainSource {
 	f := m.stack.finder
 	if f == nil || len(f.sites) == 0 || m.opts.dryRun {
-		return false, nil
+		return nil
 	}
 	now := m.state.now()
-	var first *time.Time
+	var first *pipeline.MaintainSource
 	for _, site := range f.sites {
 		status := m.state.sources[site.Key]
 		if !sourcePaused(status, now) {
-			return false, nil
+			return nil
 		}
-		if status.RetryAt != nil && (first == nil || status.RetryAt.Before(*first)) {
-			first = status.RetryAt
+		if first == nil || status.RetryAt != nil && (first.RetryAt == nil || status.RetryAt.Before(*first.RetryAt)) {
+			first = &status
 		}
 	}
-	return true, first
+	return first
 }
 
 func cmsFailure(err error) string {

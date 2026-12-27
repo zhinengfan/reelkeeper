@@ -181,8 +181,12 @@ func (s *Service) openLocked() (Opening, error) {
 	if s.opts.TLSConfig != nil {
 		ln = tls.NewListener(ln, s.opts.TLSConfig)
 	}
+	u, err := url.Parse(origin)
+	if err != nil {
+		_ = ln.Close()
+		return Opening{}, ErrListen
+	}
 	lifetime, cancel := context.WithCancel(context.Background())
-	u, _ := url.Parse(origin) // Validated at startup or constructed from the TCP address.
 	// Browser origins omit the default port.
 	if u.Scheme == "https" && u.Port() == "443" || u.Scheme == "http" && u.Port() == "80" {
 		u.Host = strings.TrimSuffix(u.Host, ":"+u.Port())

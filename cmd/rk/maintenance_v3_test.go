@@ -532,3 +532,23 @@ func TestMaintainF8MediaRootFailureBeforeWrite(t *testing.T) {
 		t.Fatalf("media root changed: %v", err)
 	}
 }
+
+func TestMaintainWaitsForSourcePermission(t *testing.T) {
+	env := newFullSeasonEnv(t, "one")
+	var calls atomic.Int32
+	stack := withMaintenanceFault(t, env, func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		w.WriteHeader(http.StatusUnauthorized)
+	})
+	seedAvailableWithEpisode(t, env, 1, "授权甲", 1, []int{2})
+	first := env.runRound(t, stack).Maintain
+	if first.Failed != 1 || len(first.Rows) != 1 || first.Rows[0].RetryAt != nil ||
+		len(first.Sources) != 1 || first.Sources[0].Reason != "access_denied" {
+		t.Fatalf("expected permission failure without timed retry: %+v", first)
+	}
+	seedAvailableWithEpisode(t, env, 2, "授权乙", 2, []int{2})
+	next := env.runRound(t, stack).Maintain
+	if next.Failed != 0 || next.Others != 0 || next.Cooling != 2 || calls.Load() != 1 {
+		t.Fatalf("repeated unauthorized source: %+v calls=%d", next, calls.Load())
+	}
+}

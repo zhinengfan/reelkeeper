@@ -127,7 +127,7 @@ func (m *maintainer) run(ctx context.Context) (*pipeline.MaintainReport, error) 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if paused, _ := m.sourcesPaused(); paused {
+		if m.sourceBlocker() != nil {
 			report.Cooling += len(selected) - i + report.Deferred
 			report.Deferred = 0
 			break

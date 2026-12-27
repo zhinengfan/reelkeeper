@@ -323,10 +323,11 @@ func (s *saveCycle) run(ctx context.Context, check <-chan struct{}, publish func
 		s.ops, slots = download.ForService(r)
 	}
 	type stage struct {
-		name  string
-		state *stageStatus
-		next  time.Time
-		run   func(context.Context) (int, string)
+		name    string
+		state   *stageStatus
+		next    time.Time
+		pending bool
+		run     func(context.Context) (int, string)
 	}
 	executor := &stage{name: "download", state: &s.status.Download, run: func(ctx context.Context) (int, string) {
 		result, err := s.ops.RunDue(ctx, 0)
@@ -392,7 +393,7 @@ func (s *saveCycle) run(ctx context.Context, check <-chan struct{}, publish func
 		if job != executor {
 			job.next = now.Add(state.Interval)
 		}
-		if !job.next.IsZero() {
+		if !job.pending {
 			state.Next = job.next.Unix()
 		}
 		s.health.finish(job.name, *state)
@@ -413,20 +414,20 @@ func (s *saveCycle) run(ctx context.Context, check <-chan struct{}, publish func
 	for ctx.Err() == nil {
 		force = takeCheck() || force
 		now := time.Now()
-		again := false
+		recheckAfterRun := false
 		var earliest time.Time
 		for _, job := range stages {
 			state := job.state
 			if state.Interval <= 0 || job.run == nil || ctx.Err() != nil {
 				continue
 			}
-			if force || !now.Before(job.next) {
+			if force || job.pending || !now.Before(job.next) {
 				if job == executor && running == slots {
-					// Keep one due tick. Only a completion can free a slot.
-					job.next = time.Time{}
+					job.pending = true
 					state.Next = 0
 					continue
 				}
+				job.pending = false
 				state.Running = true
 				state.Next = 0
 				if job == executor {
@@ -435,8 +436,7 @@ func (s *saveCycle) run(ctx context.Context, check <-chan struct{}, publish func
 				}
 				publish(s.status)
 				if job == executor {
-					// Finish a serial round before replaying a check from sync or plan.
-					again = slots == 1 && takeCheck()
+					recheckAfterRun = slots == 1 && takeCheck()
 					running++
 					go func(ctx context.Context) {
 						count, reason := executor.run(ctx)
@@ -454,7 +454,7 @@ func (s *saveCycle) run(ctx context.Context, check <-chan struct{}, publish func
 		if earliest.IsZero() && running == 0 {
 			return
 		}
-		force = again
+		force = recheckAfterRun
 		var timer <-chan time.Time
 		var wake *time.Timer
 		if !earliest.IsZero() {
