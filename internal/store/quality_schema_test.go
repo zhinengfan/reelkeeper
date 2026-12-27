@@ -71,21 +71,20 @@ INSERT INTO download_attempt_episode(attempt_id,season,episode,state,measured_qu
 		t.Fatal(err)
 	}
 	check(preview)
-	preview.Close()
-	existing, err := OpenExisting(ctx, path)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := existing.WithUnprotectedSaveCoordinate(ctx, 101, 1, 1, func() error {
+	if err := preview.WithUnprotectedSaveCoordinate(ctx, 101, 1, 1, func() error {
 		t.Fatal("lost save protection")
 		return nil
 	}); !errors.Is(err, ErrSaveIntentProtected) {
 		t.Fatalf("v3 coordinate protection: %v", err)
 	}
-	existing.Close()
+	preview.Close()
+	requireWriteRefusal(t, path, ErrSchemaIncompatible)
 	var version int
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 3 {
 		t.Fatalf("preview migrated database: %d, %v", version, err)
+	}
+	if err := upgradeFixture(t, path, 3); err != nil {
+		t.Fatal(err)
 	}
 	for range 2 {
 		s, err := Open(path)
@@ -152,6 +151,9 @@ func TestQualityMigrationKeepsMalformedV2GrantInert(t *testing.T) {
 	if _, err := db.Exec(`PRAGMA user_version=2;
 INSERT INTO download_job(media_type,tmdb_id,season,episode,target_quality,state,version,created_at,updated_at,authorization,intent_id,intent_revision)
 VALUES('tv',42,1,1,'2160p','failed',7,1,1,'manual',7,1)`); err != nil {
+		t.Fatal(err)
+	}
+	if err := upgradeFixture(t, path, 2); err != nil {
 		t.Fatal(err)
 	}
 	s, err := Open(path)

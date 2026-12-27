@@ -16,9 +16,10 @@ import (
 	"modernc.org/sqlite"
 )
 
-// ErrSchemaIncompatible marks a read-only open that found an older registry
-// schema. The wrapped SchemaError names the first missing column.
-var ErrSchemaIncompatible = errors.New("store: registry schema is not supported; initialize a fresh data directory")
+// ErrSchemaIncompatible reports a schema unsupported by the requested operation.
+var ErrSchemaIncompatible = errors.New("store: registry schema is not supported")
+
+const upgradeInstructions = "Run rk db preflight, then use rk db maintenance to back up and upgrade an isolated copy"
 
 // SchemaError names one missing piece of the schema.
 type SchemaError struct {
@@ -112,8 +113,7 @@ func OpenReadOnly(path string, requiredTables ...string) (*Store, error) {
 	if err := s.verifyReadSchema(requiredTables); err != nil {
 		_ = db.Close()
 		if errors.Is(err, ErrSchemaIncompatible) {
-			return nil, fmt.Errorf("open read-only registry %q: %w"+
-				". Read-only preview cannot migrate the registry. Upgrade first with a write command such as rk episode dates --apply or rk library reconcile --apply", path, err)
+			return nil, fmt.Errorf("open read-only registry %q: %w. Read-only preview cannot migrate the registry. %s", path, err, upgradeInstructions)
 		}
 		return nil, fmt.Errorf("open read-only registry %q: %w", path, err)
 	}
@@ -121,7 +121,8 @@ func OpenReadOnly(path string, requiredTables ...string) (*Store, error) {
 }
 
 type readOnlyRegistry struct {
-	path string
+	path        string
+	versionOnly bool
 }
 
 var registrySQLiteDriver = &sqlite.Driver{}
@@ -141,7 +142,7 @@ func (r readOnlyRegistry) Connect(context.Context) (driver.Conn, error) {
 	var conn sqliteConnection
 	var snapshot *registrySnapshot
 	if wal {
-		conn, snapshot, err = openReadOnlyWAL(r.path, source)
+		conn, snapshot, err = openReadOnlyWAL(r.path, source, r.versionOnly)
 	} else {
 		conn, err = openSQLiteConnection(readOnlySQLiteURI(r.path, false))
 	}

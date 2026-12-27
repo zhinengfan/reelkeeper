@@ -68,7 +68,7 @@ WHERE state IN ('prepared','published','rolling_back');
 	return err
 }
 
-// Read-only previews and OpenExisting can still see a v2 or v3 database.
+// Read-only previews can still see a v2 or v3 database.
 func hasFavoriteSchema(ctx context.Context, q queryer) (bool, error) {
 	var version int
 	err := q.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version)

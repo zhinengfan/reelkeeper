@@ -44,8 +44,7 @@ func TestPreflightV3AndAtomicUpgrade(t *testing.T) {
 	if err != nil || report.Version != 3 || report.Target != 4 || report.Jobs != 2 || report.Unbound != 1 || len(report.Conflicts) != 1 || report.Unknown != 1 || report.SharedHashes != 1 || len(report.Instances) != 1 {
 		t.Fatalf("%+v %v", report, err)
 	}
-	if bad, err := Open(path); err == nil {
-		bad.Close()
+	if err := upgradeFixture(t, path, 3); err == nil {
 		t.Fatal("migration with a conflicting index succeeded")
 	}
 	var version, fields int
@@ -53,6 +52,9 @@ func TestPreflightV3AndAtomicUpgrade(t *testing.T) {
 		t.Fatalf("partial migration v%d columns=%d %v", version, fields, err)
 	}
 	if _, err := db.Exec("DROP INDEX ix_download_hash"); err != nil {
+		t.Fatal(err)
+	}
+	if err := upgradeFixture(t, path, 3); err != nil {
 		t.Fatal(err)
 	}
 	s, err := Open(path)

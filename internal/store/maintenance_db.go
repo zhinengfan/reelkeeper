@@ -55,13 +55,17 @@ func backupSQLite(ctx context.Context, conn *sql.Conn, path string) error {
 	})
 }
 
-func upgradeMaintenanceDB(ctx context.Context, dir string) error {
-	db, err := sql.Open("sqlite", dataSourceName(filepath.Join(dir, "registry.db"))+"&mode=rw")
+func (backup maintenanceManifest) upgradeMaintenanceDB(ctx context.Context, backupDir, dir string) error {
+	path, err := backup.stagedRegistryPath(backupDir, dir)
+	if err != nil {
+		return err
+	}
+	db, err := sql.Open("sqlite", dataSourceName(path)+"&mode=rw")
 	if err != nil {
 		return err
 	}
 	s := Store{db: db, path: "registry.db"}
-	return errors.Join(s.openSchema(ctx), s.Close())
+	return errors.Join(s.installSchema(ctx, backup.Registry.Version), s.Close())
 }
 
 type maintenanceSnapshot struct {

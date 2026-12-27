@@ -107,42 +107,42 @@ func upgradeBackup(dir, migrationID string) (maintenanceManifest, error) {
 	return backup, nil
 }
 
-func (backup maintenanceManifest) openStagedUpgrade(ctx context.Context, backupDir, dir string) (*Store, error) {
+func (backup maintenanceManifest) stagedRegistryPath(backupDir, dir string) (string, error) {
 	dir, err := maintenanceSource(dir, true)
 	if err != nil {
-		return nil, err
+		return "", err
 	}
 	control := filepath.Join(dir, maintenanceDir)
 	info, err := os.Lstat(control)
 	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
-		return nil, errMaintenanceCopy
+		return "", errMaintenanceCopy
 	}
 	entries, err := os.ReadDir(control)
 	if err != nil || len(entries) != 0 {
-		return nil, errMaintenanceCopy
+		return "", errMaintenanceCopy
 	}
 	path := filepath.Join(dir, "registry.db")
 	saved, err := os.Lstat(filepath.Join(backupDir, "registry.db"))
 	if err != nil {
-		return nil, errMaintenanceCopy
+		return "", errMaintenanceCopy
 	}
 	staged, err := os.Lstat(path)
 	if err != nil || os.SameFile(saved, staged) {
-		return nil, errMaintenanceCopy
+		return "", errMaintenanceCopy
 	}
 	// The original volume may be offline, but its database must never
 	// become writable through a hard link in the staged directory.
 	original, err := os.Stat(filepath.Join(backup.OriginalDir, "registry.db"))
 	if !errors.Is(err, os.ErrNotExist) && (err != nil || os.SameFile(original, staged)) {
-		return nil, errMaintenanceCopy
+		return "", errMaintenanceCopy
 	}
-	s, err := openExisting(ctx, path)
+	return path, nil
+}
+
+func (backup maintenanceManifest) openStagedUpgrade(ctx context.Context, backupDir, dir string) (*Store, error) {
+	path, err := backup.stagedRegistryPath(backupDir, dir)
 	if err != nil {
 		return nil, err
 	}
-	if s.legacyDownload {
-		s.Close()
-		return nil, ErrSchemaIncompatible
-	}
-	return s, nil
+	return openWriter(ctx, path, false)
 }

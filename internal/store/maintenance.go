@@ -134,10 +134,10 @@ func checkNewRegistry(path string) error {
 }
 
 func (s *Store) CheckDispatch() error {
-	return checkWritableRegistry(s.path, false)
+	return checkWritableRegistry(context.Background(), s.path, false)
 }
 
-func checkWritableRegistry(path string, beforeOpen bool) error {
+func checkWritableRegistry(ctx context.Context, path string, beforeOpen bool) error {
 	if isMemoryPath(path) {
 		return nil
 	}
@@ -154,7 +154,10 @@ func checkWritableRegistry(path string, beforeOpen bool) error {
 			return ErrMaintenance
 		}
 	}
-	return checkDispatchFile(path, beforeOpen)
+	if err := checkDispatchFile(path, beforeOpen); err != nil || !beforeOpen {
+		return err
+	}
+	return checkVersionBeforeWrite(ctx, path)
 }
 
 func (m Maintenance) Backup(ctx context.Context) (MaintenanceReport, error) {
@@ -270,7 +273,7 @@ func (m Maintenance) stage(ctx context.Context, operation string) (MaintenanceRe
 	}
 	manifest.Operation = operation
 	if operation == "upgrade" {
-		if err := upgradeMaintenanceDB(ctx, target); err != nil {
+		if err := manifest.upgradeMaintenanceDB(ctx, dir, target); err != nil {
 			return out, err
 		}
 		if m.Migrate != nil {

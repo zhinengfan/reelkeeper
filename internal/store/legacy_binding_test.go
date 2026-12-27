@@ -104,7 +104,7 @@ func TestLegacyBindingRollback(t *testing.T) {
 func TestLegacyBindingOnlyDuringUpgrade(t *testing.T) {
 	ctx := context.Background()
 	src := maintenanceFixture(t, 3)
-	if err := upgradeMaintenanceDB(ctx, src.Dir); err != nil {
+	if err := upgradeFixture(t, filepath.Join(src.Dir, "registry.db"), 3); err != nil {
 		t.Fatal(err)
 	}
 	legacyBindingSQL(t, src.Dir, legacyBindingJobs)
@@ -169,7 +169,7 @@ func TestLegacyBindingOnlyDuringUpgrade(t *testing.T) {
 func TestLegacyBindingVerifyRejectsReplacedRoute(t *testing.T) {
 	ctx := context.Background()
 	src := maintenanceFixture(t, 3)
-	if err := upgradeMaintenanceDB(ctx, src.Dir); err != nil {
+	if err := upgradeFixture(t, filepath.Join(src.Dir, "registry.db"), 3); err != nil {
 		t.Fatal(err)
 	}
 	legacyBindingSQL(t, src.Dir, "UPDATE download_job SET route='original'")

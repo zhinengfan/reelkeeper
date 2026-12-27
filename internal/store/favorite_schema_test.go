@@ -56,6 +56,9 @@ func TestFavoriteUpgradeV3ReadOnlyAndLegacyGrant(t *testing.T) {
 	if err := db.QueryRow("PRAGMA user_version").Scan(&version); err != nil || version != 3 {
 		t.Fatalf("read-only upgrade=%d %v", version, err)
 	}
+	if err := upgradeFixture(t, path, 3); err != nil {
+		t.Fatal(err)
+	}
 	for i := 0; i < 2; i++ {
 		s, err := Open(path)
 		if err != nil {
@@ -93,8 +96,7 @@ func TestFavoriteUpgradeFailurePreservesV3(t *testing.T) {
 	if _, err := db.Exec("CREATE TABLE artifact_retention(unexpected TEXT)"); err != nil {
 		t.Fatal(err)
 	}
-	if s, err := Open(path); err == nil {
-		s.Close()
+	if err := upgradeFixture(t, path, 3); err == nil {
 		t.Fatal("opened incompatible retention schema")
 	}
 	var intact bool

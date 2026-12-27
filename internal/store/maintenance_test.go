@@ -103,15 +103,7 @@ func TestMaintenanceIsolatedRecovery(t *testing.T) {
 				t.Fatal("external work may have started since backup")
 			}
 			path := filepath.Join(review.Dir, "registry.db")
-			for _, open := range []func() (*Store, error){
-				func() (*Store, error) { return Open(path) },
-				func() (*Store, error) { return OpenExisting(ctx, path) },
-			} {
-				if st, err := open(); !errors.Is(err, ErrMaintenance) {
-					st.Close()
-					t.Fatalf("writable connection to unreconciled copy: %v", err)
-				}
-			}
+			requireWriteRefusal(t, path, ErrMaintenance)
 			clear := MaintenanceReview{Downloaders: "clear", Drives: "clear", Selections: "clear", Files: "clear"}
 			pending := clear
 			pending.Downloaders = "accepted"
@@ -124,11 +116,13 @@ func TestMaintenanceIsolatedRecovery(t *testing.T) {
 			if _, err := review.Reconcile(ctx, clear); err != nil || CheckDispatch(review.Dir) != nil {
 				t.Fatalf("explicit resolution failed: %v", err)
 			}
+			requireWriteRefusal(t, path, ErrSchemaIncompatible)
 			m.Target = filepath.Join(filepath.Dir(m.Target), "upgraded")
 			upgraded, err := m.Upgrade(ctx)
 			if err != nil || upgraded.Registry.Version != 4 || upgraded.Registry.Jobs != 1 || upgraded.Registry.Titles != 1 {
 				t.Fatalf("upgrade: %+v %v", upgraded, err)
 			}
+			requireWriteRefusal(t, filepath.Join(m.Target, "registry.db"), ErrMaintenance)
 			events, err := OpenReadOnly(filepath.Join(m.Target, "registry.db"))
 			if err != nil {
 				t.Fatal(err)
@@ -231,6 +225,7 @@ func TestMaintenanceNeverApprovesAnInterruptedUpgrade(t *testing.T) {
 	if !errors.Is(CheckDispatch(failed.Dir), ErrMaintenance) {
 		t.Fatal("interrupted migration unblocked")
 	}
+	requireWriteRefusal(t, filepath.Join(failed.Dir, "registry.db"), ErrMaintenance)
 	m.Target = filepath.Join(filepath.Dir(m.Dir), "recovered")
 	report, err := m.Restore(ctx)
 	if err != nil || report.Registry.Version != 3 {
@@ -514,7 +509,7 @@ func TestMaintenanceDispatchRejectsRegistryAlias(t *testing.T) {
 func TestMaintenanceUnknownDriveReceipt(t *testing.T) {
 	ctx := context.Background()
 	source := maintenanceFixture(t, 3)
-	if err := upgradeMaintenanceDB(ctx, source.Dir); err != nil {
+	if err := upgradeFixture(t, filepath.Join(source.Dir, "registry.db"), 3); err != nil {
 		t.Fatal(err)
 	}
 	db, err := sql.Open("sqlite", filepath.Join(source.Dir, "registry.db"))
