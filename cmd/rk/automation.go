@@ -13,6 +13,7 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/lifecycle"
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
+	"github.com/zhinengfan/reelkeeper/internal/setup"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
@@ -44,6 +45,15 @@ func (s *stageStatus) every(interval, fallback time.Duration) {
 	s.Interval, s.Seconds, s.Reason = interval, int64(interval/time.Second), ""
 }
 
+func librarySyncEnabled(doc *config.Sources) bool {
+	if doc.FNTv.SyncUserState != nil {
+		return doc.SyncUserStateEnabled()
+	}
+	ref := doc.Automation.FavoriteRef
+	return fntvBase("", doc) != "" || doc.FNTv.Credential != "" || setup.LibraryManaged() ||
+		(ref != "" && ref != setup.FollowDisabled)
+}
+
 func saveIntervals(doc *config.Sources, opts *serveOptions) saveStatus {
 	conf := doc.Automation
 	var state saveStatus
@@ -55,7 +65,7 @@ func saveIntervals(doc *config.Sources, opts *serveOptions) saveStatus {
 		state.Sync.every(conf.SyncInterval, defaultAutoInterval)
 		state.Plan.every(conf.PlanInterval, defaultAutoInterval)
 		state.Download.every(conf.DownloadInterval, time.Minute)
-		if !doc.SyncUserStateEnabled() {
+		if !librarySyncEnabled(doc) {
 			state.Sync.block("sync_user_state_disabled")
 		}
 		if opts.autoExplicit && opts.autoInterval <= 0 {

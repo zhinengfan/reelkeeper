@@ -16,7 +16,7 @@ import (
 )
 
 func TestSaveIntervalsRespectDeployment(t *testing.T) {
-	doc := &config.Sources{}
+	doc := &config.Sources{FNTv: config.FNTVConfig{Base: "https://library.invalid"}}
 	off := saveIntervals(doc, &serveOptions{autoInterval: time.Minute})
 	if off.Download.Interval != 0 || off.Plan.Interval != 0 {
 		t.Fatal("old settings silently started saving")
@@ -36,13 +36,46 @@ func TestSaveIntervalsRespectDeployment(t *testing.T) {
 	}
 }
 
+func TestSavingWithoutLibraryDoesNotRequireSync(t *testing.T) {
+	for _, name := range []string{"FNTV_BASE", "FNTV_TOKEN", "FNTV_AUTHX_SALT", "FNTV_AUTHX_API_KEY"} {
+		t.Setenv(name, "")
+	}
+	doc := &config.Sources{FNTv: config.FNTVConfig{MediaRoot: t.TempDir()}}
+	doc.Automation.Enabled = true
+	check := func(wantSync bool) {
+		t.Helper()
+		s := saveIntervals(doc, &serveOptions{})
+		if (s.Sync.Interval > 0) != wantSync || (!wantSync && s.Sync.Reason != "sync_user_state_disabled") || s.Download.Interval == 0 || s.Plan.Interval == 0 {
+			t.Fatalf("sync enabled want %v, stages %+v", wantSync, s)
+		}
+	}
+	check(false)
+	doc.Automation.FavoriteRef = "off"
+	check(false)
+	doc.Automation.FavoriteRef = "active"
+	check(true)
+	doc.Automation.FavoriteRef = ""
+	doc.FNTv.Credential = "configured"
+	check(true)
+	doc.FNTv.Credential = ""
+	enabled := true
+	doc.FNTv.SyncUserState = &enabled
+	check(true)
+	doc.FNTv.SyncUserState = nil
+	t.Setenv("FNTV_BASE", "https://library.invalid")
+	check(true)
+	enabled = false
+	doc.FNTv.SyncUserState = &enabled
+	check(false)
+}
+
 func TestSaveCycleMergesTriggersAndReadsOneReport(t *testing.T) {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	controller := newSaveController(nil, &serveOptions{})
 	ops := &fakeDownloadOps{}
 	cycle := saveCycle{ops: ops, reports: &controller.reports}
-	cycle.status = saveIntervals(&config.Sources{Services: config.Services{Automation: config.Automation{Enabled: true}}}, &serveOptions{})
+	cycle.status = saveIntervals(&config.Sources{FNTv: config.FNTVConfig{Base: "https://library.invalid"}, Services: config.Services{Automation: config.Automation{Enabled: true}}}, &serveOptions{})
 	syncs := 0
 	cycle.sync = func(context.Context) (int, string) {
 		syncs++
@@ -76,6 +109,7 @@ func TestSavedSettingsActivateWithoutPlaybackOrRestart(t *testing.T) {
 		t.Skip("requires a platform with statfs")
 	}
 	e := newWiringEnv(t)
+	t.Setenv("FNTV_BASE", "https://library.invalid")
 	t.Setenv("FNTV_TOKEN", "")
 	t.Setenv("TMDB_API_KEY", "")
 	path := e.sourcesYAML(t, e.goodBTEntries())

@@ -84,7 +84,7 @@ rk episode fetch --source pan --tmdb-id 123 --season 1 --episodes 2 --instance p
 | `rk library sync` | `--base`、`FNTV_BASE`、`sources.yaml` 的 `fntv.base`。 |
 | `rk scan trigger` | `--base`、`FNTV_BASE`、`sources.yaml` 的 `fntv.base`、内置默认值。 |
 
-没有可用令牌时，同步命令跳过同步并返回成功，主动扫描命令报错。`fntv.sync_user_state: false` 关闭服务定时同步，仍可手动同步。扫描返回 `triggered: true` 仅表示请求已受理。进度和结果以媒体服务器为准。
+只填写媒体目录不会启用飞牛影视同步。配置服务地址、凭据或收藏跟随后，服务默认开启同步。没有可用令牌时，同步命令跳过同步并返回成功，主动扫描命令报错。`fntv.sync_user_state: false` 关闭服务定时同步，仍可手动同步。扫描返回 `triggered: true` 仅表示请求已受理。进度和结果以媒体服务器为准。
 
 ## 输出与退出码
 

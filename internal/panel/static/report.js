@@ -176,7 +176,7 @@ function stageRows(box, report, preview) {
     const active = running || next || last;
     let status = "未确认";
     let tone = "pending";
-    if (code === "disabled") {
+    if (["disabled", "sync_disabled", "sync_user_state_disabled", "download_auto_disabled"].includes(code)) {
       status = "已关闭";
       tone = "off";
     } else if (code) {

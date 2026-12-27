@@ -580,12 +580,10 @@ func newRoundLibrarySync(sourcesPath string, logf func(string, ...any)) *roundLi
 
 	doc, err := config.LoadSources(sourcesPath)
 	if err != nil {
-		// loadPlaySites already refused an unreadable document at startup, so this
-		// branch is unreachable in practice. Keep the default (on) and let the
-		// token / address checks below produce the skip reason.
-		doc = &config.Sources{}
+		sync.skipReason = "could not read sources"
+		return sync
 	}
-	sync.enabled = doc.SyncUserStateEnabled()
+	sync.enabled = librarySyncEnabled(doc)
 	if !sync.enabled {
 		return sync
 	}

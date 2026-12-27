@@ -285,8 +285,18 @@ function discard(label, action) {
   dialog(label, "这会丢弃尚未应用的设置和新输入的凭据。", "确认" + label, action);
 }
 
-async function load(index = 0) {
-  const data = await request("status");
+async function load(index = 0, appliedRevision) {
+  let data = await request("status");
+  if (appliedRevision) {
+    for (const delay of [100, 250, 450, 750, 850]) {
+      if (data.revision !== appliedRevision || data.reason || data.restart_required) break;
+      const snapshot = data.business_health?.snapshot;
+      const firstCopy = snapshot?.state === "missing" && !snapshot.last_attempt_at;
+      if (data.running_revision === appliedRevision && !firstCopy) break;
+      await new Promise(resolve => setTimeout(resolve, delay));
+      data = await request("status");
+    }
+  }
   if (!data.draft || !data.revision || !csrf) throw new Error("Invalid status");
   loading("");
   mount(data, index);
@@ -367,7 +377,7 @@ function apply(input) {
     const saved = input.draft.takeover ? "已接管原有收藏。" : "更改已保存。";
     disconnect();
     try {
-      await load(3);
+      await load(3, report.revision);
     } catch {
       access(saved, "暂时无法读取新状态，请重新连接核对。", "重新读取");
       return;
