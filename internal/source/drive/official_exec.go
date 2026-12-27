@@ -50,6 +50,10 @@ func (b *officialBuffer) Write(p []byte) (int, error) {
 	return n, err
 }
 
+func (d *Official) toolPath() string {
+	return filepath.Dir(d.cfg.Executable) + ":/usr/bin:/bin"
+}
+
 func (d *Official) run(ctx context.Context, exe, stage string, args ...string) officialOutput {
 	timeout := d.cfg.Timeout
 	if timeout <= 0 {
@@ -71,7 +75,7 @@ func (d *Official) run(ctx context.Context, exe, stage string, args ...string) o
 	cmd.Dir = home
 	cmd.Env = []string{
 		"HOME=" + home, "XDG_CONFIG_HOME=" + filepath.Join(home, ".config"),
-		"PATH=" + filepath.Dir(d.cfg.Executable) + ":/usr/bin:/bin",
+		"PATH=" + d.toolPath(),
 		"LANG=C.UTF-8",
 	}
 	if stage != "" {
@@ -288,12 +292,27 @@ func (d *Official) Probe(ctx context.Context) (OfficialCapabilities, error) {
 	return c, err
 }
 
+// Baidu's login.sh needs one of these interpreters to validate a successful login.
+func baiduLoginRuntime(searchPath string) bool {
+	if _, err := exec.LookPath("/bin/bash"); err != nil {
+		return false
+	}
+	for _, dir := range filepath.SplitList(searchPath) {
+		for _, name := range []string{"python3", "node"} {
+			if _, err := exec.LookPath(filepath.Join(dir, name)); err == nil {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 func (d *Official) canAuthorize(ctx context.Context) bool {
 	if d.cfg.Provider == "quark" {
 		return d.supports(ctx, "login")
 	}
 	info, err := os.Stat(filepath.Join(d.cfg.SkillDir, "scripts", "login.sh"))
-	return err == nil && info.Mode().IsRegular() && d.supports(ctx, "login", "--auth-flow", "--auth-confirmed")
+	return err == nil && info.Mode().IsRegular() && baiduLoginRuntime(d.toolPath()) && d.supports(ctx, "login", "--auth-flow", "--auth-confirmed")
 }
 
 // Authorize runs only on administrator request. A Baidu confirmation is

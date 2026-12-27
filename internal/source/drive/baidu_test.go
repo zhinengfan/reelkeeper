@@ -7,6 +7,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -66,6 +68,27 @@ func (f *officialFixture) baiduDefaults() {
 	f.put("nested", `{"count":1,"has_more":false,"items":[{"fs_id":"33","path":"/season/Episode 3.mkv","is_dir":false,"size":4,"md5":"fe01ce2a7fbac8fafaed7c982a04e229"}]}`)
 	f.put("receipt", `{"code":0,"data":{"task_id":9007199254740995,"status":"submitted","dir":"/apps/bdpan/selected"}}`)
 	f.put("destination", baiduDestination)
+}
+
+func TestBaiduLoginChecksScriptTools(t *testing.T) {
+	for _, program := range []string{"node", "python3"} {
+		t.Run(program, func(t *testing.T) {
+			dir := t.TempDir()
+			tool := filepath.Join(dir, program)
+			if err := os.WriteFile(tool, []byte("#!/bin/sh\nexit 1\n"), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if baiduLoginRuntime(dir) {
+				t.Fatal("accepted a non-executable interpreter")
+			}
+			if err := os.Chmod(tool, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if !baiduLoginRuntime(dir) {
+				t.Fatal("rejected a supported interpreter in the private search path")
+			}
+		})
+	}
 }
 
 func TestBaiduConfirmationIsLocalAndSingleUse(t *testing.T) {

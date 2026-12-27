@@ -262,7 +262,8 @@ function driveEditor(box, original, onChange, authorize) {
     code.hidden = !quark || bound;
     clear.hidden = !bound;
     info.textContent = usingTool ?
-      (quark ? "请选择根目录或指定文件夹。" : "只允许 /apps/bdpan 或其子目录。") +
+      (quark ? "服务需要 Node.js 和夸克工具。请选择根目录或指定文件夹。" :
+        "服务需要百度工具、Bash 和 Python 3 或 Node.js。只允许 /apps/bdpan 或其子目录。") +
       "官方工具在服务的私有目录保存登录状态。停用不会撤销网盘权限。" :
       (directoryOnly ? "阿里云盘仅支持目录交接。" : "") + "请为每个账号使用独立的交接目录。只接收完成文件，保留原件。";
     message.textContent = original ? "已保存账号绑定。可检查授权，失效后用原账号重新授权。" :

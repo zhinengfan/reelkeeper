@@ -28,7 +28,7 @@ ReelKeeper 将每一集分别排队、验片和登记。文件可以来自网盘
 
 - **qBittorrent** 使用 Web API 地址、用户名、密码、保存路径和分类。合集要能停止添加、按文件选集并回读。若版本或能力检测失败，不启动整包。
 - **Transmission** 使用 RPC 地址及对应授权。支持的路径需要 RPC 17 的标签能力，能停止添加并核对所选文件和任务归属。
-- **飞牛下载** 在服务环境安装 `fnos-cli`，使用与实例 ID 同名、已授权的配置。当前可探测和交接完成的文件。尚不能可靠确认新任务归属时，由用户在飞牛下载，按下节交件。探测通过不会自动取得下单权限。
+- **飞牛下载** 按[飞牛的安装说明](https://github.com/fnnas-labs/fnos-cli-skill)准备 `fnos-cli`，让服务账号能在 `PATH` 中找到它，并使用与实例 ID 同名、已授权的配置。当前可探测和交接完成的文件。尚不能可靠确认新任务归属时，由用户在飞牛下载，按下节交件。探测通过不会自动取得下单权限。
 
 索引器和下载器分别配置。Prowlarr 按启用的索引器查询，某一来源超时会保留其他结果。Jackett 使用 Torznab 入口。遇到 `partial` 查看未完成的来源，`search_failed` 表示整次搜索失败。下载器可以不接搜索服务。
 
@@ -73,9 +73,14 @@ rk episode fetch --source pan --title '示例剧' --json
 
 | 网盘 | 工具与默认目录 | 可覆盖的环境变量 |
 | --- | --- | --- |
-| 百度 | `bdpan` 3.x，次版本至少 9。`/opt/reelkeeper/skills/baidu-drive` 的 `VERSION` 为 `v1.7.8` | `RK_BAIDU_EXECUTABLE`、`RK_BAIDU_SKILL_DIR` |
-| 夸克 | Node.js 16 或更高。`/opt/reelkeeper/skills/quarkclouddrive`，`SKILL.md` 标注 `1.0.26`，含 `scripts/quark-drive.cjs` | `RK_QUARK_EXECUTABLE`、`RK_QUARK_SKILL_DIR` |
+| [百度网盘](https://github.com/baidu-netdisk/bdpan-storage) | `bdpan` 3.9 或更新的 3.x 版本。`/opt/reelkeeper/skills/baidu-drive` 的 `VERSION` 为 `v1.7.8` | `RK_BAIDU_EXECUTABLE`、`RK_BAIDU_SKILL_DIR` |
+| [夸克网盘](https://github.com/quark-clouddrive/quarkclouddrive_offical) | Node.js 16 或更高。`/opt/reelkeeper/skills/quarkclouddrive`，`SKILL.md` 标注 `1.0.26`，含 `scripts/quark-drive.cjs` | `RK_QUARK_EXECUTABLE`、`RK_QUARK_SKILL_DIR` |
 | 阿里网盘 | 用已授权的客户端交付完整文件 | 无需额外工具配置 |
+
+只用[目录交件](#目录交件)时可以跳过这些工具和网盘登录。需要转存时，在服务所在的容器或主机里检查安装。把工具装到聊天用的电脑上，NAS 不会自动获得它们。
+
+- 百度的[登录脚本](https://github.com/baidu-netdisk/bdpan-storage/blob/main/skills/baidu-drive/scripts/login.sh)需要 `/bin/bash`，以及 `python3` 或 `node` 中的一种。请把解释器装在 `bdpan` 所在目录、`/usr/bin` 或 `/bin`。可执行文件名必须为 `bdpan`。
+- 夸克的 `RK_QUARK_EXECUTABLE` 指向 `node`。两个网盘的 `_SKILL_DIR` 都指向含有对应版本文件和 `scripts/` 的目录。更新工具后先在面板重新测试。
 
 覆盖路径必须是容器内绝对路径。只在服务进程参数与其他用户、Agent 和日志采集端隔离的环境中显式开启 `RK_DRIVE_PRIVATE_ARGS=1`。部分工具会通过进程参数接收私有分享信息。无法隔离时使用目录交件。
 
