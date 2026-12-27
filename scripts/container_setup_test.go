@@ -86,6 +86,9 @@ func TestContainerSetup(t *testing.T) {
 	addr.Close()
 	origin := "http://" + host
 	dir := t.TempDir()
+	if err := os.Mkdir(filepath.Join(dir, "media"), 0700); err != nil {
+		t.Fatal(err)
+	}
 	uid := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
 	env := service.Environment
 	id := string(docker("run", "-d", "--pull=never", "--read-only", "--tmpfs", "/tmp", "--user", uid,
@@ -122,13 +125,17 @@ func TestContainerSetup(t *testing.T) {
 		t.Fatal("interactive terminal did not receive setup instructions")
 	}
 	var csrf string
-	post := func(path string, v any) []byte {
+	request := func(path string, v any) []byte {
 		t.Helper()
-		raw, err := json.Marshal(v)
-		if err != nil {
-			t.Fatal(err)
+		method := http.MethodGet
+		var body bytes.Buffer
+		if v != nil {
+			method = http.MethodPost
+			if err := json.NewEncoder(&body).Encode(v); err != nil {
+				t.Fatal(err)
+			}
 		}
-		req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+"/api/"+path, bytes.NewReader(raw))
+		req, err := http.NewRequestWithContext(ctx, method, origin+"/api/"+path, &body)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -150,19 +157,72 @@ func TestContainerSetup(t *testing.T) {
 		return data
 	}
 	var pair struct{ CSRF string }
-	if err := json.Unmarshal(post("pair", map[string]string{"code": code}), &pair); err != nil || pair.CSRF == "" {
+	if err := json.Unmarshal(request("pair", map[string]string{"code": code}), &pair); err != nil || pair.CSRF == "" {
 		t.Fatal("pairing failed")
 	}
 	csrf = pair.CSRF
-	post("close", struct{}{})
+	var initial struct{ Revision string }
+	if err := json.Unmarshal(request("status", nil), &initial); err != nil || initial.Revision == "" {
+		t.Fatal("could not read initial setup revision")
+	}
+	change := map[string]any{
+		"request_id":    "setup-local",
+		"base_revision": initial.Revision,
+		"draft":         map[string]string{"media_root": "/data/media", "serve_url": "http://player.invalid:7570"},
+	}
+	var preview, saved struct {
+		Revision string
+		Applied  bool
+		Changes  []string
+	}
+	if err := json.Unmarshal(request("preview", change), &preview); err != nil || preview.Applied || len(preview.Changes) == 0 {
+		t.Fatal("setup preview did not list pending changes")
+	}
+	if err := json.Unmarshal(request("apply", change), &saved); err != nil || !saved.Applied || saved.Revision == "" || saved.Revision == initial.Revision {
+		t.Fatal("failed to save initial configuration")
+	}
+	request("close", struct{}{})
 	closed()
 	ready()
-	result := docker("run", "--rm", "--pull=never", "--network", "none", "--read-only", "--user", uid,
-		"-v", filepath.Join(dir, "config", "agent")+":/limited/agent:ro", image, "--config", "/limited", "agent", "status", "--json")
-	var status struct{ Revision string }
-	if json.Unmarshal(result, &status) != nil || status.Revision == "" || bytes.Contains(result, []byte(code)) {
-		t.Fatal("limited agent did not receive a redacted status")
+	configDir := filepath.Join(dir, "config")
+	for deadline := time.Now().Add(15 * time.Second); ; {
+		snapshots, err := filepath.Glob(filepath.Join(configDir, "db-snapshots", "*.db"))
+		if err == nil && len(snapshots) == 1 {
+			break
+		}
+		if err != nil || time.Now().After(deadline) {
+			t.Fatal("first verified registry snapshot did not appear")
+		}
+		time.Sleep(200 * time.Millisecond)
 	}
+	const sample = "fixture-private-install"
+	for _, name := range []string{"credentials/fixture", "service.log"} {
+		path := filepath.Join(configDir, name)
+		if err := os.MkdirAll(filepath.Dir(path), 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(path, []byte(sample), 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checkAgent := func() {
+		t.Helper()
+		result := docker("run", "--rm", "--pull=never", "--network", "none", "--read-only", "--user", uid,
+			"-v", filepath.Join(configDir, "agent")+":/limited/agent:ro", "--entrypoint", "sh", image, "-ec", `
+			test "$(ls -A /limited)" = agent
+			test -S /limited/agent/rk.sock
+			exec rk --config /limited agent status --json
+		`)
+		var status struct {
+			Revision string
+			Running  string `json:"running_revision"`
+		}
+		if json.Unmarshal(result, &status) != nil || status.Revision != saved.Revision || status.Running != saved.Revision ||
+			bytes.Contains(result, []byte(code)) || bytes.Contains(result, []byte(sample)) {
+			t.Fatal("limited agent did not receive the redacted active revision")
+		}
+	}
+	checkAgent()
 	logs, err := exec.CommandContext(ctx, "docker", "logs", id).CombinedOutput()
 	if err != nil || bytes.Contains(logs, []byte(code)) {
 		t.Fatal("could not verify pairing code isolation")
@@ -170,5 +230,6 @@ func TestContainerSetup(t *testing.T) {
 	docker("restart", id)
 	ready()
 	closed()
-	t.Log("container setup paired, closed, isolated agent connected, restart stayed closed")
+	checkAgent()
+	t.Log("container setup previewed, applied and closed, first snapshot saved, isolated agent read the same revision before and after restart")
 }
