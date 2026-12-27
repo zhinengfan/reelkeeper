@@ -15,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/lifecycle"
 	"github.com/zhinengfan/reelkeeper/internal/pipeline"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
@@ -159,9 +160,15 @@ fntv:
 	return &roundSyncEnv{dir: dir, sourcesPath: filepath.Join(dir, "sources.yaml"), feiniu: feiniu}
 }
 
-// newStack builds the round exactly as `rk serve` does and then wires the sync
-// the same way runServe does (newRoundLibrarySync). `rk auto` never does this
-// second step — that is the whole point of test #6 below.
+func testRoundLibrarySync(t *testing.T, path string, logf func(string, ...any)) *roundLibrarySync {
+	t.Helper()
+	doc, err := config.LoadSources(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return roundSyncForSources(doc, path, logf)
+}
+
 func (env *roundSyncEnv) newStack(t *testing.T) *autoStack {
 	t.Helper()
 	stack, err := newAutoStack(&globalOptions{config: env.dir}, autoBuildOptions{
@@ -170,7 +177,7 @@ func (env *roundSyncEnv) newStack(t *testing.T) *autoStack {
 	if err != nil {
 		t.Fatalf("newAutoStack: %v", err)
 	}
-	stack.librarySync = newRoundLibrarySync(env.sourcesPath, log.Printf)
+	stack.librarySync = testRoundLibrarySync(t, env.sourcesPath, log.Printf)
 	return stack
 }
 

@@ -27,6 +27,7 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	selector "github.com/zhinengfan/reelkeeper/internal/select"
+	"github.com/zhinengfan/reelkeeper/internal/setup"
 	"github.com/zhinengfan/reelkeeper/internal/source/cms"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 	"github.com/zhinengfan/reelkeeper/internal/tmdb"
@@ -77,7 +78,7 @@ func newAutoCmd(global *globalOptions) *cobra.Command {
 			"Use an absolute NAS-local --media-root. SMB can miss inotify events.\n" +
 			"rk serve resolves playback when a player opens the strm.\n" +
 			"Playback uses CMS sources. Only the save executor can download files.\n" +
-			"--download advances authorized jobs once without waiting. A matching save route is required.\n" +
+			"--download refreshes enabled favorite follows, then advances authorized jobs once.\n" +
 			"Favorites alone never authorize downloads.\n\n" +
 			"hooks.yaml subscribers receive a POST for each transition.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -379,11 +380,7 @@ type autoStack struct {
 	discover DiscoverBuilder
 	// matcher is the same instance installed into the lifecycle engine. autoStack
 	// keeps it so Run can clear its per-round failure cache.
-	matcher *autoMatcher
-	// librarySync is the per-round 飞牛 favorites/progress sync.
-	// `rk serve` installs it before the first tick; `rk auto` deliberately leaves
-	// it nil — a single explicit round never makes an implicit 飞牛 call the
-	// operator did not ask for.
+	matcher     *autoMatcher
 	librarySync *roundLibrarySync
 	// maintainLimit is the round's favorites-first catch-up budget; 0
 	// disables the pass.
@@ -736,6 +733,16 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 		default:
 			stack.downloadRunner = runner
 			stack.reports = &saveReports{}
+			if sources.Automation.FavoriteRef != setup.FollowDisabled && librarySyncEnabled(sources) {
+				status, err := registryStore.FavoriteStatus(context.Background())
+				if err != nil {
+					stack.Close()
+					return nil, fmt.Errorf("read favorite enrollment: %w", err)
+				}
+				if status.Generation != 0 {
+					stack.librarySync = roundSyncForSources(sources, sourcesPath, infof)
+				}
+			}
 			infof("%s. Planning saves records requested jobs without starting a transfer", wiring.Summary)
 		}
 	}
@@ -779,6 +786,9 @@ func (s *autoStack) releaseVerifierRoundState() {
 // process builds one stack and runs dozens of rounds, and a transient TMDB error
 // in round N must not make round N+1 skip the title.
 func (s *autoStack) Run(ctx context.Context, opts pipeline.Options) (*pipeline.RunReport, error) {
+	if s.librarySync != nil && !opts.DryRun {
+		s.librarySync.run(ctx, s)
+	}
 	var planErrors []string
 	var planErr error
 	if s.downloadRunner != nil && !opts.DryRun {

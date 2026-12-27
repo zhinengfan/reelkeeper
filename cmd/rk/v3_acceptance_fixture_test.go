@@ -179,7 +179,7 @@ func (f *v3Run) open(t *testing.T, defaultID string) {
 		t.Fatal(err)
 	}
 	f.stack = stack
-	stack.librarySync = newRoundLibrarySync(path, logf)
+	stack.librarySync = testRoundLibrarySync(t, path, logf)
 	if stack.downloadRunner == nil || stack.librarySync.client == nil {
 		t.Fatal("missing production runner or favorite client")
 	}

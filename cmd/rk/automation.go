@@ -72,6 +72,8 @@ func saveIntervals(doc *config.Sources, opts *serveOptions) saveStatus {
 			state.Sync.block("auto_interval_zero")
 			state.Plan.block("auto_interval_zero")
 		}
+	} else if librarySyncEnabled(doc) && opts.autoInterval > 0 {
+		state.Sync.every(opts.autoInterval, 0)
 	}
 	if opts.downloadInterval > 0 {
 		state.Download.every(opts.downloadInterval, 0)
@@ -267,6 +269,9 @@ func (c *saveController) build() *saveCycle {
 		return cycle
 	}
 	if err != nil && missingInitialSources(c.global, opts) {
+		if state.Sync.Interval > 0 || state.Download.Interval > 0 {
+			return block("setup_pending")
+		}
 		return cycle
 	}
 	if err != nil || doc.Services.Validate() != nil {
@@ -293,7 +298,7 @@ func (c *saveController) build() *saveCycle {
 	}
 	cycle.stack = &autoStack{store: st}
 	if cycle.status.Sync.Interval > 0 {
-		syncer := newRoundLibrarySync(path, func(format string, args ...any) { log.Printf("rk serve: "+format, args...) })
+		syncer := roundSyncForSources(doc, path, func(format string, args ...any) { log.Printf("rk serve: "+format, args...) })
 		if syncer.skipReason != "" {
 			cycle.status.Sync.block("fntv_authorization_required")
 		} else if aux, err := lifecycle.OpenRegistry(dbPath); err != nil {

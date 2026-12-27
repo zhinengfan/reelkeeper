@@ -308,9 +308,6 @@ func (rt *serveRuntime) prepare() (*serveGeneration, error) {
 		log.Printf("rk serve: auto timer off (registry unavailable; HTTP listener still on)")
 	} else if opts.autoInterval > 0 {
 		stack.syncController = saves
-		stack.librarySync = newRoundLibrarySync(resolveSourcesPath(global, opts.sources), func(format string, args ...any) {
-			log.Printf("rk serve: "+format, args...)
-		})
 		// rows in sources.yaml mean the deployment wants automatic
 		// discovery, so a production compose without --auto-discover is no longer
 		// silently discovery-less. Without the section nothing changes: the flag is
@@ -507,16 +504,6 @@ func waitDownloadLoop(done <-chan struct{}, timeout time.Duration) {
 // runAutoRound runs one round and logs its summary. A round error never stops
 // the timer: the next tick simply tries again.
 func runAutoRound(ctx context.Context, stack *autoStack, opts pipeline.Options) {
-	// refresh 飞牛 favorites/progress before the pipeline, so the
-	// routing rules ("download only what is favorited") and the lifecycle edge
-	// "watched → Watching" see this round's user_state instead of whatever the
-	// last manual `rk library sync` left behind. The sync never returns an error:
-	// a missing token, an unreachable host or an expired token is logged and the
-	// round below runs exactly as it would have without this step.
-	if stack.syncController == nil || !stack.syncController.snapshot().Configured {
-		stack.librarySync.run(ctx, stack)
-	}
-
 	report, err := stack.Run(ctx, opts)
 	if ctx.Err() == nil {
 		stack.syncController.recordMaintenance(report, err)
@@ -547,15 +534,6 @@ func runAutoRound(ctx context.Context, stack *autoStack, opts pipeline.Options) 
 // so a slow 飞牛 must not hold the timer far past a minute.
 const roundLibrarySyncTimeout = 20 * time.Second
 
-// roundLibrarySync is the 飞牛 favorites/progress sync that runs at the head of
-// every `rk serve` round. It exists because SyncLibrary used to
-// have exactly one caller — the manual `rk library sync` — so the user_state
-// table stayed empty unless someone typed the command, which left favorited
-// always false and watched_to always null.
-//
-// Everything that cannot change without a restart (switch, token, address) is
-// resolved once, exactly like the rest of `rk serve`'s startup: the site table,
-// the media root and the discovery plan.
 type roundLibrarySync struct {
 	// enabled is sources.yaml fntv.sync_user_state (default true).
 	// false = the timer makes no request and prints no per-round line.
@@ -568,22 +546,11 @@ type roundLibrarySync struct {
 	logf       func(format string, args ...any)
 }
 
-// newRoundLibrarySync resolves the switch, the token and the address once.
-// sourcesPath is the document this process serves from (--sources wins), not
-// the global --config one: serving a site table from one file and a sync
-// address from another would be two answers to one question.
-func newRoundLibrarySync(sourcesPath string, logf func(string, ...any)) *roundLibrarySync {
+func roundSyncForSources(doc *config.Sources, sourcesPath string, logf func(string, ...any)) *roundLibrarySync {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
-	sync := &roundLibrarySync{enabled: config.DefaultSyncUserState, logf: logf}
-
-	doc, err := config.LoadSources(sourcesPath)
-	if err != nil {
-		sync.skipReason = "could not read sources"
-		return sync
-	}
-	sync.enabled = librarySyncEnabled(doc)
+	sync := &roundLibrarySync{enabled: librarySyncEnabled(doc), logf: logf}
 	if !sync.enabled {
 		return sync
 	}

@@ -46,7 +46,7 @@ func TestCredentialsSharedBySyncScanAndDiscovery(t *testing.T) {
 	if err := os.WriteFile(path, []byte(fmt.Sprintf("fntv:\n  base: %s\n  credential_ref: %s\ntmdb_credential: %s\n", origin.URL, ref, meta)), 0600); err != nil {
 		t.Fatal(err)
 	}
-	sync := newRoundLibrarySync(path, nil)
+	sync := testRoundLibrarySync(t, path, nil)
 	if sync.skipReason != "" || sync.client == nil || sync.client.SigningError() != nil {
 		t.Fatalf("sync unavailable %s", sync.skipReason)
 	}

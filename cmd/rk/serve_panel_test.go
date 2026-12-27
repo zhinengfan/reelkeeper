@@ -64,7 +64,7 @@ func TestServeFirstSetupAndReopen(t *testing.T) {
 		ctx, cancel := context.WithCancel(context.Background())
 		done := make(chan error, 1)
 		go func() {
-			done <- runServe(ctx, &globalOptions{config: dir}, &serveOptions{addr: addr, autoInterval: time.Hour, panel: panelFlags{addr: "127.0.0.1:0"}})
+			done <- runServe(ctx, &globalOptions{config: dir}, &serveOptions{addr: addr, autoInterval: time.Hour, downloadInterval: time.Minute, downloadExplicit: true, panel: panelFlags{addr: "127.0.0.1:0"}})
 		}()
 		stop := sync.OnceFunc(func() { stopServe(t, cancel, done) })
 		t.Cleanup(stop)

@@ -11,6 +11,7 @@ import (
 	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/health"
+	"github.com/zhinengfan/reelkeeper/internal/registry"
 )
 
 func recordBusinessHealth(dir string, now time.Time, samples ...health.Sample) error {
@@ -103,7 +104,8 @@ func collectBusinessHealth(ctx context.Context, db *sql.DB, dir string, now time
 		var job health.WaitingJob
 		err := db.QueryRowContext(ctx, `
 SELECT id, created_at, COALESCE(min(next_attempt_at) OVER (), 0)
-FROM download_job WHERE state = 'waiting' ORDER BY created_at, id LIMIT 1`).Scan(&job.ID, &job.CreatedAt, &b.NextRetryAt)
+FROM download_job WHERE state = 'waiting' AND wait_reason IS NOT ?
+ORDER BY created_at, id LIMIT 1`, registry.PausedByAgent).Scan(&job.ID, &job.CreatedAt, &b.NextRetryAt)
 		if err == nil {
 			b.OldestWaiting = &job
 		} else if !errors.Is(err, sql.ErrNoRows) {

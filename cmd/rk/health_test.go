@@ -185,7 +185,7 @@ func TestBusinessHealthWaitingJobs(t *testing.T) {
 	dir, st := healthFixture(t)
 	now := time.Now().Unix()
 	var oldest int64
-	for i, delay := range []int64{600, 60} {
+	for i, delay := range []int64{600, 60, 0} {
 		job, err := st.CreateJob(ctx, registry.DownloadJob{
 			TMDBID: int64(40 + i), MediaType: "movie", CreatedAt: now - 120 + int64(i), TargetQuality: "1080p",
 			Authorization: registry.JobAuthorizationManual,
@@ -196,9 +196,12 @@ func TestBusinessHealthWaitingJobs(t *testing.T) {
 		if i == 0 {
 			oldest = job.ID
 		}
-		retry := now + delay
+		retry, reason := now+delay, "source_cooldown"
+		if delay == 0 {
+			retry, reason = 0, registry.PausedByAgent
+		}
 		if _, err = st.TransitionJob(ctx, job.ID, job.Version, registry.JobWaiting, registry.JobTransition{
-			ResumeState: registry.JobRequested, WaitReason: "source_cooldown", NextAttemptAt: &retry,
+			ResumeState: registry.JobRequested, WaitReason: reason, NextAttemptAt: &retry,
 		}); err != nil {
 			t.Fatal(err)
 		}
