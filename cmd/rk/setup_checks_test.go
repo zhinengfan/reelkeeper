@@ -11,6 +11,7 @@ import (
 	"net/http/httptest"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -72,10 +73,11 @@ func TestSetupStorageChecks(t *testing.T) {
 
 func TestSetupDeviceReadsCompletedFile(t *testing.T) {
 	folder := t.TempDir()
-	var additions atomic.Int32
+	var additions, logins atomic.Int32
 	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		switch r.URL.Path {
 		case "/api/v2/auth/login":
+			logins.Add(1)
 			if r.FormValue("username") != "trial" || r.FormValue("password") != "trial-pass" {
 				w.WriteHeader(403)
 				return
@@ -117,6 +119,35 @@ func TestSetupDeviceReadsCompletedFile(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(base.Dir, "credentials")); !os.IsNotExist(err) {
 		t.Fatal("probe persisted trial credentials")
+	}
+
+	a := fixtureSetup(t)
+	home := newV3QB(t, nil)
+	office := draft.Downloaders[0]
+	draft.Downloaders = append(draft.Downloaders, setup.Downloader{ID: "home", Driver: "qbittorrent", URL: home.url, SavePath: home.root,
+		Username: wiringQBUser, Password: wiringQBPass, Category: "series"})
+	draft.DefaultDownloaderID = "home"
+	applySetup(t, a, changeSetup(t, a, "both", draft))
+	if err := os.Remove(filepath.Join(folder, "episode.mp4")); err != nil {
+		t.Fatal(err)
+	}
+	change := agentChange(t, a, "switch", panel.AgentDraft{DefaultDownloaderID: office.ID})
+	before := logins.Load()
+	ctx := context.Background()
+	if _, err := a.AgentPreview(ctx, change); err != nil || logins.Load() != before {
+		t.Fatalf("preview contacted a downloader or failed: %v", err)
+	}
+	if _, err := a.AgentApply(ctx, change); !errors.Is(err, panel.ErrDenied) || logins.Load() == before {
+		t.Errorf("agent switch did not recheck the changed mount: %v", err)
+	}
+	if adminStatus(t, a).Draft.DefaultDownloaderID != "home" || additions.Load() != 0 {
+		t.Error("failed switch changed the target or added a download")
+	}
+	office.Name, office.Username, office.Password = "Office", "", ""
+	saved := applySetup(t, a, changeSetup(t, a, "check-again", setup.Draft{Downloaders: []setup.Downloader{office}}))
+	requireSetupCheck(t, saved.Checks, "mount", "blocked")
+	if slices.Contains(adminStatus(t, a).Verified, office.ID) {
+		t.Fatal("failed probe kept the previous verification")
 	}
 }
 

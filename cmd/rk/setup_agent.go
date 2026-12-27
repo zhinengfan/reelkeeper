@@ -108,11 +108,8 @@ func (a *setupApplication) agent(ctx context.Context, c panel.Change[panel.Agent
 }
 
 func (a *setupApplication) agentSetting(ctx context.Context, base *rules.Snapshot, r panel.AgentReport, d panel.AgentDraft, rec *setup.Receipt) (panel.AgentReport, error) {
-	if d.DefaultDownloaderID != "" {
-		if !slices.Contains(r.Downloaders, d.DefaultDownloaderID) {
-			return r, panel.ErrDenied
-		}
-		r.DefaultDownloaderID = d.DefaultDownloaderID
+	if d.DefaultDownloaderID != "" && !slices.Contains(r.Downloaders, d.DefaultDownloaderID) {
+		return r, panel.ErrDenied
 	}
 	p, err := a.prepare(base, setup.Draft{DefaultDownloaderID: d.DefaultDownloaderID})
 	if err != nil {
@@ -125,6 +122,18 @@ func (a *setupApplication) agentSetting(ctx context.Context, base *rules.Snapsho
 	}
 	if len(p.Updates) > 1 {
 		return r, panel.ErrDenied
+	}
+	if id := d.DefaultDownloaderID; id != "" && id != r.DefaultDownloaderID {
+		if rec != nil {
+			i := slices.IndexFunc(p.Sources.Downloaders, func(device config.Downloader) bool { return device.ID == id })
+			if i < 0 {
+				return r, panel.ErrDenied
+			}
+			if _, ok := probeDevice(ctx, p.Sources.Downloaders[i], p.Vault); !ok {
+				return r, panel.ErrDenied
+			}
+		}
+		r.DefaultDownloaderID = id
 	}
 	if rec == nil {
 		return r, nil

@@ -163,13 +163,17 @@ func verifiedIdentity(d config.Downloader, vault config.Credentials) (string, er
 	return digest(raw), nil
 }
 
-func MarkVerified(d config.Downloader, vault config.Credentials) error {
+func RecordVerification(d config.Downloader, vault config.Credentials, ok bool) error {
 	if d.Validate() != nil || d.Drain {
 		return ErrInvalid
 	}
-	id, err := verifiedIdentity(d, vault)
-	if err != nil {
-		return err
+	var id string
+	if ok {
+		var err error
+		id, err = verifiedIdentity(d, vault)
+		if err != nil {
+			return err
+		}
 	}
 	dir, err := privateDir(vault.DataDir)
 	if err != nil {

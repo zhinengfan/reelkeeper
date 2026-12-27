@@ -54,7 +54,7 @@ func TestDeviceVerificationBindsConfigAndIdentity(t *testing.T) {
 	if _, err := os.Lstat(filepath.Join(dir, "setup-state")); !os.IsNotExist(err) {
 		t.Fatal("status mutated state")
 	}
-	if err := MarkVerified(d, vault); err != nil {
+	if err := RecordVerification(d, vault, true); err != nil {
 		t.Fatal(err)
 	}
 	if !Verified(d, vault) {

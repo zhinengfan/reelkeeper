@@ -139,7 +139,7 @@ func TestRestrictedAgentPreferenceAndVerifiedTargetsOnly(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := doc.Downloaders[0]
-	if err := setup.MarkVerified(d, config.Credentials{DataDir: a.dir}); err != nil {
+	if err := setup.RecordVerification(d, config.Credentials{DataDir: a.dir}, true); err != nil {
 		t.Fatal(err)
 	}
 	ok, err := a.AgentApply(ctx, agentChange(t, a, "same", panel.AgentDraft{DefaultDownloaderID: d.ID}))

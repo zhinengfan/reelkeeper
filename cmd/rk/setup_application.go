@@ -305,16 +305,14 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 			report.Checks = append(report.Checks, checkDrive(ctx, dev, p.Vault))
 		}
 	}
-	var verified []config.Downloader
+	verified := make(map[config.Downloader]bool)
 	for _, dev := range p.Sources.Downloaders {
 		if dev.Drain || !slices.ContainsFunc(d.Downloaders, func(row setup.Downloader) bool { return row.ID == dev.ID && !row.Revoke }) {
 			continue
 		}
 		rows, ok := probeDevice(ctx, dev, p.Vault)
 		report.Checks = append(report.Checks, rows...)
-		if ok {
-			verified = append(verified, dev)
-		}
+		verified[dev] = ok
 	}
 	if ctx.Err() != nil {
 		return nil, ctx.Err()
@@ -326,8 +324,8 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 	if err != nil {
 		return nil, err
 	}
-	for _, dev := range verified {
-		if setup.MarkVerified(dev, p.Vault) != nil {
+	for dev, ok := range verified {
+		if setup.RecordVerification(dev, p.Vault, ok) != nil {
 			updated.Reason = "verification_record_failed"
 		}
 	}
