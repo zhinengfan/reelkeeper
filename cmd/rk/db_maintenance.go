@@ -73,6 +73,7 @@ This command never requests, retries, changes or cancels external work.`
 			case "verify":
 				r, err = m.Verify(ctx)
 			case "upgrade":
+				m.Migrate = migrateLegacyBindings(m)
 				r, err = m.Upgrade(ctx)
 			case "restore":
 				r, err = m.Restore(ctx)

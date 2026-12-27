@@ -152,13 +152,16 @@ func verifyPayloadRefs(ctx context.Context, db *sql.DB, version int, original st
 	return rows.Err()
 }
 
-// Compare every original column except the new routing decision. The column
-// set grows across v1 through v4, so take it from the read-only backup.
+// Only empty routes may change. Take the original column set from the backup.
 func confirmUpgrade(ctx context.Context, backup, target, migrationID string, originalVersion int, snap maintenanceSnapshot) error {
 	if snap.registry.Version != registrySchemaVersion {
 		return ErrSchemaIncompatible
 	}
-	s, err := openExisting(ctx, filepath.Join(target, "registry.db"))
+	manifest, err := upgradeBackup(backup, migrationID)
+	if err != nil {
+		return err
+	}
+	s, err := manifest.openStagedUpgrade(ctx, backup, target)
 	if err != nil {
 		return err
 	}
@@ -180,6 +183,10 @@ func confirmUpgrade(ctx context.Context, backup, target, migrationID string, ori
 		}
 		query := fmt.Sprintf(`SELECT (SELECT count(*) FROM original.%[1]s) != (SELECT count(*) FROM main.%[1]s)
  OR EXISTS(SELECT %[2]s FROM original.%[1]s EXCEPT SELECT %[2]s FROM main.%[1]s)`, table, columns)
+		if originalVersion >= 4 && table == "download_job" {
+			query += ` OR EXISTS(SELECT id,route FROM original.download_job WHERE route!=''
+ EXCEPT SELECT id,route FROM main.download_job)`
+		}
 		var changed bool
 		if err := s.db.QueryRowContext(ctx, query).Scan(&changed); err != nil {
 			return err

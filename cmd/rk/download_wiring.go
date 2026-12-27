@@ -183,32 +183,37 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 	return runner, result, nil
 }
 
+func legacyBTPair(site config.BTSource) (config.Indexer, config.Downloader) {
+	id := strings.TrimSpace(site.Key)
+	if id == "" {
+		id = "bt"
+	}
+	i := config.Indexer{ID: id, Driver: "prowlarr", URL: site.URL, APIKeyEnv: site.APIKeyEnv}
+	if i.APIKeyEnv == "" {
+		i.APIKeyEnv = defaultProwlarrKeyEnv
+	}
+	legacy := site.Downloader
+	d := config.Downloader{ID: id, Driver: strings.ToLower(strings.TrimSpace(legacy.Kind)), URL: legacy.URL,
+		UsernameEnv: legacy.UsernameEnv, PasswordEnv: legacy.PasswordEnv, SavePath: legacy.SavePath, Category: legacy.Category}
+	if d.UsernameEnv == "" {
+		d.UsernameEnv = defaultQBUserEnv
+	}
+	if d.PasswordEnv == "" {
+		d.PasswordEnv = defaultQBPassEnv
+	}
+	return i, d
+}
+
 func legacyBT(sites []config.BTSource, vault config.Credentials, timeout time.Duration, savePath, category string) (config.Services, error) {
 	var catalog config.Services
 	var reasons []string
 	seen := map[string]bool{}
 	for _, site := range sites {
-		id := strings.TrimSpace(site.Key)
-		if id == "" {
-			id = "bt"
+		i, d := legacyBTPair(site)
+		if seen[d.ID] {
+			return catalog, fmt.Errorf("bt[] repeats downloader id %q; reconcile the old instances first", d.ID)
 		}
-		if seen[id] {
-			return catalog, fmt.Errorf("bt[] repeats downloader id %q; reconcile the old instances first", id)
-		}
-		seen[id] = true
-		i := config.Indexer{ID: id, Driver: "prowlarr", URL: site.URL, APIKeyEnv: site.APIKeyEnv}
-		if i.APIKeyEnv == "" {
-			i.APIKeyEnv = defaultProwlarrKeyEnv
-		}
-		legacy := site.Downloader
-		d := config.Downloader{ID: id, Driver: strings.ToLower(strings.TrimSpace(legacy.Kind)), URL: legacy.URL,
-			UsernameEnv: legacy.UsernameEnv, PasswordEnv: legacy.PasswordEnv, SavePath: legacy.SavePath, Category: legacy.Category}
-		if d.UsernameEnv == "" {
-			d.UsernameEnv = defaultQBUserEnv
-		}
-		if d.PasswordEnv == "" {
-			d.PasswordEnv = defaultQBPassEnv
-		}
+		seen[d.ID] = true
 		if savePath != "" {
 			d.SavePath = filepath.Clean(savePath)
 		}

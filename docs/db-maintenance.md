@@ -21,6 +21,18 @@ rk db maintenance verify --config ./backup --migration "$id" --json
 
 备份包含独立 SQLite 副本、配置、规则备份和 `downloads/`，其中可能有正片和敏感数据。目录权限为 `0700`，文件权限为 `0600`。复制到其他磁盘时保留隐藏文件、权限和硬链接。清单记录凭据引用和摘要，凭据内容由单独的 `credentials/` 卷提供。此备份不参与[日常快照轮换](operations.md)，请单独预留空间。
 
+## 核对旧版 BT 配置
+
+如果 `sources.yaml` 里仍有 `bt[]`，升级前逐项检查。
+
+1. 对照原部署核实每个 `key`、Prowlarr 和 qBittorrent 地址、下载目录及分类。检查原启动参数是否覆盖了路径或分类。离线命令无法推断临时覆盖值，也无法确认某个地址背后仍是原设备。
+2. 在升级进程中提供原环境变量。每项的 `apikey_env`、`username_env` 和 `password_env` 都要指向非空变量。省略变量名时依次使用 `PROWLARR_API_KEY`、`QB_USERNAME` 和 `QB_PASSWORD`。只在配置里写变量名，别把凭据值或 `${变量}` 写进旧条目。升级不会登录或请求服务。
+3. 核对在途任务。已有绑定保持原样。有尝试记录时，实例、目录和分类必须与记录一致。没有尝试记录时，只有原配置中恰好有一个可核实的旧实例才补绑定。多个候选或只有新版默认值时，命令会报告任务编号并停在维护模式。
+
+只有 `upgrade` 会把每项拆为一个索引器和一个下载器，分别写入 `indexers[]` 和 `downloaders[]`。两者沿用原 `key`，下载器驱动为 `qbittorrent`。全部旧项可用时，原顺序中的第一项继续接新单。
+
+缺键、重复键、多个键指向同一设备、账号缺失或新旧配置混用都会阻止升级。旧版空键曾回退到 `bt`，升级命令不会猜测它属于哪台机器。保留现场，核实原部署后重新备份。不要靠调整顺序、删除其他实例或改默认值让旧任务换机。
+
 ## 在新目录升级或退回
 
 按需要选择一条命令。示例中的 `./vault/credentials/` 存放原凭据。没有凭据引用时可以省略 `--keys-from`。
@@ -33,7 +45,9 @@ rk db maintenance restore --config ./backup --to ./restored \
 	--migration "$id" --program-version v1.2.3 --media-root /srv/media --keys-from ./vault
 ```
 
-`upgrade` 在副本上迁至 v4。`restore` 保留原库格式和配置，退回时使用配套的原程序。两者都先暂停派发。中断后保留现场，从已验证的备份另选新目录重做。不要删掉 `.rk-maintenance` 或手动复制放行记录。
+`upgrade` 在副本上迁至 v4。配置变更记录和数据库升级事件使用同一个 `migration_id`。核对新配置里的实例和 `default_downloader_id`。在 `--json` 报告中检查 `registry.unbound_jobs`。
+
+`restore` 保留原库格式和配置，退回时使用配套的原程序。两种操作都先暂停派发。中断后保留现场，从已验证的备份另选新目录重做。不要删掉 `.rk-maintenance` 或手动复制放行记录。
 
 ## 核对外部工作
 
