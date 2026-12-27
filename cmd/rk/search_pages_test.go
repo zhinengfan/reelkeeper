@@ -249,3 +249,36 @@ func TestPanFetchMixedDeliveryCLI(t *testing.T) {
 		}
 	}
 }
+
+func TestPanFetchRequiresCompletedPage(t *testing.T) {
+	bin := buildAgentCLI(t)
+	sources := searchPeer(t, bin, 6, []panwire.Hit{{
+		Type: "quark", URL: "https://drive.example/s/private-result", Note: "Harbor Lights 1080p",
+	}})
+	args := []string{"episode", "fetch", "--source", "pan", "--title", "Harbor Lights"}
+	for _, obstacle := range []string{"selection.pan.yaml", "downloads"} {
+		t.Run(obstacle, func(t *testing.T) {
+			dir := t.TempDir()
+			writeCLIFile(t, filepath.Join(dir, "sources.yaml"), sources)
+			createEmptyRegistry(t, dir)
+			path := filepath.Join(dir, obstacle)
+			writeCLIFile(t, path, "[")
+			for _, asJSON := range []bool{false, true} {
+				if data := failedPanPage(t, bin, dir, args, asJSON); len(data) != 0 {
+					t.Errorf("unfinished page advertised continuation (json=%t)", asJSON)
+				}
+			}
+			if n, _ := countPanSources(t, filepath.Join(dir, "registry.db")); n != 0 {
+				t.Fatal("unfinished page saved a share")
+			}
+			if err := os.Remove(path); err != nil {
+				t.Fatal(err)
+			}
+			var first panFetchResult
+			searchCLI(t, bin, dir, &first, args...)
+			if first.Recorded != 1 || first.Search.NextCursor == "" || first.Search.Remaining != 2 {
+				t.Fatal("could not complete the original page after repair")
+			}
+		})
+	}
+}

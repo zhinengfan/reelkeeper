@@ -196,7 +196,7 @@ func runEpisodeFetch(ctx context.Context, cmd *cobra.Command, global *globalOpti
 			}
 			asJSON := global != nil && global.json
 			if err != nil {
-				if result != nil && result.Search.NextCursor != "" {
+				if result != nil && result.canContinueAfter(err) {
 					return errors.Join(err, printPanProgress(result.Search, asJSON))
 				}
 				return err
@@ -1041,6 +1041,13 @@ func panResultBetter(candidate, current pan.Result) bool {
 		return candidatePriority > currentPriority
 	}
 	return current.Password == "" && candidate.Password != ""
+}
+
+func (r *panFetchResult) canContinueAfter(err error) bool {
+	if r.Search.NextCursor == "" {
+		return false
+	}
+	return r.Search.Reason != "" || errors.Is(err, selector.ErrAllFiltered) || errors.Is(err, selector.ErrBelowThreshold)
 }
 
 func printPanProgress(search searchSummary, asJSON bool) error {
