@@ -5,6 +5,9 @@ package panel_test
 import (
 	"io/fs"
 	"net/http"
+	"os"
+	"os/exec"
+	"path/filepath"
 	"regexp"
 	"strings"
 	"testing"
@@ -62,5 +65,61 @@ func TestEmbeddedWizard(t *testing.T) {
 		if !seen[entry.Name()] {
 			t.Errorf("unreferenced file in the management panel: %s", entry.Name())
 		}
+	}
+}
+
+func TestWizardOfficialTargets(t *testing.T) {
+	node, err := exec.LookPath("node")
+	if err != nil {
+		t.Skip("Node.js is required to exercise the embedded browser modules")
+	}
+	dir := t.TempDir()
+	write := func(name string, data []byte) {
+		t.Helper()
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	write("package.json", []byte(`{"type":"module"}`))
+	assets := panel.Assets()
+	files, err := fs.Glob(assets, "*.js")
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range files {
+		data, err := fs.ReadFile(assets, name)
+		if err != nil {
+			t.Fatal(err)
+		}
+		write(name, data)
+	}
+	cmd := exec.Command(node, "--input-type=module")
+	cmd.Dir, cmd.Env = dir, []string{"HOME=" + dir}
+	cmd.Stdin = strings.NewReader(`
+import assert from "node:assert/strict";
+import { officialURL } from "./drive.js";
+import { validDriveFolder } from "./editor.js";
+
+for (const [provider, domain] of [["baidu", "baidu.com"], ["quark", "quark.cn"]]) {
+  for (const url of ["https://" + domain, "https://login." + domain + ":443/authorize"]) {
+    assert.equal(officialURL(provider, url), url);
+  }
+  for (const url of ["http://" + domain, "https://" + domain + ".example", "https://fake" + domain,
+    "https://user@" + domain, "https://" + domain + ":444", "https://" + domain + "\\@other.example",
+    "https://" + "test.".repeat(52) + domain, "https://" + domain + "/".repeat(8192), "javascript:void(0)"]) {
+    assert.ok(!officialURL(provider, url));
+  }
+}
+assert.ok(!officialURL("quark", "https://baidu.com"));
+assert.ok(!officialURL("aliyun", "https://quark.cn"));
+for (const dir of ["", "/apps/bdpan", "/apps/bdpan/剧集"]) assert.ok(validDriveFolder("baidu", dir));
+for (const dir of ["/", "/apps/bdpan2", "/apps/bdpan/../a", "/apps/bdpan/a%2Fb", "/apps/bdpan/"])
+  assert.ok(!validDriveFolder("baidu", dir));
+for (const id of ["0", "folder_1", "a".repeat(256)]) assert.ok(validDriveFolder("quark", id));
+for (const id of ["", "/a", "-1", "a".repeat(257)]) assert.ok(!validDriveFolder("quark", id));
+assert.ok(!validDriveFolder("aliyun", "0"));
+`)
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("wizard target checks: %v\n%s", err, out)
 	}
 }

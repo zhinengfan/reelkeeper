@@ -56,10 +56,20 @@
   <dialog id="modal" aria-labelledby="dialog-title">
     <h2 id="dialog-title"></h2>
     <div id="dialog-body" tabindex="0"></div>
+    <label class="check" id="consent" hidden><input type="checkbox"><span></span></label>
     <div class="actions">
       <button id="cancel">返回修改</button>
       <button class="primary" id="confirm">确认并应用</button>
     </div>
+  </dialog>
+  <dialog id="drive-dialog" aria-labelledby="drive-title" aria-describedby="drive-target">
+    <h2 id="drive-title"></h2>
+    <div id="drive-body">
+      <p id="drive-target" class="hint"></p>
+      <div id="drive-step" role="status"></div>
+      <p class="hint">本次操作仅在当前配对中有效。退出会停止本页等待。如需撤销已授予的权限，请在网盘端操作。</p>
+    </div>
+    <div class="actions"><button id="drive-exit" type="button">停止等待</button></div>
   </dialog>
 
   <template id="wizard">
@@ -96,13 +106,13 @@
               <span>接收已完成的文件，或用网盘和 BT 保存正片。</span>
             </label>
           </div>
-          <div id="media">
-            <h2>媒体目录</h2>
+          <details id="media">
+            <summary>媒体目录 <span>展开填写</span></summary>
             <label>媒体库根目录
               <input name="media_root" data-path autocomplete="off" placeholder="/media/library">
             </label>
             <p class="hint">填写 ReelKeeper 能访问的绝对路径。请与配置目录、下载目录分开。</p>
-          </div>
+          </details>
           <details id="metadata">
             <summary>作品识别 <span>TMDB · 按需授权</span></summary>
             <p>识别新作品、补充播出日期时使用。已有完整资料可跳过。</p>
@@ -132,7 +142,7 @@
           </div>
           <details id="devices">
             <summary>BT 下载器 <span>未添加</span></summary>
-            <p>交种子只需下载器。默认值只影响新任务，在途任务仍由原实例处理。更换服务地址请新增实例。</p>
+            <p>飞牛下载只有读取权限，可交接已完成的文件。qBittorrent 和 Transmission 可接收种子。默认值只影响新任务，更换地址请新增实例。</p>
             <div id="downloaders" class="instances"></div>
           </details>
           <details id="catalogs">
@@ -141,8 +151,8 @@
             <div id="indexers" class="instances"></div>
           </details>
           <details id="cloud">
-            <summary>网盘交接 <span>未添加</span></summary>
-            <p>每个账号使用独立目录。客户端完成下载后再交接，原件保留。换目录或账号时新增实例。</p>
+            <summary>网盘 <span>未添加</span></summary>
+            <p>百度和夸克可用官方工具转存、下载。三家网盘都可以交接客户端已下载的文件。更换账号、方式或目录时请新增实例。</p>
             <div id="drives" class="instances"></div>
           </details>
           <details id="search">
@@ -163,12 +173,19 @@
           </details>
           <details id="library">
             <summary>飞牛影视 <span>同步收藏与观看状态</span></summary>
-            <p>跟随收藏需要授权飞牛影视，与飞牛下载的授权分开。更换地址需重新填写登录和签名凭据。</p>
+            <p>跟随收藏需要授权飞牛影视，与飞牛下载的授权分开。更换地址需重新填写登录和签名凭据，按需指定新库。</p>
             <label>飞牛影视地址
               <input type="url" name="base" required autocomplete="off" placeholder="https://library.example">
             </label>
             <div class="credentials"></div>
             <label class="check"><input type="checkbox" name="sync">同步收藏与观看状态</label>
+            <details id="library-scan">
+              <summary>入库后主动扫描 <span>默认关闭</span></summary>
+              <label>影视库 GUID
+                <input name="scan_library" data-id autocomplete="off" placeholder="留空关闭">
+              </label>
+              <p class="hint">正片入库后，仅通知飞牛影视扫描这个库。需要该库的访问权限。留空不发起扫描。</p>
+            </details>
           </details>
         </section>
 

@@ -234,6 +234,15 @@ details p + label, .grid, .credentials, .credentials label + label, .instance, .
 .instance { border-top: 1px solid var(--line); padding: 16px 0 4px; }
 .instance > .row:first-child { min-height: 40px; }
 .instance > .hint { margin-top: 14px; }
+#drives .actions, #drive-step .actions { flex-wrap: wrap; margin-top: 14px; }
+#drives .grid > .check { padding: 10px 0; }
+#drive-step { margin: 14px 0; background: #f3f7f6; border-radius: 12px; padding: 16px; }
+#drive-step p { color: var(--ink); }
+#drive-step label { margin-top: 12px; }
+#drive-step .actions { justify-content: flex-start; }
+#drive-step .link { margin-top: 6px; }
+#drive-dialog > .actions { margin-top: 12px; }
+#drive-dialog h2 { margin-bottom: 0; }
 .add { width: 100%; border: 1px dashed #8db8ac; color: var(--accent); }
 .add::before { content: "+"; font-size: 17px; margin-right: 7px; }
 .add:hover { border-style: solid; }
@@ -255,6 +264,10 @@ details p + label, .grid, .credentials, .credentials label + label, .instance, .
 .test-area .actions { justify-content: flex-end; margin-top: 12px; }
 .result { display: grid; grid-template-columns: 1fr auto; gap: 2px 10px; align-items: center; padding: 14px 0; border-bottom: 1px solid var(--line); }
 .result p { grid-column: 1 / -1; margin: 0; }
+.issue { color: var(--warning); font-size: 14px; }
+.facts { display: flex; flex-wrap: wrap; gap: 0 16px; }
+.health-rows { max-height: min(58dvh, 520px); overflow-y: auto; }
+.health .result:last-child { border-bottom: 0; padding-bottom: 0; }
 .badge { padding: 2px 10px; border-radius: 6px; font-size: 13px; font-weight: 600; }
 .badge.pending { color: var(--warning); background: #fff4db; }
 .badge.off { color: var(--muted); background: #edf1f1; }
@@ -268,7 +281,10 @@ dialog {
   overscroll-behavior: contain;
 }
 dialog[open] { display: flex; flex-direction: column; }
-#dialog-body { overflow-y: auto; overscroll-behavior: contain; padding: 4px; margin: -4px; }
+#dialog-body, #drive-body { overflow-y: auto; overscroll-behavior: contain; padding: 4px; margin: -4px; }
+#drive-target { max-height: 5.25em; overflow-y: auto; }
+#consent { border-top: 1px solid var(--line); margin-top: 16px; padding: 14px 0 0; }
+#consent:not([hidden]) + .actions { margin-top: 14px; }
 dialog::backdrop { background: #0a25266b; }
 dialog h2 { margin: 0 0 13px; font-size: 23px; }
 dialog .actions { margin-top: 24px; justify-content: flex-end; }

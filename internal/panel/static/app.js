@@ -1,11 +1,13 @@
 import { $, button, editor, element, FieldError, groups } from "./editor.js";
 import { changes, favoriteSummary, previewReport, reason, runtime, showChecks } from "./report.js";
+import { driveDialog } from "./drive.js";
 
 const workspace = $("#workspace");
 const modal = $("#modal");
 const start = $("#start");
 const busy = $("#busy");
 const code = $("#code");
+const drive = driveDialog(request, change, expired);
 const narrow = window.matchMedia("(max-width: 920px)");
 let csrf, idle, status, readDraft, step;
 
@@ -17,10 +19,13 @@ narrow.onchange = layout;
 function clearDialog() {
   modal.close();
   $("#dialog-body").replaceChildren();
+  $("#consent input").checked = false;
+  $("#consent").hidden = true;
   $("#confirm").onclick = null;
 }
 
 function disconnect() {
+  drive.close();
   clearTimeout(idle);
   csrf = status = readDraft = null;
   code.value = "";
@@ -61,10 +66,8 @@ function dialog(title, content, label, action, consent) {
   const confirm = $("#confirm");
   confirm.disabled = !!consent;
   if (consent) {
-    const check = element("input", "");
-    check.type = "checkbox";
-    check.onchange = () => { confirm.disabled = !check.checked; };
-    body.append(element("label", "check", check, consent));
+    $("#consent span").textContent = consent;
+    $("#consent").hidden = false;
   }
   confirm.textContent = label;
   confirm.onclick = () => {
@@ -75,9 +78,10 @@ function dialog(title, content, label, action, consent) {
   body.scrollTop = 0;
 }
 $("#cancel").onclick = clearDialog;
+$("#consent input").onchange = event => { $("#confirm").disabled = !event.target.checked; };
 modal.oncancel = clearDialog;
 
-async function request(path, data) {
+async function request(path, data, controller = new AbortController()) {
   const options = { cache: "no-store", credentials: "same-origin", mode: "same-origin", redirect: "error" };
   if (data) {
     options.method = "POST";
@@ -85,7 +89,6 @@ async function request(path, data) {
     if (csrf) options.headers["X-CSRF-Token"] = csrf;
     options.body = JSON.stringify(data);
   }
-  const controller = new AbortController();
   const timeout = setTimeout(() => controller.abort(), 55000);
   clearTimeout(idle);
   try {
@@ -97,6 +100,7 @@ async function request(path, data) {
     return result;
   } finally {
     clearTimeout(timeout);
+    clearTimeout(idle);
     if (csrf) idle = setTimeout(expired, 15 * 60 * 1000);
   }
 }
@@ -235,7 +239,10 @@ function mount(data, index) {
     if (!data.reason) notice();
     updatePending();
   };
-  readDraft = editor(data, changed);
+  readDraft = editor(data, changed, read => {
+    const binding = checked(read);
+    if (binding) drive.open(binding);
+  });
   $("#editor").onchange = event => {
     if (!["watch", "keep", "selected", "test-paths"].includes(event.target.id) &&
         event.target.matches("select, [type=checkbox], [type=radio]")) changed();
@@ -268,10 +275,9 @@ function change(draft) {
   return { request_id: crypto.randomUUID(), base_revision: status.revision, draft };
 }
 
-function checkDraft(test) {
-  let draft;
+function checked(read) {
   try {
-    draft = readDraft(true);
+    return read();
   } catch (error) {
     if (!(error instanceof FieldError)) throw error;
     const { control, message } = error;
@@ -280,8 +286,12 @@ function checkDraft(test) {
     control.setCustomValidity(message);
     control.reportValidity();
     control.setCustomValidity("");
-    return;
   }
+}
+
+function checkDraft(test) {
+  const draft = checked(() => readDraft(true));
+  if (!draft) return;
   go(3);
   notice();
   if (!test) {

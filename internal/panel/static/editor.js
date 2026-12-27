@@ -21,12 +21,13 @@ export const drivers = {
 };
 export const groups = {
   media_root: "媒体目录", serve_url: "播放地址", metadata: "TMDB 授权", library: "飞牛影视",
-  cms: "CMS 片源", downloaders: "BT 下载器", indexers: "BT 索引器", drives: "网盘交接",
+  cms: "CMS 片源", downloaders: "BT 下载器", indexers: "BT 索引器", drives: "网盘",
   default_downloader_id: "默认下载器", migrate_bt: "迁移旧版 BT", builtin_search: "内置搜索",
   search_permissions: "来源授权", saving: "保存规则", schedule: "后台检查"
 };
 
 const idPattern = /^[a-zA-Z0-9][a-zA-Z0-9._-]{0,63}$/;
+const driveBindings = new WeakMap();
 const split = text => text.trim().split(/[\s,，、]+/).filter(Boolean);
 const fields = box => box.querySelectorAll("[name]:not([type=radio])");
 const field = (box, name) => $('[name="' + name + '"]', box);
@@ -63,6 +64,11 @@ function show(node, visible) {
   node.toggleAttribute("data-inactive", !visible);
 }
 
+function sameDrive(target, row) {
+  return target.id === row.id && target.provider === row.provider && !!target.official === !!row.official &&
+    (!row.official || (target.destination || "") === row.destination);
+}
+
 function values(box) {
   const row = {};
   for (const control of fields(box)) {
@@ -78,6 +84,11 @@ function values(box) {
       row.kinds = split(value);
     } else row[name] = type === "number" ? Number(value) : value;
   }
+  const binding = driveBindings.get(box);
+  if (binding && sameDrive(binding, row)) {
+    if (binding.account) row.account = binding.account;
+    if (!row.official && binding.destination) row.destination = binding.destination;
+  }
   return row;
 }
 
@@ -92,9 +103,25 @@ function fail(control, message) {
   throw new FieldError(control, message);
 }
 
+function absolutePath(path) {
+  return path.startsWith("/") && path.split("/").slice(1).every(part => part && part !== "." && part !== "..");
+}
+
+export function validDriveFolder(provider, folder) {
+  if (provider === "quark") return /^[a-zA-Z0-9][a-zA-Z0-9_-]{0,255}$/.test(folder);
+  if (provider !== "baidu") return false;
+  return folder === "" || /^\/apps\/bdpan(?:\/|$)/.test(folder) && absolutePath(folder) && !/[%\\\x00\r\n]/.test(folder);
+}
+
 function validate(control) {
   if (control.closest("[data-inactive]") || control.disabled || control.type === "password") return;
   const { name, value, validity } = control;
+  if (name === "destination") {
+    const provider = field(control.closest(".instance"), "provider").value;
+    if (!validDriveFolder(provider, value)) fail(control, provider === "quark" ?
+      "请填夸克目录 FID，或明确选用根目录 0。" :
+      "请填 /apps/bdpan 或其子目录，不要包含 %、反斜线、相对路径或结尾的斜线。");
+  }
   if (validity.valueMissing) fail(control, "请填写" + control.closest("label").firstChild.textContent.trim() + "。");
   if (control.type === "number" && !validity.valid) fail(control, "间隔请填 1 到 86400 之间的整数秒。");
   if (!value) return;
@@ -104,7 +131,7 @@ function validate(control) {
   if (control.hasAttribute("data-id") && !idPattern.test(value)) {
     fail(control, "ID 用字母或数字开头，只含字母、数字、点、下划线和短横线，最多 64 位。");
   }
-  if (control.hasAttribute("data-path") && (!value.startsWith("/") || value.split("/").slice(1).some(p => !p || p === "." || p === ".."))) {
+  if (control.hasAttribute("data-path") && !absolutePath(value)) {
     fail(control, "请填绝对目录，例如 /media/library。不要用根目录、相对路径或结尾的斜线。");
   }
   if (control.type === "url") {
@@ -159,7 +186,101 @@ function credentials(status, box, scope, labels) {
   };
 }
 
-function instance(status, kind, original, onChange) {
+export function driveDestination({ provider, destination }) {
+  if (provider === "baidu") return destination || "/apps/bdpan";
+  if (destination === "0") return "根目录（0）";
+  return destination ? "FID " + destination : "尚未选择目录";
+}
+
+function driveEditor(box, original, onChange, authorize) {
+  const id = field(box, "id");
+  const provider = field(box, "provider");
+  const official = field(box, "official");
+  const root = field(box, "root");
+  const destination = field(box, "destination");
+  const info = element("p", "hint");
+  const message = element("p", "hint");
+  message.setAttribute("role", "status");
+  if (original) driveBindings.set(box, original);
+  const useRoot = button("选用根目录（0）", () => {
+    destination.value = "0";
+    destination.dispatchEvent(new Event("input", { bubbles: true }));
+  }, "link");
+  const login = button(original ? "重新授权" : "开始授权", () => start("login"), "primary");
+  const probe = button("检查授权", () => start("probe"));
+  const code = button("已有夸克授权码", () => start("code"), "link");
+  const clear = button("撤销本页绑定", () => {
+    driveBindings.delete(box);
+    update();
+    message.textContent = "已移除本页绑定。如需撤销网盘权限，请在网盘端操作。";
+    onChange();
+  }, "link");
+  const actions = element("div", "actions", login, probe, code, clear);
+  box.append(useRoot, info, actions, message, check("disabled", "停用此网盘"));
+  field(box, "disabled").checked = !!original?.disabled;
+
+  function start(operation) {
+    authorize(() => {
+      validate(id);
+      for (const other of $("#drives").querySelectorAll('[name="id"]')) {
+        if (other !== id && other.value === id.value) fail(id, "网盘实例 ID 已使用。请为新账号填写其他 ID。");
+      }
+      validate(destination);
+      const target = { id: id.value, provider: provider.value, destination: destination.value };
+      return {
+        target, operation, account: original?.account,
+        bind(account) {
+          const binding = { ...target, official: true, account };
+          if (!box.isConnected || !sameDrive(binding, values(box))) return false;
+          driveBindings.set(box, binding);
+          update();
+          message.textContent = original ? "原账号授权已核验。转存和下载能力请在第 4 步测试。" :
+            "账号已核验。请在第 4 步测试并应用，再使用这个网盘。";
+          onChange();
+          return true;
+        },
+        cancel() { message.textContent = "已退出本次操作，未更改已有绑定。"; }
+      };
+    });
+  }
+
+  function update() {
+    const quark = provider.value === "quark";
+    const directoryOnly = provider.value === "aliyun";
+    if (directoryOnly) official.checked = false;
+    const usingTool = official.checked;
+    const bound = !original && driveBindings.has(box);
+    show(official.parentNode, !directoryOnly);
+    show(root.parentNode, !usingTool || !!original?.root);
+    show(destination.parentNode, usingTool);
+    destination.parentNode.firstChild.textContent = quark ? "夸克目录 FID" : "百度应用目录";
+    destination.placeholder = quark ? "填写目标文件夹的 FID" : "默认 /apps/bdpan";
+    destination.required = quark;
+    useRoot.hidden = !usingTool || !quark || !!original || destination.value === "0";
+    actions.hidden = message.hidden = !usingTool;
+    login.hidden = probe.hidden = !usingTool || bound;
+    code.hidden = !quark || bound;
+    clear.hidden = !bound;
+    info.textContent = usingTool ?
+      (quark ? "请选择根目录或指定文件夹。" : "只允许 /apps/bdpan 或其子目录。") +
+      "官方工具在服务的私有目录保存登录状态。停用不会撤销网盘权限。" :
+      (directoryOnly ? "阿里云盘仅支持目录交接。" : "") + "请为每个账号使用独立的交接目录。只接收完成文件，保留原件。";
+    message.textContent = original ? "已保存账号绑定。可检查授权，失效后用原账号重新授权。" :
+      "如果已在此服务上登录，可直接检查授权。";
+  }
+  update();
+  if (original) return;
+  for (const control of [id, provider, official, destination]) {
+    control.oninput = () => {
+      if (control === provider) destination.value = "";
+      const removed = driveBindings.delete(box);
+      update();
+      if (removed) message.textContent = "实例或目录已变化，请重新核验账号。";
+    };
+  }
+}
+
+function instance(status, kind, original, onChange, authorize) {
   const item = original || {};
   const box = element("div", "instance");
   const title = element("strong", "");
@@ -195,6 +316,10 @@ function instance(status, kind, original, onChange) {
   }
   if (kind === "downloaders") {
     type("driver", ["fnos", "qbittorrent", "transmission"]);
+    if (!original) {
+      service.add(new Option("请选择下载器", "", true, true), 0);
+      service.required = true;
+    }
     lock(address());
     add("下载目录", input("save_path", "text", "/incoming"), true).setAttribute("data-path", "");
     const category = add("分类", input("category"), true);
@@ -214,22 +339,27 @@ function instance(status, kind, original, onChange) {
   }
   if (kind === "drives") {
     type("provider", ["quark", "baidu", "aliyun"]);
+    const mode = check("official", "使用官方工具转存和下载");
+    $("input", mode).disabled = !!original;
+    body.append(mode);
     lock(add("交接目录", input("root", "text", "/incoming/cloud"), true)).setAttribute("data-path", "");
-    lock(add("已授权账号 ID", input("account"), true)).setAttribute("data-id", "");
-    box.append(check("official", "使用已授权的官方工具"), note, check("disabled", "停用此网盘"));
+    lock(add("转存目录", input("destination")));
   }
 
   populate(box, item);
+  if (kind === "drives") driveEditor(box, original, onChange, authorize);
   function update() {
     const driver = service?.value;
-    title.textContent = (original ? item.name || item.id : "新增") + " · " + (driver ? drivers[driver] : "CMS");
+    title.textContent = (original ? item.name || item.id : "新增") + " · " + (drivers[driver] || groups[kind]);
     if (kind === "downloaders") {
       const fnos = driver === "fnos";
       id.parentNode.firstChild.textContent = fnos ? "已授权的 fnos-cli Profile（实例 ID）" : "实例 ID";
-      show(auth, !fnos);
-      show(field(box, "url").parentNode, !fnos || !!item.url);
-      if (fnos) {
-        note.textContent = "飞牛下载只读检测并交接已完成文件。请先在飞牛完成下载，不会自动接单。";
+      show(auth, !!driver && !fnos);
+      show(field(box, "url").parentNode, !!driver && (!fnos || !!item.url));
+      if (!driver) {
+        note.textContent = "按实际安装的下载器选择类型。";
+      } else if (fnos) {
+        note.textContent = "飞牛下载目前只有只读权限。请先在飞牛完成下载，再交接文件。设为默认也不会自动接单。";
       } else {
         note.textContent = (status.verified?.includes(item.id) ? "上次保存时已记录连接验证。" : "连接尚未验证。") +
           "下载器和 ReelKeeper 需使用相同的绝对路径。";
@@ -239,13 +369,6 @@ function instance(status, kind, original, onChange) {
       if (radio.disabled) radio.checked = false;
     }
     if (kind === "indexers") show(field(box, "indexer_ids").parentNode, driver === "prowlarr");
-    if (kind === "drives") {
-      const official = field(box, "official");
-      show(official.parentNode, driver !== "aliyun" && (!original || !!item.account));
-      show(field(box, "account").parentNode, !!item.account || driver !== "aliyun" && official.checked);
-      note.textContent = driver === "aliyun" ? "阿里云盘仅支持客户端目录交接。" :
-        "使用官方工具需先完成账号授权。未授权时请选择目录交接。";
-    }
   }
   if (!original) {
     head.append(button("移除", () => {
@@ -367,18 +490,40 @@ function setupSaving(saving) {
   update();
 }
 
-export function editor(status, onChange) {
+function managedField(control, title) {
+  control.readOnly = true;
+  const label = control.parentElement;
+  label.firstChild.textContent = title + " · 由部署管理";
+  if (!control.value) {
+    control.placeholder = "未读取到有效值";
+    label.after(element("p", "issue", "未读取到有效的部署值，请核对部署设置后刷新。"));
+  }
+}
+
+export function editor(status, onChange, authorize) {
   const saved = status.draft;
+  const managed = status.managed || [];
   const readSearch = searchEditor(status);
   const media = field($("#media"), "media_root");
   const playback = field($("#playback"), "serve_url");
-  media.value = saved.media_root || "";
-  playback.value = saved.serve_url || "";
+  for (const control of [media, playback]) {
+    control.value = saved[control.name] || "";
+    if (!managed.includes(control.name)) continue;
+    managedField(control, groups[control.name]);
+    const summary = $("summary span", control.closest("details"));
+    summary.textContent = (control === playback ? "地址" : "") + "由部署管理";
+    if (!control.value) summary.textContent += " · 待修正";
+  }
   $("#watch").checked = !!(saved.serve_url || saved.cms?.length);
   $("#keep").checked = !!(saved.downloaders?.length || saved.drives?.length || saved.indexers?.length ||
     saved.builtin_search || status.legacy_bt || saved.saving?.kinds?.length);
+  if (!media.readOnly) {
+    media.oninput = () => { $("#media summary span").textContent = media.value ? "已填写" : "展开填写"; };
+    media.oninput();
+  }
   function purposes() {
-    $("#playback").open = $("#watch").checked;
+    $("#playback").open = $("#watch").checked && !saved.serve_url;
+    if (!media.value) $("#media").open = $("#watch").checked || $("#keep").checked;
     $("#local-help").hidden = !$("#keep").checked;
     $("#purpose-help").hidden = $("#keep").checked || $("#watch").checked;
   }
@@ -388,13 +533,6 @@ export function editor(status, onChange) {
   credentials(status, $("#library .credentials"), "library", {
     token: "登录令牌", salt: "签名盐值（Salt）", api_key: "签名 API 密钥"
   });
-  const base = field($("#library"), "base");
-  const managed = status.managed || [];
-  if (managed.includes("library.base") || saved.library?.base && managed.some(key => key.startsWith("library."))) {
-    base.readOnly = true;
-    base.parentNode.firstChild.textContent = "飞牛影视地址 · 由部署管理";
-  }
-  if (saved.library) $("#library summary span").textContent = saved.library.sync ? "已设置同步" : "未开启同步";
   const initial = new Map();
   for (const key of ["metadata", "library", "schedule", "saving"]) {
     const box = $("#" + key);
@@ -402,6 +540,33 @@ export function editor(status, onChange) {
     else populate(box, saved[key] || {});
     if (key !== "schedule") initial.set(box, JSON.stringify(values(box)));
   }
+  const base = field($("#library"), "base");
+  if (managed.includes("library.base") || saved.library?.base && managed.some(key => key.startsWith("library."))) {
+    managedField(base, "飞牛影视地址");
+  }
+  const scan = field($("#library"), "scan_library");
+  const revoke = field($("#library"), "revoke");
+  function scanSummary() {
+    scan.disabled = !!revoke?.checked;
+    const active = scan.value && !scan.disabled;
+    $("#library-scan summary span").textContent = active ? "已指定库" : "关闭";
+    const sync = field($("#library"), "sync").checked && !revoke?.checked;
+    $("#library summary span").textContent = active ? (sync ? "同步与入库扫描" : "入库后扫描") :
+      sync ? "已设置同步" : saved.library ? "未开启同步" : "同步收藏与观看状态";
+  }
+  let scanTarget = { base: base.value, guid: scan.value };
+  scan.oninput = () => {
+    scanTarget = { base: base.value, guid: scan.value };
+    scanSummary();
+  };
+  field($("#library"), "sync").oninput = scanSummary;
+  revoke?.addEventListener("input", scanSummary);
+  base.oninput = () => {
+    if (!scanTarget.base) return;
+    scan.value = base.value === scanTarget.base ? scanTarget.guid : "";
+    scanSummary();
+  };
+  scanSummary();
   if (status.legacy_bt) {
     $("#legacy").hidden = false;
     $("#legacy p").textContent = "检测到 " + status.legacy_bt + " 组旧版配置。请先预览并应用迁移，再分别设置下载器与索引器。";
@@ -416,7 +581,7 @@ export function editor(status, onChange) {
       summary.textContent = list.querySelectorAll(".instance").length + " 个实例";
     }
     const add = button("添加" + groups[key], () => {
-      const box = instance(status, key, null, changed);
+      const box = instance(status, key, null, changed, authorize);
       list.insertBefore(box, add);
       changed();
       field(box, "id").focus();
@@ -426,7 +591,7 @@ export function editor(status, onChange) {
       onChange();
     }
     for (const row of rows) {
-      const box = instance(status, key, row, changed);
+      const box = instance(status, key, row, changed, authorize);
       list.append(box);
       initial.set(box, JSON.stringify(values(box)));
     }
@@ -436,7 +601,7 @@ export function editor(status, onChange) {
   return (validateInput = false) => {
     const draft = {};
     for (const control of [media, playback]) {
-      if (control.value === (saved[control.name] || "")) continue;
+      if (control.readOnly || control.value === (saved[control.name] || "")) continue;
       if (validateInput) {
         if (!control.value) fail(control, "请填写新值，或撤销更改以保留原值。");
         validate(control);
@@ -456,6 +621,7 @@ export function editor(status, onChange) {
       if (key === "library" && data.revoke) {
         data.sync = false;
         data.base = saved.library?.base || "";
+        data.scan_library = "";
       }
       draft[key] = data;
       if (!validateInput || data.revoke) continue;
@@ -479,6 +645,9 @@ export function editor(status, onChange) {
         seen.add(data.id);
         if (initial.get(box) === JSON.stringify(data)) continue;
         if (validateInput) for (const control of fields(box)) validate(control);
+        if (validateInput && data.official && !data.account) {
+          fail(field(box, "destination"), "请先为这个网盘授权或检查已有授权。");
+        }
         if (data.indexer_ids) {
           const prior = saved.indexers?.find(row => row.id === data.id)?.indexer_ids || [];
           if (String(prior) === String(data.indexer_ids)) delete data.indexer_ids;

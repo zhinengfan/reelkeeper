@@ -1,4 +1,4 @@
-import { $, element, groups, drivers } from "./editor.js";
+import { $, driveDestination, element, groups, drivers } from "./editor.js";
 
 const reasons = {
   new_service_id_required: "服务地址、类型或网盘身份已变。请添加新实例，保留旧实例以便核对。",
@@ -20,6 +20,51 @@ const reasons = {
   favorite_sync_required: "需要重新同步以验证账号。请稍后刷新状态。",
   favorite_removal_unconfirmed: "尚不能确认取消收藏，等待下一次完整同步。",
   snapshot_lock_or_xattr: "快照目录不支持所需的锁或扩展属性，或无写权限。",
+  no_snapshot: "还没有可用的登记库快照。",
+  snapshot_overdue: "超过一天没有成功创建快照。",
+  snapshot_budget: "新旧快照同时存放会超过容量上限。",
+  estimate_unavailable: "无法估算下一份快照的大小。",
+  disk_full: "磁盘可用空间不足。",
+  snapshot_locked: "其他任务正在使用快照目录。",
+  snapshot_protected: "旧快照仍在保护期，暂不能轮换。",
+  snapshot_permissions: "服务没有访问快照目录的权限。",
+  snapshot_failed: "快照创建失败，请检查存储和权限。",
+  registry_missing: "尚未找到登记库。",
+  registry_unreadable: "无法读取登记库。",
+  health_history_unavailable: "无法读取以往的检查记录。",
+  probes_unavailable: "无法读取来源检查记录。",
+  waiting_jobs_unavailable: "无法读取等待中的任务。",
+  probe_stale: "已超过两个检查周期，旧结果可能已失效。",
+  probe_failed: "来源检查失败。",
+  stage_failed: "本轮检查失败。",
+  maintenance_failed: "部分作品未能完成日常维护。",
+  account_changed: "账号已改变，需重新确认授权。",
+  setup_pending: "设置尚未生效。",
+  source_timeout: "连接来源超时。",
+  deadline_exceeded: "本次检查超时。",
+  budget_exhausted: "本轮检查时间已用完。",
+  episode_date_pending: "尚不能确认分集播出日期。",
+  episode_unregistered: "分集尚未登记。",
+  metadata_failed: "未能读取作品资料。",
+  no_source: "没有可用来源。",
+  no_candidate: "没有符合条件的文件。",
+  delivery_missing: "尚未收到已完成的文件。",
+  quality_unknown: "无法确认文件画质。",
+  invalid_media: "媒体文件未通过检查。",
+  staging_changed: "暂存文件已变化。",
+  publish_failed: "正片未能发布到媒体目录。",
+  partial: "仅部分来源完成了检查。",
+  rate_limited: "来源限制了请求频率。",
+  network_restricted: "网络访问受限。",
+  invalid_response: "来源返回的内容无法识别。",
+  unsafe_target: "已阻止访问不安全的目标地址。",
+  drive_search_failed: "网盘搜索未完成。",
+  drive_search_partial: "只收到部分网盘来源的结果。",
+  drive_ambiguous: "多个网盘文件可能匹配，需要核对。",
+  transfer_unknown: "转存结果未确认，请先核对原任务。",
+  fetch_unknown: "取件结果未确认，请先核对原任务。",
+  add_unknown: "尚不能确认下载器是否接单，请勿重复提交。",
+  sync_incomplete: "本次同步不完整，已保留上一次结果。",
   write_test_required: "尚未允许写入测试文件。勾选本次路径测试后再测。",
   player_address_required: "请使用播放器可访问的非回环地址。",
   media_directory_unavailable: "请检查媒体目录是否存在、可访问且与配置目录分开。",
@@ -28,6 +73,16 @@ const reasons = {
   directory_unreadable_or_overlapping: "请检查读取权限，并将交接目录与配置、媒体目录分开。",
   executable_unavailable: "服务无法运行此工具，请检查安装和执行权限。",
   connection_or_login_failed: "连接或登录失败。请检查驱动、地址及授权。",
+  fnos_cli_unavailable: "无法使用 fnos-cli，请检查工具安装和已授权的 Profile。",
+  manual_delivery_required: "下载器无法自动接单。请先完成下载，再交接文件。",
+  drive_authorization: "登录已失效、被撤销或账号不符。请用原账号重新授权，更换账号需新增实例。",
+  drive_confirmation: "官方工具要求再次确认，请重新发起授权并核对提示。",
+  drive_isolation: "当前环境未隔离工具的敏感参数。请检查部署，或使用目录交接。",
+  drive_quota: "网盘剩余空间不足，请先释放空间。",
+  drive_busy: "官方工具正在处理其他任务，请稍后检查授权。",
+  drive_unavailable: "无法使用官方工具。请检查服务内的安装、版本和私有目录权限，或改用目录交接。",
+  drive_evidence: "无法核实网盘文件或账号，请核对目录与授权。",
+  drive_capability: "无法确认读取、转存和下载能力。请检查目标目录、工具版本和授权。",
   selection_unavailable: "尚不能按集选择文件，请勿使用合集自动下载。",
   no_completed_comparison: "没有可供核对的完成文件，尚不能证明两端看到同一份文件。",
   directory_unavailable: "服务无法打开下载目录。请检查挂载。",
@@ -71,7 +126,8 @@ const checks = {
   publish: "入库硬链接", incoming: "下载目录", delivery: "交接目录",
   ffmpeg: "ffmpeg", ffprobe: "ffprobe", downloader: "下载器连接", selection: "按集选取",
   mount: "两端文件核对", search: "内置搜索", cms: "CMS 片源", indexer: "BT 索引器",
-  fntv: "飞牛影视", metadata: "作品资料", favorites: "收藏列表"
+  fntv: "飞牛影视", metadata: "作品资料", favorites: "收藏列表",
+  drive: "网盘转存与下载", execution: "自动接单"
 };
 const stages = { sync: "同步收藏", plan: "制定计划", download: "推进下载" };
 const badge = (label, state) => element("span", "badge " + state, label);
@@ -80,6 +136,17 @@ const when = unix => new Date(unix * 1000).toLocaleString("zh-CN", {
   month: "numeric", day: "numeric", hour: "2-digit", minute: "2-digit", second: "2-digit", hour12: false
 });
 const interval = seconds => seconds % 60 ? seconds + " 秒" : seconds / 60 + " 分钟";
+
+function size(bytes) {
+  let n = bytes;
+  let unit = "B";
+  for (const next of ["KiB", "MiB", "GiB", "TiB", "PiB"]) {
+    if (n < 1024) break;
+    n /= 1024;
+    unit = next;
+  }
+  return n.toLocaleString("zh-CN", { maximumFractionDigits: 2 }) + " " + unit;
+}
 
 export function showChecks(report, title) {
   const box = $("#checks");
@@ -91,9 +158,10 @@ export function showChecks(report, title) {
   }
   for (const row of report.checks || []) {
     const label = (checks[row.kind] || "服务检查") + (row.id ? " · " + row.id : "");
-    const state = row.state === "ok" ? "通过" : row.state === "blocked" ? "已阻塞" : "未确认";
+    const state = row.reason === "manual_delivery_required" ? "只读交接" :
+      row.state === "ok" ? "通过" : row.state === "blocked" ? "已阻塞" : "未确认";
     const result = element("div", "result", element("strong", "", label), badge(state, row.state));
-    if (row.free_bytes) result.append(hint("剩余 " + (row.free_bytes / 1073741824).toLocaleString("zh-CN", { maximumFractionDigits: 2 }) + " GiB"));
+    if (row.free_bytes) result.append(hint("剩余 " + size(row.free_bytes)));
     if (row.reason) result.append(hint(reason(row.reason)));
     box.append(result);
   }
@@ -155,6 +223,154 @@ export function runtime(status) {
   ];
   box.append(hint(info.join("。") + "。"));
   stageRows(box, status, false);
+  if (status.business_health) businessHealth(box, status.business_health);
+}
+
+const healthStates = {
+  ok: "正常", idle: "暂无待办", disabled: "已关闭", unknown: "待检查", stale: "已过期", degraded: "有异常",
+  failed: "失败", unavailable: "不可用", missing: "暂无快照", unauthorized: "未授权", incomplete: "检查不完整",
+  no_results: "无结果", timeout: "超时", missing_metadata: "缺少资料", capacity: "容量不足",
+  verification_failed: "验片失败", registration_failed: "入库登记失败", pending_review: "待核对"
+};
+const healthStages = {
+  ...stages, maintenance: "日常维护", cms: "CMS 片源", bt_search: "BT 搜索", pan_search: "网盘搜索",
+  "bt-indexer": "BT 索引器", "bt-downloader": "BT 下载器", "pan-search": "网盘搜索", "pan-mount": "网盘挂载",
+  indexer: "BT 索引器", downloader: "下载器", drive: "网盘"
+};
+const nextSteps = {
+  inspect_stage: "检查该阶段", check_source: "检查来源设置", check_scheduler: "检查后台定时器",
+  check_authorization: "检查账号授权", check_space: "检查剩余空间", check_media: "核对文件与画质",
+  review_evidence: "核对任务记录", back_up_and_move_older_copies: "备份后移走较早的快照",
+  check_registry_and_snapshots: "核对登记库和快照", check_registry: "检查登记库",
+  check_owner_and_permissions: "检查目录所有者和权限", check_snapshot_schedule: "检查快照定时任务",
+  check_snapshot_storage: "检查快照存储"
+};
+
+function healthBadge(state) {
+  const label = Object.hasOwn(healthStates, state) ? healthStates[state] : "待核对";
+  if (state === "ok" || state === "idle") return badge(label, "ok");
+  if (state === "disabled" || state === "no_results") return badge(label, "off");
+  return badge(label, ["failed", "unauthorized", "verification_failed", "registration_failed"].includes(state) ? "blocked" : "pending");
+}
+
+function facts(parts) {
+  return element("p", "facts hint", ...parts.map(part => element("span", "", part)));
+}
+
+function healthHistory(row, sample) {
+  const times = [];
+  for (const [key, title] of [["last_attempt_at", "上次尝试"], ["last_success_at", "上次成功"],
+    ["last_complete_at", "完整检查"], ["recovered_at", "恢复"], ["oldest_waiting_at", "最早等待"]]) {
+    if (sample[key]) times.push(title + " " + when(sample[key]));
+  }
+  if (sample.consecutive_failures) times.push("连续失败 " + sample.consecutive_failures + " 次");
+  if (times.length) row.append(facts(times));
+  const next = [];
+  if (sample.next_retry_at) next.push("下次重试 " + when(sample.next_retry_at));
+  else if (sample.next_at) next.push("下次计划 " + when(sample.next_at));
+  else if (sample.retryable) next.push("可重试");
+  if (Object.hasOwn(nextSteps, sample.next_step)) next.push(nextSteps[sample.next_step]);
+  if (next.length) row.append(facts(next));
+}
+
+function snapshotHealth(box, s) {
+  const row = element("div", "result", element("strong", "", "登记库快照"), healthBadge(s.state));
+  const status = [];
+  if (!s.inventory_error) status.push("保留 " + s.count + " 份");
+  if (s.age_seconds != null) {
+    const age = s.age_seconds;
+    status.push("距上次成功 " + (age < 60 ? age + " 秒" : age < 3600 ? Math.floor(age / 60) + " 分钟" : Math.floor(age / 3600) + " 小时"));
+  }
+  if (status.length) row.append(facts(status));
+  const issues = new Set([s.reason, s.inventory_error, s.capacity_reason, s.overdue && "snapshot_overdue"]);
+  if (s.missing && !s.first_copy_failed) issues.add("no_snapshot");
+  const messages = [...issues].filter(Boolean).map(code => code === "verification_failed" ? "快照校验失败。" : reason(code));
+  if (s.first_copy_failed) messages.unshift("首份快照创建失败。");
+  if (messages.length) row.append(element("p", "issue", messages.join("")));
+  if (!s.inventory_error && s.budget_bytes) {
+    const space = ["已用 " + size(s.used_bytes), "上限 " + size(s.budget_bytes), "磁盘可用 " + size(s.available_bytes)];
+    if (s.next_bytes) space.push("预计新增 " + size(s.next_bytes));
+    if (s.peak_bytes) space.push("轮换峰值 " + size(s.peak_bytes));
+    row.append(facts(space));
+  }
+  healthHistory(row, s);
+  box.append(row);
+}
+
+function businessHealth(box, health) {
+  box.append(element("h2", "row", "业务健康", healthBadge(health.state)));
+  const warnings = new Set(health.warnings || []);
+  warnings.delete(health.snapshot?.capacity_reason);
+  if (warnings.size) box.append(element("p", "issue", [...warnings].map(reason).join("")));
+  if (health.snapshot) snapshotHealth(box, health.snapshot);
+  const waiting = health.oldest_waiting;
+  const jobs = [];
+  if (waiting) jobs.push("最早等待的任务 #" + waiting.id + "，创建于 " + when(waiting.created_at));
+  if (health.next_retry_at) jobs.push("下次重试 " + when(health.next_retry_at));
+  if (jobs.length) box.append(hint(jobs.join(" · ")));
+
+  const accounts = new Map();
+  const attention = [], normal = [];
+  for (const s of health.stages || []) {
+    const title = [Object.hasOwn(healthStages, s.stage) ? healthStages[s.stage] : "服务检查"];
+    if (s.source) title.push(s.source !== s.account && /^[\p{L}\p{N}_.-]{1,100}$/u.test(s.source) ? s.source : "来源已隐藏");
+    if (s.account) {
+      if (!accounts.has(s.account)) accounts.set(s.account, accounts.size + 1);
+      title.push("账号 " + accounts.get(s.account));
+    }
+    const row = element("div", "result", element("strong", "", title.join(" · ")), healthBadge(s.state));
+    if (s.reason && s.reason !== s.state) row.append(hint(reason(s.reason)));
+    if (s.stale && s.reason !== "probe_stale") row.append(hint(reason("probe_stale")));
+    healthHistory(row, s);
+    const quiet = !s.stale && ["ok", "idle", "disabled", "no_results"].includes(s.state);
+    (quiet ? normal : attention).push(row);
+  }
+  if (!attention.length && !normal.length) {
+    box.append(hint("暂无阶段和来源的检查记录。"));
+    return;
+  }
+  const summary = element("summary", "", "阶段与来源",
+    element("span", "", attention.length + " / " + (attention.length + normal.length) + " 项需关注"));
+  const rows = element("div", "health-rows", ...attention, ...normal);
+  rows.tabIndex = 0;
+  const details = element("details", "health", summary, rows);
+  details.open = !!attention.length;
+  box.append(details);
+}
+
+const skipped = {
+  episode_dates_missing: "缺少播出日期", episode_unaired: "尚未播出", local_present: "已有正片",
+  active_job: "已有任务", manual_decision: "保留手动决定", withdrawal: "已撤下", exclusion: "已排除",
+  favorite_season_not_allowed: "不在允许的季内", favorite_season_unknown: "季号未知",
+  favorite_unmatched: "未匹配作品", favorite_unregistered: "作品未登记", favorite_movie: "电影暂不支持自动保存",
+  route_permission: "规则未授权", channel_not_allowed: "渠道未获授权",
+  capacity: "空间不足", capacity_unknown: "无法读取媒体目录剩余空间",
+  downloader_required: "缺少可用下载器", download_config_invalid: "下载设置无效",
+  automation_disabled: "自动任务已关闭", upgrade_only: "仅可升级画质"
+};
+
+function favoriteEstimate(box, estimate) {
+  if (!estimate) {
+    box.append(hint("实际待补集数和所需空间尚未确认。"));
+    return;
+  }
+  const { episodes, unknown, bytes, estimated, destination, blocked } = estimate;
+  const lines = element("div", "inset", element("strong", "", "本次可补 " + episodes + " 集"));
+  if (unknown) lines.append(element("p", "", "另有 " + unknown + " 部作品的缺集数未知。"));
+  if (estimated && bytes >= 0) {
+    lines.append(element("p", "", "已知缺集的正片预计约 " + size(bytes) + "。"),
+      hint("按同剧同季已入库的达标正片估算，不含未知集数和临时空间。"));
+  } else {
+    lines.append(hint("缺少估算依据，暂时无法确认所需空间。"));
+  }
+  lines.append(element("p", "", "入库目录 " + (destination || "尚未确认")));
+  const counts = new Map();
+  for (const [code, count] of Object.entries(blocked || {})) {
+    const label = Object.hasOwn(skipped, code) ? skipped[code] : "其他待核对原因";
+    if (count > 0) counts.set(label, (counts.get(label) || 0) + count);
+  }
+  if (counts.size) lines.append(hint("暂不处理 · " + [...counts].map(([label, n]) => label + " " + n + " 项").join("、")));
+  box.append(lines);
 }
 
 export function favoriteSummary(box, favorites) {
@@ -176,8 +392,9 @@ export function favoriteSummary(box, favorites) {
     const seasons = (plan.seasons || []).map(n => "第 " + n + " 季").join("、");
     list.append(element("li", "", "TMDB " + plan.tmdb_id + " · " + seasons));
   }
+  favoriteEstimate(box, f.estimate);
   box.append(element("strong", "", "将建立或更新 " + list.childElementCount + " 份跟随计划"), list,
-    hint("仅处理允许范围内已播出的缺集。实际待补集数和所需空间尚未确认，手动决定会保留。"));
+    hint("仅处理允许范围内已播出的缺集，保留手动决定。"));
 }
 
 const names = { bt: "BT", pan: "网盘" };
@@ -206,7 +423,8 @@ function describe(key, value) {
       return parts.filter(Boolean).join(" · ");
     }
     case "metadata": return task(value);
-    case "library": return [value.base, value.sync ? "同步" : "停止同步", task(value)].filter(Boolean).join(" · ");
+    case "library": return [value.base, value.sync ? "同步" : "停止同步",
+      value.scan_library ? "入库后扫描库 " + value.scan_library : "不主动扫描", task(value)].filter(Boolean).join(" · ");
     case "search_permissions": {
       const disabled = value.disabled || [];
       const enabled = (value.approved || []).filter(id => !disabled.includes(id));
@@ -229,7 +447,9 @@ export function changes(box, draft) {
     const items = element("dd", "");
     for (const row of value) {
       const info = [row.name, row.id, drivers[row.driver || row.provider], row.url, row.referer, row.save_path,
-        row.category, row.indexer_ids?.join("、"), row.root, row.official && "官方工具", row.account,
+        row.category, row.indexer_ids?.join("、"), row.root,
+        row.official && ("官方工具 · " + driveDestination(row)),
+        row.driver === "fnos" && "只读交接",
         row.drain && "只处理旧任务", (row.disabled || key === "indexers" && row.revoke) && "停用", task(row)];
       items.append(element("div", "", info.filter(Boolean).join(" · ")));
     }
@@ -263,5 +483,6 @@ export function previewReport(box, draft, report, status) {
   if (report.protected_rules?.length) box.append(hint("保留原有禁止保存规则，第 " + report.protected_rules.join("、") + " 条。"));
   if (report.changed_rules?.length) box.append(element("p", "note", "保存规则的优先顺序可能影响原有第 " +
     report.changed_rules.join("、") + " 条规则。请先核对。"));
+  if (draft.drives?.some(row => row.official && !row.disabled)) box.append(hint("应用时会检查网盘授权和工具能力，不会发起转存。"));
   if (draft.downloaders?.length || draft.saving?.follow) box.append(hint("应用时服务将连接相应下载器或读取收藏，核实授权。"));
 }

@@ -5,7 +5,7 @@ import (
 	"io/fs"
 )
 
-//go:embed static/index.html static/panel.css static/app.js static/editor.js static/report.js static/reel.svg
+//go:embed static/index.html static/panel.css static/app.js static/editor.js static/drive.js static/report.js static/reel.svg
 var files embed.FS
 
 // Assets returns the setup page and its local resources at the web root.
