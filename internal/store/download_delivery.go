@@ -31,11 +31,15 @@ type DeliveryBinding struct {
 // restores pending, but does not consume the provider retry budget.
 const DeliveryNotSent = "not_sent"
 
-const HandoffDigestMismatch = "handoff_digest"
+const (
+	HandoffDigestMismatch = "handoff_digest"
+	HandoffReplaced       = "handoff_replaced"
+	HandoffChanged        = "handoff_changed"
+)
 
 // Close only a local copy. A remote send or an explicit file selection must
 // never be released as a side effect of rejecting an automatic handoff.
-func rejectHandoff(ctx context.Context, tx *sql.Tx, job registry.DownloadJob, attempt int64) error {
+func rejectHandoff(ctx context.Context, tx *sql.Tx, job registry.DownloadJob, attempt int64, reason string) error {
 	if job.State != registry.JobDownloading {
 		return ErrInvalidTransition
 	}
@@ -55,7 +59,7 @@ func rejectHandoff(ctx context.Context, tx *sql.Tx, job registry.DownloadJob, at
 		return ErrInvalidTransition
 	}
 	_, err = tx.ExecContext(ctx, `UPDATE download_attempt SET submission_state='failed',external_state=?,updated_at=unixepoch() WHERE id=?`,
-		HandoffDigestMismatch, attempt)
+		reason, attempt)
 	return err
 }
 
@@ -137,17 +141,18 @@ func (s *Store) DeliveryStep(ctx context.Context, attempt int64, phase string) (
 // cannot revive corrupt media or reset an exhausted phase of the same grant.
 func (s *Store) DeliveryExclusions(ctx context.Context, job registry.DownloadJob, minWidth, minHeight int) (map[string]string, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT CASE WHEN e.error_class='handoff_digest' THEN a.payload_sha256 ELSE a.external_id END,
- CASE WHEN e.state='rejected' THEN 'delivery_policy' ELSE j.error_class END
+ CASE WHEN e.error_class GLOB 'duration_ns_*' AND e.measured_width>=? AND e.measured_height>=? THEN e.error_class
+      WHEN e.state='rejected' THEN 'delivery_policy' ELSE j.error_class END
  FROM download_job j JOIN download_attempt a ON a.job_id=j.id
  JOIN download_attempt_episode e ON e.attempt_id=a.id
  WHERE j.tmdb_id=? AND e.season=? AND e.episode=? AND a.downloader_kind='pan'
- AND ((e.state='rejected' AND NOT (
+ AND ((e.state='rejected' AND e.error_class IS NOT 'handoff_replaced' AND NOT (
    e.error_class='verification' AND e.measured_width>0 AND e.measured_height>0
    AND (e.measured_width<j.min_width OR e.measured_height<j.min_height)
    AND e.measured_width>=? AND e.measured_height>=?))
  OR (j.state='failed' AND j.intent_id=? AND j.intent_revision=? AND a.generation=j.attempt_no
    AND a.submission_state='pending' AND j.error_class IN ('transfer_not_sent','fetch_not_sent')))`,
-		job.TMDBID, job.Season, job.Episode, minWidth, minHeight, job.IntentID, job.IntentRevision)
+		minWidth, minHeight, job.TMDBID, job.Season, job.Episode, minWidth, minHeight, job.IntentID, job.IntentRevision)
 	if err != nil {
 		return nil, err
 	}
@@ -168,8 +173,9 @@ func (s *Store) DeliveryExclusions(ctx context.Context, job registry.DownloadJob
 func (s *Store) AdvanceDelivery(ctx context.Context, before registry.DeliveryStep, jobVersion int64, to, ref, sha string, now int64) (registry.DeliveryStep, error) {
 	var out registry.DeliveryStep
 	outcome := to
-	check := outcome == DeliveryNotSent || outcome == registry.SubmissionUnknown && ref == ""
-	if outcome == DeliveryNotSent {
+	retry := outcome == DeliveryNotSent || outcome == HandoffChanged
+	check := retry || outcome == registry.SubmissionUnknown && ref == ""
+	if retry {
 		to = registry.SubmissionPending
 	}
 	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
@@ -186,6 +192,14 @@ func (s *Store) AdvanceDelivery(ctx context.Context, before registry.DeliverySte
 		}
 		if !a.IsDelivery() {
 			return ErrInvalidTransition
+		}
+		if outcome == HandoffChanged {
+			if current.Phase != registry.DeliveryFetch {
+				return ErrInvalidTransition
+			}
+			if _, err := readDelivery(ctx, tx, a.ID, registry.DeliveryTransfer); !errors.Is(err, ErrNotFound) {
+				return errors.Join(ErrInvalidTransition, err)
+			}
 		}
 		send := to == registry.SubmissionSubmitted
 		switch {

@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -161,7 +162,8 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 	if ctxErr := ctx.Err(); ctxErr != nil {
 		return job, "verification", ctxErr
 	}
-	if err == nil {
+	probed := err == nil
+	if probed {
 		err = ValidateVerification(verification, policy)
 	}
 	ledger.MeasuredQuality = measuredQuality(verification)
@@ -193,7 +195,7 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 			return r.waitForVerifier(ctx, job, authorization.config)
 		}
 		reason := verificationRejection(verification, err, digest)
-		if (attempt.IsDelivery() && reason == "") || (!attempt.IsDelivery() && inconclusiveBTProbe(err)) {
+		if (attempt.IsDelivery() && reason == "") || inconclusiveProbe(err) {
 			if ledger.SHA256 == nil {
 				ledger.SHA256 = stringPtr(digest)
 				if err := r.cfg.Store.UpsertAttemptEpisode(ctx, ledger); err != nil {
@@ -202,7 +204,11 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 			}
 			return r.waitForStep(ctx, job, "verification", registry.VerificationReview)
 		}
-		if attempt.DownloaderKind == rules.SourceKindPan && verification.Complete && !errors.Is(err, errBelowQuality) {
+		if probed && verification.Complete && verification.Bytes == selected.Size && strings.EqualFold(verification.SHA256, digest) &&
+			verification.VideoStreams > 0 && verification.AudioStreams > 0 && verification.DecodedFrames > 0 &&
+			verification.Duration > 0 && outsideRuntime(verification.Duration, policy) {
+			reason = durationPrefix + strconv.FormatInt(int64(verification.Duration), 10)
+		} else if attempt.DownloaderKind == rules.SourceKindPan && verification.Complete && !errors.Is(err, errBelowQuality) {
 			reason = "invalid_media"
 		}
 		if removeErr := removeExactFile(stagePath, dev, ino, selected.Size, digest); removeErr != nil {
@@ -233,7 +239,7 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 	return out, "ingesting", err
 }
 
-func inconclusiveBTProbe(err error) bool {
+func inconclusiveProbe(err error) bool {
 	switch mediaprobe.ClassOf(err) {
 	case mediaprobe.ClassProbeFailed, mediaprobe.ClassProbeMalformed:
 		return true
@@ -245,6 +251,28 @@ func inconclusiveBTProbe(err error) bool {
 			errors.As(err, &start) || errors.As(err, &exit) && exit.ExitCode() < 0
 	}
 	return false
+}
+
+// The v4 per-file rejection code carries the measured nanoseconds. A later
+// search must use the current runtime and tolerance, not the old verdict.
+const durationPrefix = "duration_ns_"
+
+func rejectedDuration(reason string) (time.Duration, bool) {
+	raw, ok := strings.CutPrefix(reason, durationPrefix)
+	if !ok {
+		return 0, false
+	}
+	ns, err := strconv.ParseInt(raw, 10, 64)
+	return time.Duration(ns), err == nil && ns > 0
+}
+
+func outsideRuntime(actual time.Duration, policy VerifyPolicy) bool {
+	if policy.ExpectedDuration <= 0 {
+		return actual < policy.MinDuration
+	}
+	expected := float64(policy.ExpectedDuration)
+	return actual < time.Duration(expected*(1-policy.DurationTolerance)) ||
+		actual > time.Duration(expected*(1+policy.DurationTolerance))
 }
 
 func (r *Runner) waitForVerifier(ctx context.Context, job registry.DownloadJob, cfg rules.DownloadRules) (registry.DownloadJob, string, error) {

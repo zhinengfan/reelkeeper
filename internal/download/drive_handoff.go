@@ -26,6 +26,7 @@ const maxDeliveryMetadata = 64 << 10
 
 var errDeliveryFile = errors.New("download: handoff file or completion evidence is missing, unsafe or changed")
 var errHandoffDigest = errors.New("download: handoff digest does not match the completed file")
+var errHandoffSource = errors.New("download: cannot confirm the selected handoff file")
 
 type completion struct {
 	DriveID string `json:"drive"`
@@ -150,11 +151,11 @@ func (s deliverySpec) copy(ctx context.Context, d Drive, dst io.Writer) (string,
 	name := filepath.Join(root.Lexical(), s.File)
 	src, err := root.OpenRegular(name)
 	if err != nil {
-		return "", errDeliveryFile
+		return "", errHandoffSource
 	}
 	defer src.Close()
 	if !s.unchanged(src) {
-		return "", errDeliveryFile
+		return "", errHandoffSource
 	}
 	h := sha256.New()
 	n, err := libraryfile.CopyContext(ctx, io.MultiWriter(h, dst), io.LimitReader(src, s.Bytes))
@@ -163,15 +164,15 @@ func (s deliverySpec) copy(ctx context.Context, d Drive, dst io.Writer) (string,
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
 	if n != s.Bytes || !s.unchanged(src) {
-		return "", errDeliveryFile
+		return "", errHandoffSource
 	}
 	reopened, err := root.OpenRegular(name)
 	if err != nil {
-		return "", errDeliveryFile
+		return "", errHandoffSource
 	}
 	defer reopened.Close()
 	if !s.unchanged(reopened) {
-		return "", errDeliveryFile
+		return "", errHandoffSource
 	}
 	if s.SHA256 != "" && s.SHA256 != sum {
 		return "", errHandoffDigest

@@ -420,16 +420,24 @@ func (n searchNeed) previousRejection(rejected []store.RejectedDownload, c *Cand
 		if prior.Episode != *n.job.Episode || prior.Hash != c.ExternalID || prior.Name != file.Name {
 			continue
 		}
-		if prior.JobID != n.job.ID {
+		duration, timed := rejectedDuration(prior.Reason)
+		if prior.JobID != n.job.ID || timed {
 			// Some downloaders omit the index for a single file.
 			bound := prior.Index != nil && (*prior.Index >= 0 || *prior.Index == -1 && !c.Selective)
 			// An explicit import can recheck the same torrent in a new job.
-			if c.Imported || !bound || prior.Bytes != file.Size {
+			if c.Imported && prior.JobID != n.job.ID || !bound || prior.Bytes != file.Size {
 				continue
 			}
 			q := n.auth.quality
-			below := prior.Reason == "verification" && prior.MeasuredWidth > 0 && prior.MeasuredHeight > 0 &&
+			below := (prior.Reason == "verification" || timed) && prior.MeasuredWidth > 0 && prior.MeasuredHeight > 0 &&
 				(prior.MeasuredWidth < q.MinWidth || prior.MeasuredHeight < q.MinHeight)
+			if timed {
+				policy := verifyPolicy(n.auth.config.Verify, q, registry.Episode{RuntimeMinutes: prior.RuntimeMinutes}, file.Size, "")
+				if below || outsideRuntime(duration, policy) {
+					return "verification_failed"
+				}
+				continue
+			}
 			if prior.Reason != "invalid_media" && !below {
 				continue
 			}

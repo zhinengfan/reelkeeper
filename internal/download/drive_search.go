@@ -102,6 +102,26 @@ func (r *Runner) searchDelivery(ctx context.Context, j registry.DownloadJob, aut
 	if err != nil {
 		return deliveryCandidate{Reason: "delivery_record"}
 	}
+	var policy *VerifyPolicy
+	for id, reason := range excluded {
+		duration, ok := rejectedDuration(reason)
+		if !ok {
+			continue
+		}
+		if policy == nil {
+			episode, err := r.cfg.Store.GetEpisode(ctx, j.TMDBID, *j.Season, *j.Episode)
+			if err != nil {
+				return deliveryCandidate{Reason: "episode_metadata"}
+			}
+			p := verifyPolicy(auth.config.Verify, auth.quality, episode, 0, "")
+			policy = &p
+		}
+		if outsideRuntime(duration, *policy) {
+			excluded[id] = "delivery_policy"
+		} else {
+			delete(excluded, id)
+		}
+	}
 	reason := "delivery_missing"
 	drives := r.cfg.Drives
 	if r.shareRef != "" {

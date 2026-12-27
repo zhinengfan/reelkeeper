@@ -16,15 +16,17 @@ type RejectedDownload struct {
 	Bytes                         int64
 	Index                         *int
 	MeasuredWidth, MeasuredHeight int
+	RuntimeMinutes                *int
 }
 
 // A successful recheck supersedes earlier rejections of that exact file.
 // Keep the original rows for download history.
 func (s *Store) RejectedDownloads(ctx context.Context, tmdb int64, season int) ([]RejectedDownload, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT e.episode, j.id, a.external_id, e.source_rel_path, COALESCE(e.error_class,'verification_failed'),
- COALESCE(e.bytes,0), e.source_file_index, `+s.measuredDimensions()+`
+ COALESCE(e.bytes,0), e.source_file_index, `+s.measuredDimensions()+`, ep.runtime_minutes
 FROM download_job j JOIN download_attempt a ON a.job_id=j.id
 JOIN download_attempt_episode e ON e.attempt_id=a.id AND e.season=j.season AND e.episode=j.episode
+LEFT JOIN episode ep ON ep.tmdb_id=j.tmdb_id AND ep.season=e.season AND ep.episode=e.episode
 WHERE j.tmdb_id=? AND e.season=? AND a.downloader_kind='bt' AND e.state='rejected'
  AND a.external_id IS NOT NULL AND e.source_rel_path!=''
  AND NOT EXISTS (
@@ -41,7 +43,7 @@ WHERE j.tmdb_id=? AND e.season=? AND a.downloader_kind='bt' AND e.state='rejecte
 	var out []RejectedDownload
 	for rows.Next() {
 		var v RejectedDownload
-		if err := rows.Scan(&v.Episode, &v.JobID, &v.Hash, &v.Name, &v.Reason, &v.Bytes, &v.Index, &v.MeasuredWidth, &v.MeasuredHeight); err != nil {
+		if err := rows.Scan(&v.Episode, &v.JobID, &v.Hash, &v.Name, &v.Reason, &v.Bytes, &v.Index, &v.MeasuredWidth, &v.MeasuredHeight, &v.RuntimeMinutes); err != nil {
 			return nil, err
 		}
 		out = append(out, v)
@@ -189,8 +191,8 @@ func rejectDownloadFile(ctx context.Context, tx *sql.Tx, job registry.DownloadJo
 		opts.ErrorClass == "" || opts.AttemptNo != nil {
 		return fmt.Errorf("invalid rejection for job %d: %w", job.ID, ErrInvalidTransition)
 	}
-	if opts.ErrorClass == HandoffDigestMismatch {
-		if err := rejectHandoff(ctx, tx, job, opts.RejectedAttempt); err != nil {
+	if opts.ErrorClass == HandoffDigestMismatch || opts.ErrorClass == HandoffReplaced {
+		if err := rejectHandoff(ctx, tx, job, opts.RejectedAttempt, opts.ErrorClass); err != nil {
 			return err
 		}
 	} else if job.State != registry.JobVerifying && job.State != registry.JobQueued {

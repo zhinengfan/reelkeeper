@@ -148,19 +148,42 @@ func (r *Runner) advanceDelivery(ctx context.Context, j registry.DownloadJob) (r
 		return j, "maintenance", err
 	}
 	receipt, err := spec.stage(ctx, *r.delivery, dst)
-	if err != nil {
-		if ctx.Err() != nil {
-			return j, "handoff_interrupted", ctx.Err()
-		}
-		if errors.Is(err, errHandoffDigest) && r.handoff == nil && a.DownloaderKind == rules.SourceKindPan {
+	if err == nil {
+		return r.confirmFetch(ctx, j, a, spec, step, receipt)
+	}
+	if ctx.Err() != nil {
+		return j, "handoff_interrupted", ctx.Err()
+	}
+	if r.handoff == nil && a.DownloaderKind == rules.SourceKindPan {
+		if errors.Is(err, errHandoffDigest) {
 			return r.rejectFile(ctx, j, a, registry.DownloadAttemptEpisode{}, store.HandoffDigestMismatch, true)
 		}
-		if _, err := r.cfg.Store.AdvanceDelivery(ctx, step, j.Version, registry.SubmissionPending, "", "", r.now().Unix()); err != nil {
-			return j, "delivery_receipt", err
+		if errors.Is(err, errHandoffSource) {
+			current, err := r.delivery.handoff(j, auth.config.MaxEpisodeBytes())
+			if err == nil && current.Bytes > 0 && current != spec {
+				if j.AttemptNo < auth.config.MaxAttempts {
+					return r.rejectFile(ctx, j, a, registry.DownloadAttemptEpisode{}, store.HandoffReplaced, true)
+				}
+				// Keep the episode occupied so replanning cannot reset the attempt limit.
+				out, err := r.transition(ctx, j, registry.JobWaiting, registry.JobTransition{
+					RejectedAttempt: a.ID, ErrorClass: store.HandoffReplaced, ResumeState: registry.JobSearching,
+					WaitReason: registry.VerificationReview, NextAttemptAt: int64Ptr(0),
+				})
+				return out, registry.VerificationReview, err
+			}
 		}
-		return r.waitDelivery(ctx, j, "handoff_changed", 1)
 	}
-	return r.confirmFetch(ctx, j, a, spec, step, receipt)
+	step, err = r.cfg.Store.AdvanceDelivery(ctx, step, j.Version, store.HandoffChanged, "", "", r.now().Unix())
+	if err != nil {
+		return j, "delivery_receipt", err
+	}
+	if step.Checks >= auth.config.MaxAttempts {
+		out, err := r.transition(ctx, j, registry.JobWaiting, registry.JobTransition{
+			ResumeState: j.State, WaitReason: registry.VerificationReview, NextAttemptAt: int64Ptr(0),
+		})
+		return out, registry.VerificationReview, err
+	}
+	return r.waitDelivery(ctx, j, store.HandoffChanged, step.Checks)
 }
 
 func (r *Runner) reserveDelivery(ctx context.Context, j registry.DownloadJob, a registry.DownloadAttempt, spec deliverySpec, cfg rules.DownloadRules, step registry.DeliveryStep) (registry.DeliveryStep, registry.DownloadJob, string, error) {
