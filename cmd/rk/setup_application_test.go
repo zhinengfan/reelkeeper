@@ -219,3 +219,26 @@ func TestAdminFavoriteBaselineTakeoverAndRevocation(t *testing.T) {
 		t.Fatal("follow history must contain a cancelled plan")
 	}
 }
+
+func TestAdminScanLibraryWithDeploymentBaseOnly(t *testing.T) {
+	a := fixtureSetup(t)
+	t.Setenv(fntv.BaseEnv, "https://server.invalid/")
+	ctx := context.Background()
+	view := adminStatus(t, a)
+	if view.Draft.Library == nil || view.Draft.Library.Base != fntv.BaseFromEnv() {
+		t.Fatal("deployed address missing")
+	}
+	lib := *view.Draft.Library
+	id := "tv-series"
+	lib.ScanLibrary = &id
+	c := changeSetup(t, a, "scan-injected", setup.Draft{Library: &lib})
+	r, err := a.AdminPreview(ctx, c)
+	if err != nil || r.(setupReport).Reason != "" {
+		t.Fatalf("preview failed: %v %v", r, err)
+	}
+	applySetup(t, a, c)
+	got, err := config.LoadSources(filepath.Join(a.dir, rules.SourcesFile))
+	if err != nil || got.FNTv.Base != "" || !got.FNTv.ScanOnIngest || got.FNTv.TVLibraryGUID != id {
+		t.Fatalf("expected scan target only: %v", err)
+	}
+}
