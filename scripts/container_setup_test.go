@@ -1,0 +1,175 @@
+package scripts
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"fmt"
+	"io"
+	"net"
+	"net/http"
+	"net/http/cookiejar"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"gopkg.in/yaml.v3"
+)
+
+type composeService struct {
+	Environment map[string]string
+	Ports       []string
+	Volumes     []struct {
+		Source, Target string
+		Bind           struct {
+			Create bool `yaml:"create_host_path"`
+		}
+	}
+	Command []string
+}
+
+func installation(t *testing.T) composeService {
+	t.Helper()
+	raw, err := os.ReadFile("../docker-compose.example.yaml")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var template struct{ Services map[string]composeService }
+	if err = yaml.Unmarshal(raw, &template); err != nil {
+		t.Fatal(err)
+	}
+	s := template.Services["reelkeeper"]
+	if len(s.Volumes) != 1 || s.Volumes[0].Source != "./data" || s.Volumes[0].Target != "/data" || s.Volumes[0].Bind.Create {
+		t.Fatal("preserve a single existing volume for credentials, staging and media")
+	}
+	env := s.Environment
+	if env["RK_CONFIG"] != "/data/config" || env["RK_PANEL_ADDR"] != "0.0.0.0:7571" || env["RK_PANEL_HOST_GATEWAY"] != "docker" || env["RK_PANEL_ORIGIN"] != "http://127.0.0.1:7571" || strings.Join(s.Ports, ",") != "7570:7570,127.0.0.1:7571:7571" {
+		t.Fatal("invalid loopback mapping, configuration directory or panel origin")
+	}
+	if len(s.Command) > 0 {
+		t.Fatal("use image defaults so the saved schedule controls execution")
+	}
+	return s
+}
+
+func TestInstallationDefaults(t *testing.T) {
+	installation(t)
+}
+
+// The image check runs only on disposable Linux builders with a local image.
+// Never forward provider credentials or emit the one-time code.
+func TestContainerSetup(t *testing.T) {
+	image := os.Getenv("RK_TEST_SETUP_IMAGE")
+	if image == "" {
+		t.Skip("set RK_TEST_SETUP_IMAGE to the locally built image")
+	}
+	service := installation(t)
+	ctx, cancel := context.WithTimeout(context.Background(), 90*time.Second)
+	defer cancel()
+	docker := func(args ...string) []byte {
+		t.Helper()
+		data, err := exec.CommandContext(ctx, "docker", args...).Output()
+		if err != nil {
+			t.Fatalf("docker %s: %v", args[0], err)
+		}
+		return bytes.TrimSpace(data)
+	}
+	docker("compose", "--env-file", "/dev/null", "-f", "../docker-compose.example.yaml", "config", "--quiet")
+	addr, err := net.Listen("tcp4", "127.0.0.1:0")
+	if err != nil {
+		t.Fatal(err)
+	}
+	host := addr.Addr().String()
+	addr.Close()
+	origin := "http://" + host
+	dir := t.TempDir()
+	uid := fmt.Sprintf("%d:%d", os.Getuid(), os.Getgid())
+	env := service.Environment
+	id := string(docker("run", "-d", "--pull=never", "--read-only", "--tmpfs", "/tmp", "--user", uid,
+		"-v", dir+":/data", "-p", host+":7571",
+		"-e", "RK_CONFIG="+env["RK_CONFIG"], "-e", "RK_PANEL_ADDR="+env["RK_PANEL_ADDR"],
+		"-e", "RK_PANEL_HOST_GATEWAY="+env["RK_PANEL_HOST_GATEWAY"], "-e", "RK_PANEL_ORIGIN="+origin, image))
+	defer exec.Command("docker", "rm", "-f", id).Run()
+	ready := func() {
+		t.Helper()
+		for i := 0; i < 30; i++ {
+			if exec.CommandContext(ctx, "docker", "exec", id, "wget", "-qO-", "http://127.0.0.1:7570/health").Run() == nil {
+				return
+			}
+			time.Sleep(200 * time.Millisecond)
+		}
+		t.Fatal("playback health unavailable")
+	}
+	ready()
+	jar, _ := cookiejar.New(nil)
+	web := &http.Client{Timeout: 3 * time.Second, Jar: jar, Transport: &http.Transport{DisableKeepAlives: true}}
+	closed := func() {
+		t.Helper()
+		if resp, err := web.Get(origin); err == nil {
+			resp.Body.Close()
+			t.Fatal("setup returned HTTP outside a pairing window")
+		}
+	}
+	closed()
+	out := string(docker("exec", "-t", id, "rk", "panel", "open"))
+	_, line, ok := strings.Cut(out, "One-time code  ")
+	code, _, _ := strings.Cut(line, "\n")
+	code = strings.TrimSpace(code)
+	if !ok || code == "" || !strings.Contains(out, origin) {
+		t.Fatal("interactive terminal did not receive setup instructions")
+	}
+	var csrf string
+	post := func(path string, v any) []byte {
+		t.Helper()
+		raw, err := json.Marshal(v)
+		if err != nil {
+			t.Fatal(err)
+		}
+		req, err := http.NewRequestWithContext(ctx, http.MethodPost, origin+"/api/"+path, bytes.NewReader(raw))
+		if err != nil {
+			t.Fatal(err)
+		}
+		req.Header.Set("Origin", origin)
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("X-CSRF-Token", csrf)
+		resp, err := web.Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		if resp.StatusCode != 200 {
+			t.Fatalf("%s returned %d", path, resp.StatusCode)
+		}
+		data, err := io.ReadAll(resp.Body)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return data
+	}
+	var pair struct{ CSRF string }
+	if err := json.Unmarshal(post("pair", map[string]string{"code": code}), &pair); err != nil || pair.CSRF == "" {
+		t.Fatal("pairing failed")
+	}
+	csrf = pair.CSRF
+	post("close", struct{}{})
+	closed()
+	ready()
+	// Only the restricted directory is visible to the separate, offline agent.
+	result := docker("run", "--rm", "--pull=never", "--network", "none", "--read-only", "--user", uid,
+		"-v", filepath.Join(dir, "config", "agent")+":/limited/agent:ro", image, "--config", "/limited", "agent", "status", "--json")
+	var status struct{ Revision string }
+	if json.Unmarshal(result, &status) != nil || status.Revision == "" || bytes.Contains(result, []byte(code)) {
+		t.Fatal("limited agent did not receive a redacted status")
+	}
+	logs, err := exec.CommandContext(ctx, "docker", "logs", id).CombinedOutput()
+	if err != nil || bytes.Contains(logs, []byte(code)) {
+		t.Fatal("could not verify pairing code isolation")
+	}
+	docker("restart", id)
+	ready()
+	closed()
+	t.Log("container setup paired, closed, isolated agent connected, restart stayed closed")
+}

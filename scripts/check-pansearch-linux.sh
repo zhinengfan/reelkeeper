@@ -32,6 +32,7 @@ docker run "${limits[@]}" --entrypoint sh "$name:full" -ec '
   ffmpeg -version >/dev/null
   ffprobe -version >/dev/null
 '
+RK_TEST_SETUP_IMAGE="$name:full" go test -mod=readonly -v -count=1 ./scripts -run '^TestContainerSetup$'
 chmod 755 "$work/check"
 docker run "${limits[@]}" -e GOMAXPROCS=2 -v "$work/check:/check:ro" \
   --entrypoint /check/playback "$name:full" -test.timeout=120s -test.v \
