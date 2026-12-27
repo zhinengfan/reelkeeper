@@ -17,8 +17,6 @@ func (r *Runner) PreviewFavoriteTakeover(ctx context.Context, now time.Time, p s
 	return local.plan(ctx, now, planScope{takeover: &p, preview: true})
 }
 
-// Proposed intents have no database ID. ResolveSaveIntent therefore prefers
-// every manual override and any season already covered by a live follow.
 func proposedIntents(p *store.FavoritePreview) []registry.LocalSaveIntent {
 	intents := make([]registry.LocalSaveIntent, 0, len(p.Plans)+len(p.UpdatedPlans))
 	for _, plan := range slices.Concat(p.Plans, p.UpdatedPlans) {

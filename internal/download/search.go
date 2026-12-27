@@ -34,7 +34,7 @@ func (r *Runner) advanceSearching(ctx context.Context, job registry.DownloadJob,
 		out, err := r.transition(ctx, job, registry.JobQueued, registry.JobTransition{})
 		return out, "queued", err
 	}
-	title, cfg := authorization.title, authorization.config
+	cfg := authorization.config
 	capacity, err := r.checkCapacity(ctx, cfg, 0)
 	if err != nil {
 		return job, "capacity", err
@@ -43,12 +43,36 @@ func (r *Runner) advanceSearching(ctx context.Context, job registry.DownloadJob,
 		return r.waitForCandidateCapacity(ctx, job, cfg, 0, capacity)
 	}
 	order := authorization.decision.DownloadKinds
-	if r.handoff != nil || order[0] == rules.SourceKindPan {
-		if out, reason, err := r.searchDelivery(ctx, job, authorization, len(order) > 1); reason != "" || err != nil {
-			return out, reason, err
+	fallback := func(kind string, complete bool) (jobAuthorization, bool, error) {
+		if len(order) != 2 || order[1] != kind || !complete && !cfg.SkipFailedSources {
+			return jobAuthorization{}, false, nil
 		}
+		current, err := r.authorize(ctx, job)
+		if err != nil {
+			return jobAuthorization{}, false, err
+		}
+		allowed := current.decision.Allows(kind) && (complete || current.config.SkipFailedSources)
+		return current, allowed, nil
 	}
-	titles, _, err := r.trustedTitles(ctx, title)
+	if r.handoff != nil || order[0] == rules.SourceKindPan {
+		candidate := r.searchDelivery(ctx, job, authorization)
+		if err := ctx.Err(); err != nil {
+			return job, "drive_search", err
+		}
+		if candidate.Drive.ID != "" {
+			return r.queueDelivery(ctx, job, authorization, candidate)
+		}
+		miss := candidate.Reason == "delivery_missing" || candidate.Reason == "delivery_policy"
+		next, allowed, err := fallback(rules.SourceKindBT, miss)
+		if err != nil {
+			return r.authorizationFailure(ctx, job, err)
+		}
+		if !allowed {
+			return r.waitDelivery(ctx, job, candidate.Reason, 1)
+		}
+		authorization = next
+	}
+	titles, _, err := r.trustedTitles(ctx, authorization.title)
 	if err != nil {
 		return job, "title_metadata", err
 	}
@@ -73,8 +97,15 @@ func (r *Runner) advanceSearching(ctx context.Context, job registry.DownloadJob,
 	if ctx.Err() != nil {
 		return job, "search", ctx.Err()
 	}
-	if _, ok := plan.picks[*job.Episode]; !ok && len(order) > 1 && order[1] == rules.SourceKindPan && (searchErr == nil && !plan.round.Partial || cfg.SkipFailedSources) {
-		return r.searchDelivery(ctx, job, authorization, false)
+	if _, ok := plan.picks[*job.Episode]; !ok {
+		next, allowed, err := fallback(rules.SourceKindPan, searchErr == nil && !plan.round.Partial)
+		if err != nil {
+			return r.authorizationFailure(ctx, job, err)
+		}
+		if allowed {
+			candidate := r.searchDelivery(ctx, job, next)
+			return r.queueDelivery(ctx, job, next, candidate)
+		}
 	}
 	return r.queueSearch(ctx, needs, plan, searchErr)
 }

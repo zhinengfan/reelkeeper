@@ -169,6 +169,41 @@ func TestDriveSelectionAndFallback(t *testing.T) {
 	}
 }
 
+func TestDriveAsSecondSource(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		partial, skip bool
+		state         registry.JobState
+	}{
+		{"no_results", false, false, registry.JobCompleted},
+		{"partial", true, false, registry.JobWaiting},
+		{"skip_partial", true, true, registry.JobCompleted},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := driveFixture(t, "quark", "bt", "pan")
+			f.adapter.candidates = nil
+			if tc.partial {
+				f.cfg.Indexer = tracedSearch{f.adapter}
+			}
+			f.policy.cfg.SkipFailedSources = tc.skip
+			handoffFixture(t, f.cfg.Drives[0], "1080p")
+			f.plan(t)
+			job := driveRun(t, f, tc.state)
+			attempts, err := f.st.ListAttempts(f.ctx, job.ID)
+			if err != nil || f.adapter.search != 1 || f.adapter.submit != 0 {
+				t.Fatal(err, f.adapter.search, f.adapter.submit)
+			}
+			if tc.state == registry.JobWaiting {
+				if len(attempts) != 0 || strValue(job.WaitReason) != "no_candidate" {
+					t.Fatal("incomplete BT search started a delivery")
+				}
+			} else if len(attempts) != 1 || attempts[0].Channel() != "pan" {
+				t.Fatal("expected a single drive delivery", attempts)
+			}
+		})
+	}
+}
+
 func TestDriveManualEvidence(t *testing.T) {
 	f := driveFixture(t, "aliyun", "bt", "pan")
 	d := f.cfg.Drives[1]

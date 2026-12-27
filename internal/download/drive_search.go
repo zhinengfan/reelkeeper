@@ -47,15 +47,19 @@ func (r *Runner) deliveryInput(ctx context.Context, j registry.DownloadJob, a re
 	return spec, nil
 }
 
-func (r *Runner) findDelivery(ctx context.Context, j registry.DownloadJob, auth jobAuthorization) (Drive, deliverySpec, string) {
-	if r.shareRef != "" {
-		return r.findRemote(ctx, j, auth, "delivery_missing")
-	}
-	var best deliverySpec
-	var chosen Drive
+type deliveryCandidate struct {
+	Drive  Drive
+	Spec   deliverySpec
+	Reason string
+}
+
+func (r *Runner) searchDelivery(ctx context.Context, j registry.DownloadJob, auth jobAuthorization) deliveryCandidate {
+	var best deliveryCandidate
 	reason := "delivery_missing"
 	drives := r.cfg.Drives
-	if r.handoff != nil && r.delivery != nil {
+	if r.shareRef != "" {
+		drives = nil
+	} else if r.handoff != nil && r.delivery != nil {
 		drives = []Drive{*r.delivery}
 	}
 	for _, d := range drives {
@@ -67,7 +71,7 @@ func (r *Runner) findDelivery(ctx context.Context, j registry.DownloadJob, auth 
 		if r.handoff != nil {
 			err = r.readPrivate(ctx, r.handoff.Ref, r.handoff.SHA256, &spec)
 			if err != nil || !spec.matches(j, d) {
-				return d, spec, "handoff_invalid"
+				return deliveryCandidate{Reason: "handoff_invalid"}
 			}
 		} else {
 			spec, err = d.handoff(j, auth.config.MaxEpisodeBytes())
@@ -85,31 +89,28 @@ func (r *Runner) findDelivery(ctx context.Context, j registry.DownloadJob, auth 
 			}
 			continue
 		}
-		if chosen.ID == "" || auth.quality.Priority(spec.Quality) > auth.quality.Priority(best.Quality) {
-			chosen, best = d, spec
+		if best.Drive.ID == "" || auth.quality.Priority(spec.Quality) > auth.quality.Priority(best.Spec.Quality) {
+			best = deliveryCandidate{Drive: d, Spec: spec}
 		}
 	}
-	if chosen.ID != "" {
-		return chosen, best, ""
+	if best.Drive.ID != "" {
+		return best
 	}
-	if r.handoff == nil {
-		return r.findRemote(ctx, j, auth, reason)
+	if r.handoff != nil {
+		return deliveryCandidate{Reason: reason}
 	}
-	return chosen, best, reason
+	best.Drive, best.Spec, best.Reason = r.findRemote(ctx, j, auth, reason)
+	return best
 }
 
-// An empty reason returns control to search before any external action.
-func (r *Runner) searchDelivery(ctx context.Context, j registry.DownloadJob, auth jobAuthorization, fallback bool) (registry.DownloadJob, string, error) {
-	d, spec, reason := r.findDelivery(ctx, j, auth)
-	if ctx.Err() != nil {
-		return j, "drive_search", ctx.Err()
+func (r *Runner) queueDelivery(ctx context.Context, j registry.DownloadJob, auth jobAuthorization, candidate deliveryCandidate) (registry.DownloadJob, string, error) {
+	if err := ctx.Err(); err != nil {
+		return j, "drive_search", err
 	}
-	if reason != "" {
-		if fallback && (reason == "delivery_missing" || reason == "delivery_policy" || auth.config.SkipFailedSources) {
-			return j, "", nil
-		}
-		return r.waitDelivery(ctx, j, reason, 1)
+	if candidate.Reason != "" {
+		return r.waitDelivery(ctx, j, candidate.Reason, 1)
 	}
+	d, spec := candidate.Drive, candidate.Spec
 	capacity, err := r.checkCapacity(ctx, auth.config, spec.Bytes)
 	if err != nil {
 		return j, "capacity", err

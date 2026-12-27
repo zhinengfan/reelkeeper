@@ -106,7 +106,6 @@ func (r *Runner) plan(ctx context.Context, now time.Time, scope planScope) (Plan
 	targets := intents
 	if scope.takeover != nil {
 		targets = proposedIntents(scope.takeover)
-		intents = append(intents, targets...)
 	}
 	checks := map[seasonKey]string{}
 	plans := map[seasonKey][]trace.Episode{}
@@ -167,14 +166,21 @@ func (r *Runner) plan(ctx context.Context, now time.Time, scope planScope) (Plan
 			report.Considered++
 			coord := coordinate{season: episode.Season, episode: episode.Episode}
 			selected, ok := registry.ResolveSaveIntent(intents, title.MediaType, title.TMDBID, coord.season, coord.episode)
-			if !ok || selected.ID != intent.ID {
-				if !ok && grant.FollowFavorite {
-					report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Season: coord.season, Episode: coord.episode, Scope: intent.Scope, Reason: "favorite_season_not_allowed"})
-				} else if scope.takeover != nil && selected.Mode != registry.SaveModeFollowFavorite {
+			switch {
+			case scope.takeover != nil && ok:
+				if selected.Mode != registry.SaveModeFollowFavorite {
 					report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Season: coord.season, Episode: coord.episode, Scope: selected.Scope, Reason: "manual_decision"})
 				}
-				// A broader intent may enumerate an episode governed by a more
-				// specific intent. That specific row performs the decision once.
+				continue
+			case scope.takeover != nil:
+				selected, ok = intent, registry.SaveIntentCovers(&intent, title.TMDBID, coord.season, coord.episode)
+			case ok && selected.ID != intent.ID:
+				continue
+			}
+			if !ok {
+				if grant.FollowFavorite {
+					report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Season: coord.season, Episode: coord.episode, Scope: intent.Scope, Reason: "favorite_season_not_allowed"})
+				}
 				continue
 			}
 			candidate := registry.DownloadJob{

@@ -15,6 +15,7 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/source/drive"
+	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
 const remoteBytes = "only the selected episode"
@@ -175,6 +176,87 @@ func TestRemoteDriveManualSelection(t *testing.T) {
 	driveRun(t, f, registry.JobCompleted)
 	if c.search != 0 || c.sent != 1 || c.fetches != 1 {
 		t.Fatal("manual selection not respected")
+	}
+}
+
+func TestRemoteDriveFallback(t *testing.T) {
+	for _, tc := range []struct {
+		name, file, wait string
+		timeout, skip    bool
+		revokeBT         bool
+	}{
+		{name: "wrong_episode", file: "测试剧 S01E02 1080p.mkv"},
+		{name: "below_minimum", file: "测试剧 S01E01 720p.mkv"},
+		{name: "bt_revoked_during_lookup", file: "测试剧 S01E01 720p.mkv", revokeBT: true, skip: true, wait: "delivery_policy"},
+		{name: "timeout", timeout: true, wait: "drive_search_failed"},
+		{name: "skip_timeout", timeout: true, skip: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c, _ := remoteFixture(t, "quark")
+			f.policy.cfg.SkipFailedSources = tc.skip
+			if tc.timeout {
+				f.cfg.SearchShares = func(context.Context, string) ([]Share, bool, error) {
+					c.search++
+					return nil, false, context.DeadlineExceeded
+				}
+			} else {
+				for i := range c.files {
+					if c.files[i].ID == "wanted" {
+						c.files[i].Name = tc.file
+					}
+				}
+			}
+			f.plan(t)
+			if tc.revokeBT {
+				search := f.cfg.SearchShares
+				f.cfg.SearchShares = func(ctx context.Context, title string) ([]Share, bool, error) {
+					route := f.policy.decisions[101]
+					route.DownloadKinds = []string{"pan"}
+					f.policy.decisions[101] = route
+					return search(ctx, title)
+				}
+			}
+			target, wantBT := registry.JobCompleted, 1
+			if tc.wait != "" {
+				target, wantBT = registry.JobWaiting, 0
+			}
+			job := driveRun(t, f, target)
+			if strValue(job.WaitReason) != tc.wait || c.search != 1 || c.sent+c.fetches != 0 || f.adapter.search != wantBT || f.adapter.submit != wantBT {
+				t.Fatalf("wait=%q drive=%d/%d/%d BT=%d/%d", strValue(job.WaitReason), c.search, c.sent, c.fetches, f.adapter.search, f.adapter.submit)
+			}
+		})
+	}
+}
+
+func TestCanceledDriveSearchNeverFallsBack(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		state registry.JobState
+		err   error
+	}{
+		{"context", registry.JobSearching, context.Canceled},
+		{"job", registry.JobCanceled, store.ErrVersionConflict},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, c, _ := remoteFixture(t, "quark")
+			f.policy.cfg.SkipFailedSources = true
+			f.plan(t)
+			job := driveRun(t, f, registry.JobSearching)
+			ctx, cancel := context.WithCancel(f.ctx)
+			defer cancel()
+			f.cfg.SearchShares = func(context.Context, string) ([]Share, bool, error) {
+				if tc.name == "context" {
+					cancel()
+				} else if _, err := f.runner(t).Cancel(f.ctx, job.ID, job.Version); err != nil {
+					t.Fatal(err)
+				}
+				return nil, false, context.Canceled
+			}
+			_, step, err := f.runner(t).AdvanceJob(ctx, job.ID)
+			if !errors.Is(err, tc.err) || f.adapter.search+f.adapter.submit+c.sent != 0 || f.jobs(t)[0].State != tc.state {
+				t.Fatal(step, err, f.adapter.search, f.adapter.submit, c.sent)
+			}
+		})
 	}
 }
 
