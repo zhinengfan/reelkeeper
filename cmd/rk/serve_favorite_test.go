@@ -27,6 +27,12 @@ import (
 )
 
 func TestServeFavoriteFollowAfterPanelClose(t *testing.T) {
+	v3Tools(t)
+	testServeFavoriteFollow(t, v3MockVideo("quark", 2, "2160p"), v3MockVideo("quark", 3, "1080p"))
+}
+
+func testServeFavoriteFollow(t *testing.T, episode2, episode3 []byte) {
+	t.Helper()
 	clearFNTvEnv(t)
 	for _, key := range []string{
 		"FNTV_TOKEN", "FLYNIU_TOKEN", "FNTV_AUTHX_SALT", "FNTV_AUTHX_API_KEY", "TMDB_API_KEY", "RK_SERVE_URL",
@@ -34,7 +40,6 @@ func TestServeFavoriteFollowAfterPanelClose(t *testing.T) {
 	} {
 		t.Setenv(key, "")
 	}
-	v3Tools(t)
 	parent, err := os.MkdirTemp("/tmp", "rk-favorite-")
 	if err != nil {
 		t.Fatal(err)
@@ -81,8 +86,8 @@ func TestServeFavoriteFollowAfterPanelClose(t *testing.T) {
 	}
 	f.episode(t, 4, strPtr("29990101"))
 	want := f.seedLibrary(t)
-	want["Harbor Lights S02E02.4K.mp4"] = f.deliver(t, "quark", 2, "2160p", "2160p")
-	want["Harbor Lights S02E03.1080p.mp4"] = f.deliver(t, "quark", 3, "2160p", "1080p")
+	want["Harbor Lights S02E02.4K.mp4"] = f.deliverBytes(t, "quark", 2, "2160p", episode2)
+	want["Harbor Lights S02E03.1080p.mp4"] = f.deliverBytes(t, "quark", 3, "2160p", episode3)
 
 	setupFavoritePanel(t, ctrl, setup.Draft{
 		MediaRoot: f.media,

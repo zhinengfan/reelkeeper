@@ -35,7 +35,7 @@ func (f *v3Run) library(t *testing.T, files map[string]string, registered int) [
 		return err
 	})
 	if err != nil || !maps.Equal(seen, files) {
-		t.Fatalf("library files=%v, want %v: %v", seen, files, err)
+		t.Fatalf("library files differ (got %d, want %d, read failed=%t)", len(seen), len(files), err != nil)
 	}
 	rows, err := f.stack.store.ListArtifactsFiltered(f.ctx, store.ArtifactFilter{})
 	if err != nil || len(rows) != registered {

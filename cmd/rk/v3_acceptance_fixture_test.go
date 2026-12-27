@@ -346,20 +346,28 @@ func (f *v3Run) attempt(t *testing.T, job registry.DownloadJob) (registry.Downlo
 	return a, ledger[0]
 }
 
+func v3MockVideo(drive string, ep int, measured string) []byte {
+	return []byte(fmt.Sprintf("S02E%02d %s %s\n", ep, measured, drive))
+}
+
 func (f *v3Run) deliver(t *testing.T, drive string, ep int, label, measured string) string {
 	t.Helper()
-	body := fmt.Sprintf("S02E%02d %s %s\n", ep, measured, drive)
+	return f.deliverBytes(t, drive, ep, label, v3MockVideo(drive, ep, measured))
+}
+
+func (f *v3Run) deliverBytes(t *testing.T, drive string, ep int, label string, body []byte) string {
+	t.Helper()
 	name := fmt.Sprintf("Harbor Lights S02E%02d.%s.mp4", ep, label)
 	root := f.drives[drive]
 	if err := os.MkdirAll(filepath.Join(root, ".rk-ready"), 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(root, name), []byte(body), 0600); err != nil {
+	if err := os.WriteFile(filepath.Join(root, name), body, 0600); err != nil {
 		t.Fatal(err)
 	}
 	manifest, err := json.Marshal(map[string]any{
 		"drive": drive, "tmdb": v3Title, "season": 2, "episode": ep, "file": name,
-		"quality": label, "bytes": len(body), "sha256": fmt.Sprintf("%x", sha256.Sum256([]byte(body))),
+		"quality": label, "bytes": len(body), "sha256": fmt.Sprintf("%x", sha256.Sum256(body)),
 	})
 	if err != nil {
 		t.Fatal(err)
@@ -369,9 +377,9 @@ func (f *v3Run) deliver(t *testing.T, drive string, ep int, label, measured stri
 	}
 	t.Cleanup(func() {
 		got, err := os.ReadFile(filepath.Join(root, name))
-		if err != nil || string(got) != body {
+		if err != nil || !bytes.Equal(got, body) {
 			t.Errorf("%s original E%d lost or changed", drive, ep)
 		}
 	})
-	return body
+	return string(body)
 }

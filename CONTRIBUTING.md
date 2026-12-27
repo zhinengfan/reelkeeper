@@ -34,6 +34,14 @@ make check
 
 [本地检查脚本](scripts/check.sh)会检查格式和依赖，编译程序，运行静态检查、测试和部分竞态测试。首次运行可能需要下载依赖。测试使用临时数据和本机模拟服务。
 
+要复测收藏到入库，先让命令行能找到 `ffmpeg` 和 `ffprobe`，再运行下面的测试。它会在临时目录生成静音样片，用模拟的飞牛影视收藏列表驱动本机服务，检查面板关闭后仍能保存、按实测画质命名，重启后不会重复提交。
+
+```bash
+go test -mod=readonly -tags ffmpeg -count=1 -run '^Test(FFmpegServeFavoriteFollow|FFmpegDriveHandoff)$' ./cmd/rk ./internal/download
+```
+
+Linux 镜像检查还会在 amd64 和 arm64 容器中执行这两项测试。内置搜索的清单、许可和负载检查见[网盘搜索开发说明](docs/pansearch.md)。
+
 只在允许请求真实数据源时运行 `make verify`。它还需要 Python 3。脚本先执行本地检查，再用临时目录访问豆瓣和 Bangumi。设置了 `MIKAN_BASE` 时，脚本还会请求指定的 RSS 服务。
 
 需要在构建时注明版本时，先设置 `VERSION`。下面两种方式都使用当前 Git 提交。Docker 构建上下文不包含 `.git`。

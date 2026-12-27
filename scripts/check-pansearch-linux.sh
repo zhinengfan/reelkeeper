@@ -16,6 +16,7 @@ bash scripts/build-pansearch.sh -test
 bash scripts/build-pansearch.sh -fixture "$work/check"
 CGO_ENABLED=0 go test -mod=readonly -tags panload -trimpath -c -o "$work/check/playback" ./internal/source/pan
 CGO_ENABLED=0 go test -mod=readonly -tags ffmpeg -trimpath -c -o "$work/check/media" ./internal/download
+CGO_ENABLED=0 go test -mod=readonly -tags ffmpeg -trimpath -c -o "$work/check/follow" ./cmd/rk
 
 docker build --target runtime -t "$name:base" .
 docker build -t "$name:full" .
@@ -38,6 +39,9 @@ chmod 755 "$work/check"
 docker run "${limits[@]}" -e GOMAXPROCS=2 -v "$work/check:/check:ro" \
   --entrypoint /check/media "$name:full" -test.timeout=120s -test.v \
   -test.run '^TestFFmpegDriveHandoff$'
+docker run "${limits[@]}" -e GOMAXPROCS=2 -v "$work/check:/check:ro" \
+  --entrypoint /check/follow "$name:full" -test.timeout=160s -test.v \
+  -test.run '^TestFFmpegServeFavoriteFollow$'
 docker run "${limits[@]}" -e GOMAXPROCS=2 -v "$work/check:/check:ro" \
   --entrypoint /check/playback "$name:full" -test.timeout=120s -test.v \
   -test.run '^Test(InstalledPanSearchCatalog|PlaybackDuringPanSearch)$' \
