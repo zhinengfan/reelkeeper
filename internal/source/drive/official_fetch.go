@@ -100,7 +100,7 @@ func (d *Official) fetchRoot(t OfficialTarget, stage string) (*libraryfile.RootG
 		!officialID.MatchString(t.ID) || t.Version == "" || t.Size <= 0 {
 		return nil, ErrOfficialEvidence
 	}
-	return officialPrivateDir(stage)
+	return officialPrivateDir(stage, "staging")
 }
 
 func (d *Official) fetchPath(t OfficialTarget) string {

@@ -91,6 +91,46 @@ func TestSnapshotLoopAndRestore(t *testing.T) {
 	}
 }
 
+func TestSharedSnapshotAndHealth(t *testing.T) {
+	ctx := context.Background()
+	dir, _ := healthFixture(t)
+	root := filepath.Join(dir, "db-snapshots")
+	if err := os.Mkdir(root, 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(root, 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := store.ProbeSnapshotStorage(dir); err != nil {
+		t.Fatal(err)
+	}
+	report, err := store.RegistrySnapshots(ctx, dir, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := recordSnapshot(dir, time.Now(), report, nil); err != nil {
+		t.Fatal(err)
+	}
+	history := filepath.Join(healthDirectory(dir), "current.json")
+	modes := map[string]os.FileMode{root: 0777, report.Created.Path: 0700, healthDirectory(dir): 0777, history: 0664}
+	for path, mode := range modes {
+		if err := os.Chmod(path, mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := updateHealth(dir, func(h *healthHistory) {}); err != nil {
+		t.Fatal(err)
+	}
+	if h := cliHealth(t, dir).Snapshot; h.State != "ok" || h.Count != 1 {
+		t.Fatal(h)
+	}
+	for path, mode := range modes {
+		if info, err := os.Stat(path); err != nil || info.Mode().Perm() != mode {
+			t.Fatalf("shared mode %04o not preserved", mode)
+		}
+	}
+}
+
 func TestSnapshotBackoffSurvivesRestart(t *testing.T) {
 	ctx := context.Background()
 	dir, _ := healthFixture(t)
@@ -98,7 +138,8 @@ func TestSnapshotBackoffSurvivesRestart(t *testing.T) {
 	if err := os.Mkdir(root, 0700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(root, 0755); err != nil {
+	unknown := filepath.Join(root, "unexpected.db")
+	if err := os.WriteFile(unknown, []byte("unrecognized"), 0600); err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now().Truncate(time.Second).Add(-36 * time.Hour)
@@ -113,13 +154,13 @@ func TestSnapshotBackoffSurvivesRestart(t *testing.T) {
 			t.Fatal("restart bypassed backoff", next, retry)
 		}
 		h := cliHealth(t, dir).Snapshot
-		if h.State != "failed" || !h.FirstCopyFailed || h.Reason != "snapshot_permissions" || h.LastSuccessAt != 0 || h.LastAttemptAt != now.Unix() ||
-			h.ConsecutiveFailures != i+1 || h.NextRetryAt != retry.Unix() || !h.Retryable || h.NextStep != "check_owner_and_permissions" {
+		if h.State != "failed" || !h.FirstCopyFailed || h.Reason != "verification_failed" || h.LastSuccessAt != 0 || h.LastAttemptAt != now.Unix() ||
+			h.ConsecutiveFailures != i+1 || h.NextRetryAt != retry.Unix() || !h.Retryable || h.NextStep != "check_registry_and_snapshots" {
 			t.Fatal("first copy failure was not preserved", h)
 		}
 		now = retry
 	}
-	if err := os.Chmod(root, 0700); err != nil {
+	if err := os.Remove(unknown); err != nil {
 		t.Fatal(err)
 	}
 	s := snapshotScheduler{dir: dir}

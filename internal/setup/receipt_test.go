@@ -29,8 +29,16 @@ func TestReceiptReplayAndConflict(t *testing.T) {
 	if err := competing.Start(); !errors.Is(err, ErrRequestConflict) {
 		t.Fatal(err)
 	}
+	for _, path := range []string{filepath.Dir(r.path), r.path} {
+		if err := os.Chmod(path, 0777); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if err := r.Finish("done"); err != nil {
 		t.Fatal(err)
+	}
+	if info, err := os.Stat(r.path); err != nil || info.Mode().Perm() != 0777 {
+		t.Fatal("changed receipt permissions")
 	}
 	if _, prior, err := lookup("first"); err != nil || prior == nil || *prior != "done" {
 		t.Fatal("lost original result")

@@ -135,30 +135,43 @@ func TestSocketOwnershipAndRecovery(t *testing.T) {
 	}
 }
 
-func TestUnsafeDirectories(t *testing.T) {
+func TestSocketDirectoryLinks(t *testing.T) {
 	app := new(application)
 	for _, name := range []string{"control", "agent"} {
-		for _, symlink := range []bool{true, false} {
-			opts := options(t)
-			dir := filepath.Join(opts.DataDir, name)
-			var err error
-			if symlink {
-				err = os.Symlink(t.TempDir(), dir)
-			} else {
-				err = os.Mkdir(dir, 0755)
-				if err == nil {
-					err = os.Chmod(dir, 0755)
-				}
-			}
-			if err != nil {
-				t.Fatal(err)
-			}
-			if svc, err := panel.Start(opts, app, app); err == nil {
-				svc.Close()
-				t.Fatal("accepted an unprotected socket directory")
-			}
-			if _, err := os.Lstat(filepath.Join(opts.DataDir, "control", "rk.sock")); !errors.Is(err, os.ErrNotExist) {
-				t.Fatal("failed startup left the admin socket behind")
+		opts := options(t)
+		if err := os.Symlink(t.TempDir(), filepath.Join(opts.DataDir, name)); err != nil {
+			t.Fatal(err)
+		}
+		if svc, err := panel.Start(opts, app, app); err == nil {
+			svc.Close()
+			t.Fatal("accepted a socket directory link")
+		}
+		if _, err := os.Lstat(filepath.Join(opts.DataDir, "control", "rk.sock")); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("failed startup left the admin socket behind")
+		}
+	}
+}
+
+func TestSharedControlDirectories(t *testing.T) {
+	opts := options(t)
+	for _, name := range []string{".", "control", "agent"} {
+		dir := filepath.Join(opts.DataDir, name)
+		if err := os.MkdirAll(dir, 0700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(dir, 0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	start(t, opts)
+	for _, name := range []string{".", "control", "agent"} {
+		dir := filepath.Join(opts.DataDir, name)
+		if info, err := os.Lstat(dir); err != nil || info.Mode().Perm() != 0777 {
+			t.Fatal("changed shared directory", err)
+		}
+		if name != "." {
+			if info, err := os.Lstat(filepath.Join(dir, "rk.sock")); err != nil || info.Mode().Perm() != 0600 {
+				t.Fatal("sharing a directory granted socket access", err)
 			}
 		}
 	}

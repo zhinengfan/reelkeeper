@@ -425,19 +425,45 @@ func TestMaintenanceRejectsAlteredUpgradeHistory(t *testing.T) {
 	}
 }
 
+func TestMaintenanceSharedCopy(t *testing.T) {
+	ctx := context.Background()
+	m := maintenanceFixture(t, 3).makeBackup(t)
+	for _, rel := range []string{".", "registry.db", "sources.yaml", maintenanceDir, filepath.Join(maintenanceDir, manifestName)} {
+		if err := os.Chmod(filepath.Join(m.Dir, rel), 0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := m.Restore(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.Dir = m.Target
+	if err := os.Chmod(filepath.Join(m.Dir, maintenanceDir), 0777); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chmod(filepath.Join(m.Dir, maintenanceDir, manifestName), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if !errors.Is(CheckDispatch(m.Dir), ErrMaintenance) {
+		t.Fatal("sharing released maintenance barrier")
+	}
+	clear := MaintenanceReview{Downloaders: "clear", Drives: "clear", Selections: "clear", Files: "clear"}
+	if _, err := m.Reconcile(ctx, clear); err != nil {
+		t.Fatal(err)
+	}
+	if err := CheckDispatch(m.Dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestMaintenanceSealedCopy(t *testing.T) {
 	ctx := context.Background()
-	for _, name := range []string{"config", "db-mode", "root-mode", "marker", "sidecar", "root-replaced", "symlink", "swap-id", "private-mode"} {
+	for _, name := range []string{"config", "marker", "sidecar", "root-replaced", "symlink", "swap-id"} {
 		t.Run(name, func(t *testing.T) {
 			m := maintenanceFixture(t, 3).makeBackup(t)
 			var err error
 			switch name {
 			case "config":
 				err = os.WriteFile(filepath.Join(m.Dir, "sources.yaml"), []byte("# changed"), 0600)
-			case "db-mode":
-				err = os.Chmod(filepath.Join(m.Dir, "registry.db"), 0644)
-			case "root-mode":
-				err = os.Chmod(m.Dir, 0755)
 			case "marker":
 				err = os.Truncate(filepath.Join(m.Dir, ".rk-maintenance", "manifest.json"), 0)
 			case "sidecar":
@@ -462,8 +488,6 @@ func TestMaintenanceSealedCopy(t *testing.T) {
 				newID := strings.Repeat("b", 64)
 				err = os.WriteFile(file, []byte(strings.Replace(string(raw), m.MigrationID, newID, 1)), 0600)
 				m.MigrationID = newID
-			case "private-mode":
-				err = os.Chmod(filepath.Join(m.Dir, ".rk-maintenance", "manifest.json"), 0644)
 			}
 			if err != nil {
 				t.Fatal(err)

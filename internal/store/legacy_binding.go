@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 )
@@ -152,9 +153,10 @@ func (backup maintenanceManifest) stagedRegistryPath(backupDir, dir string) (str
 	}
 	control := filepath.Join(dir, maintenanceDir)
 	info, err := os.Lstat(control)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || !info.IsDir() {
 		return "", errMaintenanceCopy
 	}
+	rklog.WarnPermissions("maintenance", info.Mode())
 	entries, err := os.ReadDir(control)
 	if err != nil || len(entries) != 0 {
 		return "", errMaintenanceCopy

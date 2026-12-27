@@ -19,6 +19,7 @@ import (
 	"golang.org/x/sys/unix"
 
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 )
 
 const rotationKey = "user.reelkeeper.replaces"
@@ -33,6 +34,7 @@ func markSnapshot(file *os.File) error {
 	if err != nil {
 		return err
 	}
+	rklog.WarnPermissions("snapshots", info.Mode())
 	id := strings.TrimPrefix(info.Name(), ".pending-")
 	return unix.Fsetxattr(int(file.Fd()), ownerKey, []byte(identity(info, id)), unix.XATTR_CREATE)
 }
@@ -159,9 +161,10 @@ func (r *SnapshotReport) scan(ctx context.Context, request snapshotRequest, dirF
 			return err
 		}
 		unknown := fmt.Errorf("cannot verify snapshot ownership or contents, inspect %s", path)
-		if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+		if !info.Mode().IsRegular() {
 			return unknown
 		}
+		rklog.WarnPermissions("snapshots", info.Mode())
 		if original, ok := strings.CutPrefix(name, ".rotating-"); ok {
 			if stagedPath != "" || !strings.HasSuffix(original, ".tmp") {
 				return unknown
@@ -334,9 +337,10 @@ func (r *SnapshotReport) run(ctx context.Context, dir string, request snapshotRe
 	if err = unix.Fstat(fd, &stat); err != nil {
 		return err
 	}
-	if stat.Mode&0777 != 0700 || int(stat.Uid) != os.Geteuid() {
+	if int(stat.Uid) != os.Geteuid() {
 		return ErrSnapshotDirectory
 	}
+	rklog.WarnPermissions("snapshots", os.ModeDir|os.FileMode(stat.Mode&0777))
 	if err = request.lock(ctx, fd); err != nil {
 		return err
 	}

@@ -157,10 +157,7 @@ func prepareDocuments(before, after *Snapshot) (journal, error) {
 	if err != nil {
 		return j, err
 	}
-	if err = writeFileAtomicFor(filepath.Join(dir, config.GenerationFile), data, 0600); err != nil {
-		return j, err
-	}
-	return j, syncDirectory(dir)
+	return j, config.WriteState(filepath.Join(dir, config.GenerationFile), data, false)
 }
 
 func RecoverDocuments(ctx context.Context, dir string) error {
@@ -236,7 +233,7 @@ func rollbackDocuments(dir string, j journal) error {
 		}
 		path := filepath.Join(dir, c.File)
 		if _, existed := j.Before[c.File]; existed {
-			err = writeFileAtomicFor(path, originals[c.File], c.Mode.Perm())
+			err = writeFileAtomicFor(path, originals[c.File], c.Mode, true)
 		} else {
 			err = os.Remove(path)
 		}
@@ -262,10 +259,7 @@ func finishDocuments(dir string) error {
 	if _, err := rand.Read(id[:]); err != nil {
 		return err
 	}
-	if err := writeFileAtomicFor(filepath.Join(dir, config.GenerationFile), []byte(hex.EncodeToString(id[:])), 0600); err != nil {
-		return err
-	}
-	return syncDirectory(dir)
+	return config.WriteState(filepath.Join(dir, config.GenerationFile), []byte(hex.EncodeToString(id[:])), false)
 }
 
 func syncDirectory(dir string) error {

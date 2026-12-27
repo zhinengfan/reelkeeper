@@ -8,6 +8,8 @@ import (
 	"path/filepath"
 
 	"golang.org/x/sys/unix"
+
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 )
 
 func ProbeSnapshotStorage(dir string) error {
@@ -17,8 +19,10 @@ func ProbeSnapshotStorage(dir string) error {
 		target = dir
 	} else if err != nil {
 		return err
-	} else if !info.IsDir() || info.Mode().Perm() != 0700 {
-		return errors.New("snapshot directory must be private")
+	} else if !info.IsDir() {
+		return errors.New("expected a snapshot directory")
+	} else {
+		rklog.WarnPermissions("snapshots", info.Mode())
 	}
 	tmp, err := os.MkdirTemp(target, ".rk-test-*")
 	if err != nil {

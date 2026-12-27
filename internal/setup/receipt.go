@@ -11,6 +11,7 @@ import (
 	"strings"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 )
 
 var ErrRequestConflict = errors.New("request ID already used with different input")
@@ -40,9 +41,10 @@ func privateDir(dir string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !info.IsDir() || info.Mode().Perm() != 0700 {
-		return "", errors.New("setup state must be private")
+	if !info.IsDir() {
+		return "", errors.New("expected a setup state directory")
 	}
+	rklog.WarnPermissions("runtime_state", info.Mode())
 	return path, nil
 }
 
@@ -51,9 +53,10 @@ func privateRead(path string) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > 64<<10 {
+	if !info.Mode().IsRegular() || info.Size() > 64<<10 {
 		return nil, ErrInterrupted
 	}
+	rklog.WarnPermissions("runtime_state", info.Mode())
 	return os.ReadFile(path)
 }
 
@@ -61,32 +64,7 @@ func privateWrite(path string, body []byte, exclusive bool) error {
 	if len(body) > 64<<10 {
 		return ErrInvalid
 	}
-	dir := filepath.Dir(path)
-	f, err := os.CreateTemp(dir, ".pending-*")
-	if err != nil {
-		return err
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(body); err == nil {
-		err = f.Sync()
-	}
-	if err = errors.Join(err, f.Close()); err != nil {
-		return err
-	}
-	if exclusive {
-		err = os.Link(f.Name(), path)
-	} else {
-		err = os.Rename(f.Name(), path)
-	}
-	if err != nil {
-		return err
-	}
-	parent, err := os.Open(dir)
-	if err != nil {
-		return err
-	}
-	defer parent.Close()
-	return parent.Sync()
+	return config.WriteState(path, body, exclusive)
 }
 
 func Lookup[T any](dir, role, id string, input any) (*Receipt, *T, error) {
@@ -192,9 +170,10 @@ func Verified(d config.Downloader, vault config.Credentials) bool {
 	}
 	root := filepath.Join(vault.DataDir, "setup-state")
 	info, err := os.Lstat(root)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || !info.IsDir() {
 		return false
 	}
+	rklog.WarnPermissions("runtime_state", info.Mode())
 	raw, err := privateRead(filepath.Join(root, "verified-"+digest([]byte(d.ID))))
 	return err == nil && string(raw) == id
 }

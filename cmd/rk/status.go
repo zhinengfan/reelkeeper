@@ -346,6 +346,7 @@ func openStatusDB(ctx context.Context, path string) (*sql.DB, error) {
 		return nil, fmt.Errorf("status: registry path %q is a directory", path)
 	}
 
+	rklog.WarnDocumentPermissions("registry", info.Mode())
 	dsn := path + "?_pragma=query_only(1)&_pragma=busy_timeout(5000)"
 	db, err := sql.Open("sqlite", dsn)
 	if err != nil {

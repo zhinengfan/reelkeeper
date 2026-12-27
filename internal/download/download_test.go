@@ -898,6 +898,40 @@ func TestCandidatePolicyAndPrivatePayload(t *testing.T) {
 	})
 }
 
+func TestSharedPayloadPreservesModeAndChecksContent(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "private")
+	s, err := NewFilePayloadStore(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx := context.Background()
+	raw := []byte("same input")
+	p, err := s.Put(ctx, "", raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(dir, p.Ref)
+	for _, name := range []string{dir, path} {
+		if err := os.Chmod(name, 0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := s.Put(ctx, "", raw); err != nil {
+		t.Fatal(err)
+	}
+	for _, name := range []string{dir, path} {
+		if info, err := os.Stat(name); err != nil || info.Mode().Perm() != 0777 {
+			t.Fatal("payload permissions changed")
+		}
+	}
+	if err := os.WriteFile(path, []byte("changed"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Read(ctx, p.Ref, p.SHA256); err == nil {
+		t.Fatal("accepted modified payload")
+	}
+}
+
 func TestExecutorHappyPathAndNoDuplicateArtifact(t *testing.T) {
 	f := newFixture(t)
 	strm := f.addStrm(t)

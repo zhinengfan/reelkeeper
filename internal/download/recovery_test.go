@@ -289,9 +289,18 @@ func TestStagingCopiesInsteadOfLinkingQBFile(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			if err := os.Mkdir(filepath.Dir(dst), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Chmod(filepath.Dir(dst), 0777); err != nil {
+				t.Fatal(err)
+			}
 			staged, dev, ino, hash, err := copyToStaging(context.Background(), src, dst, 5)
 			if err != nil {
 				t.Fatal(err)
+			}
+			if info, err := os.Stat(filepath.Dir(dst)); err != nil || info.Mode().Perm() != 0777 {
+				t.Fatal("staging changed directory permissions")
 			}
 			if where != "local" && srcDev == dev {
 				t.Skip("same filesystem")

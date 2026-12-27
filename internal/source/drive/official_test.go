@@ -450,11 +450,16 @@ func TestOfficialProfileAndPrivateInputs(t *testing.T) {
 	if strings.Contains(f.read("actions"), "share-detail") {
 		t.Fatal("attempted a rejected share")
 	}
+	f.cfg.PrivateArgs = true
 	if err := os.Chmod(f.cfg.Home, 0755); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := NewOfficial(f.cfg); !errors.Is(err, ErrOfficialProfile) {
-		t.Fatal("accepted a public profile")
+	d, err := NewOfficial(f.cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := d.Probe(ctx); err != nil {
+		t.Fatal("sharing prevented profile access", err)
 	}
 }
 

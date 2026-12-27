@@ -5,7 +5,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -350,7 +349,7 @@ func loadState(dir string) (*engineState, []string, error) {
 		return nil, nil, err
 	}
 	rulesPath := filepath.Join(dir, RulesFile)
-	rawRules, err := os.ReadFile(rulesPath)
+	rawRules, err := config.ReadDocument(rulesPath)
 	if err != nil {
 		if errors.Is(err, fs.ErrNotExist) {
 			return nil, nil, fmt.Errorf("%s: %w", rulesPath, fs.ErrNotExist)
@@ -393,7 +392,7 @@ func loadState(dir string) (*engineState, []string, error) {
 	}
 
 	correctionsPath := filepath.Join(dir, CorrectionsFile)
-	rawCorrections, err := os.ReadFile(correctionsPath)
+	rawCorrections, err := config.ReadDocument(correctionsPath)
 	if errors.Is(err, fs.ErrNotExist) {
 		warnings = append(warnings, fmt.Sprintf("%s missing. Continuing without corrections", correctionsPath))
 		rawCorrections = nil

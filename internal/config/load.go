@@ -3,6 +3,7 @@ package config
 import (
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/url"
 	"os"
@@ -13,6 +14,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	selector "github.com/zhinengfan/reelkeeper/internal/select"
 )
 
@@ -332,7 +334,7 @@ func readConfigText(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	raw, err := os.ReadFile(path)
+	raw, err := ReadDocument(path)
 	if check := CheckGeneration(dir, generation); check != nil {
 		return "", check
 	}
@@ -343,6 +345,19 @@ func readConfigText(path string) (string, error) {
 		return "", fmt.Errorf("read config: %w", err)
 	}
 	return ExpandEnv(string(raw)), nil
+}
+
+// ReadDocument reads the operator's YAML before environment expansion.
+func ReadDocument(path string) ([]byte, error) {
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	if info, err := f.Stat(); err == nil && info.Mode().IsRegular() {
+		rklog.WarnDocumentPermissions("configuration", info.Mode())
+	}
+	return io.ReadAll(f)
 }
 
 func discoverSectionNode(text string) (*yaml.Node, error) {

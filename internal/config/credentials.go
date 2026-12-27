@@ -12,6 +12,8 @@ import (
 	"path/filepath"
 	"regexp"
 	"strings"
+
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 )
 
 type Credentials struct {
@@ -42,9 +44,10 @@ func (s Credentials) directory(create bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !info.IsDir() || info.Mode().Perm() != 0700 {
-		return "", errors.New("credentials must be a private directory with mode 0700")
+	if !info.IsDir() {
+		return "", errors.New("credentials must be a directory")
 	}
+	rklog.WarnPermissions("credentials", info.Mode())
 	return dir, nil
 }
 
@@ -129,6 +132,9 @@ func saveCredential(dir, ref string, record credentialRecord) error {
 	if err != nil {
 		return err
 	}
+	if info, err := f.Stat(); err == nil {
+		rklog.WarnPermissions("credentials", info.Mode())
+	}
 	if _, err = f.Write(data); err == nil {
 		err = f.Sync()
 	}
@@ -176,9 +182,10 @@ func (s Credentials) Value(scope, ref, field, env string) (string, error) {
 	if err != nil {
 		return "", fmt.Errorf("credential unavailable: %w", err)
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > maxCredentialBytes {
-		return "", errors.New("credential must be a regular private file with mode 0600")
+	if !info.Mode().IsRegular() || info.Size() > maxCredentialBytes {
+		return "", errors.New("invalid credential file type or size")
 	}
+	rklog.WarnPermissions("credentials", info.Mode())
 	f, err := os.Open(path)
 	if err != nil {
 		return "", err
@@ -228,8 +235,9 @@ func (s Credentials) DriveHome(provider, id string, create bool) (string, error)
 		}
 	}
 	info, err := os.Lstat(path)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
-		return "", errors.New("drive account requires a private profile")
+	if err != nil || !info.IsDir() {
+		return "", errors.New("drive account requires a profile directory")
 	}
+	rklog.WarnPermissions("drive_profile", info.Mode())
 	return path, nil
 }

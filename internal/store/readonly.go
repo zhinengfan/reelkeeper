@@ -13,6 +13,8 @@ import (
 	"path/filepath"
 	"strings"
 
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
+
 	"modernc.org/sqlite"
 )
 
@@ -107,6 +109,7 @@ func OpenReadOnly(path string, requiredTables ...string) (*Store, error) {
 	if !info.Mode().IsRegular() {
 		return nil, fmt.Errorf("open read-only registry %q: expected a regular file", path)
 	}
+	rklog.WarnDocumentPermissions("registry", info.Mode())
 	db := sql.OpenDB(readOnlyRegistry{path: absolute})
 	db.SetMaxOpenConns(1)
 	s := &Store{db: db, path: path}

@@ -71,6 +71,29 @@ func TestGroupPublication(t *testing.T) {
 	}
 }
 
+func TestSharedDocumentModeSurvivesUpdate(t *testing.T) {
+	base, changes := groupFixture(t)
+	ctx := context.Background()
+	marker := filepath.Join(base.Dir, config.GenerationFile)
+	if err := os.WriteFile(marker, []byte(strings.Repeat("a", 32)), 0600); err != nil {
+		t.Fatal(err)
+	}
+	paths := []string{marker, filepath.Join(base.Dir, RulesFile)}
+	for _, path := range paths {
+		if err := os.Chmod(path, 0777); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := CommitDocuments(ctx, base, changes, "human", func(string) error { return nil }); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range paths {
+		if mode := fileMode(t, path); mode != 0777 {
+			t.Errorf("changed %s to %04o", filepath.Base(path), mode)
+		}
+	}
+}
+
 func TestGroupValidationAndStaleNeighbor(t *testing.T) {
 	base, changes := groupFixture(t)
 	ctx := context.Background()
@@ -101,8 +124,12 @@ func TestInterruptedGroupRecovery(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		marker := filepath.Join(base.Dir, config.GenerationFile)
+		if err := os.Chmod(marker, 0660); err != nil {
+			t.Fatal(err)
+		}
 		for _, change := range j.Changes[:stop] {
-			if err := writeFileAtomicFor(filepath.Join(base.Dir, change.File), next.Files[change.File], 0600); err != nil {
+			if err := writeFileAtomicFor(filepath.Join(base.Dir, change.File), next.Files[change.File], 0600, true); err != nil {
 				t.Fatal(err)
 			}
 		}
@@ -127,6 +154,9 @@ func TestInterruptedGroupRecovery(t *testing.T) {
 				t.Fatalf("failed recovery at %d: %v", stop, err)
 			}
 		}
+		if mode := fileMode(t, marker); mode != 0660 {
+			t.Fatalf("recovery changed marker mode to %04o", mode)
+		}
 		if err := config.CheckGeneration(base.Dir, ""); !errors.Is(err, config.ErrChanged) {
 			t.Fatal(err)
 		}
@@ -142,7 +172,7 @@ func TestGroupRecoveryRefusesForeignEditOrMissingBackup(t *testing.T) {
 			t.Fatal(err)
 		}
 		for _, c := range j.Changes {
-			if err := writeFileAtomicFor(filepath.Join(base.Dir, c.File), next.Files[c.File], 0600); err != nil {
+			if err := writeFileAtomicFor(filepath.Join(base.Dir, c.File), next.Files[c.File], 0600, true); err != nil {
 				t.Fatal(err)
 			}
 		}

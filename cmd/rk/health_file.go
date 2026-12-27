@@ -6,7 +6,9 @@ import (
 	"os"
 	"path/filepath"
 
+	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/health"
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 )
 
@@ -34,17 +36,19 @@ func loadHealth(dir string) (healthHistory, error) {
 	if errors.Is(err, os.ErrNotExist) {
 		return h, nil
 	}
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || !info.IsDir() {
 		return h, errHealthHistory
 	}
+	rklog.WarnPermissions("runtime_state", info.Mode())
 	path := filepath.Join(root, "current.json")
 	info, err = os.Lstat(path)
 	if errors.Is(err, os.ErrNotExist) {
 		return h, nil
 	}
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || info.Size() > maxHealthBytes {
+	if err != nil || !info.Mode().IsRegular() || info.Size() > maxHealthBytes {
 		return h, errHealthHistory
 	}
+	rklog.WarnPermissions("runtime_state", info.Mode())
 	raw, err := os.ReadFile(path)
 	if err != nil || json.Unmarshal(raw, &h) != nil || len(h.Stages) > maxHealthStages {
 		return healthHistory{}, errHealthHistory
@@ -68,7 +72,7 @@ func updateHealth(dir string, change func(*healthHistory)) error {
 		return errHealthHistory
 	}
 	info, err := os.Lstat(root)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || !info.IsDir() {
 		return errHealthHistory
 	}
 	lock, err := rules.LockDir(root)
@@ -85,23 +89,7 @@ func updateHealth(dir string, change func(*healthHistory)) error {
 	if err != nil || len(raw) > maxHealthBytes {
 		return errHealthHistory
 	}
-	f, err := os.CreateTemp(root, ".health-*")
-	if err != nil {
-		return errHealthHistory
-	}
-	defer os.Remove(f.Name())
-	if _, err = f.Write(raw); err == nil {
-		err = f.Sync()
-	}
-	if errors.Join(err, f.Close()) != nil || os.Rename(f.Name(), filepath.Join(root, "current.json")) != nil {
-		return errHealthHistory
-	}
-	parent, err := os.Open(root)
-	if err != nil {
-		return errHealthHistory
-	}
-	defer parent.Close()
-	if parent.Sync() != nil {
+	if config.WriteState(filepath.Join(root, "current.json"), raw, false) != nil {
 		return errHealthHistory
 	}
 	return nil

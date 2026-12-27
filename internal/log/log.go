@@ -62,9 +62,10 @@ func (l Level) String() string {
 // Logger writes one JSON object per line to one writer. The zero value is not
 // usable; build one with New. It is safe for concurrent use.
 type Logger struct {
-	w     io.Writer
-	level Level
-	mu    sync.Mutex
+	w                  io.Writer
+	level              Level
+	mu                 sync.Mutex
+	permissionWarnings sync.Map
 	// writeFails counts consecutive write failures since the last success,
 	// soft-capped so it cannot wrap around on a 32-bit build. It exists so a
 	// broken writer is reported once per episode instead of every line
@@ -268,6 +269,44 @@ func (l *Logger) Debug(msg string, fields map[string]any) { l.Log(LevelDebug, ms
 func (l *Logger) Info(msg string, fields map[string]any)  { l.Log(LevelInfo, msg, fields) }
 func (l *Logger) Warn(msg string, fields map[string]any)  { l.Log(LevelWarn, msg, fields) }
 func (l *Logger) Error(msg string, fields map[string]any) { l.Log(LevelError, msg, fields) }
+
+// WarnDocumentPermissions permits the usual read-only sharing of YAML and the live registry.
+func WarnDocumentPermissions(area string, mode os.FileMode) {
+	if mode.Perm()&^0644 != 0 {
+		WarnPermissions(area, mode)
+	}
+}
+
+// WarnPermissions groups private data warnings by purpose and mode. Never pass
+// a path or a credential reference as the purpose.
+func WarnPermissions(area string, mode os.FileMode) {
+	recommended, kind := os.FileMode(0600), "file"
+	if mode.IsDir() {
+		recommended, kind = 0700, "directory"
+	}
+	if mode.Perm()&^recommended == 0 {
+		return
+	}
+	l := Default()
+	if !l.Enabled(LevelWarn) {
+		return
+	}
+	key := struct {
+		area string
+		mode os.FileMode
+	}{area, mode.Perm() | mode&os.ModeDir}
+	if _, seen := l.permissionWarnings.LoadOrStore(key, struct{}{}); seen {
+		return
+	}
+	warning := "Owner execute permission is set on a data file"
+	if mode.Perm()&0077 != 0 {
+		warning = "Group or other users have access permissions. Check that sharing is intentional"
+	}
+	l.Warn("storage.permissions", map[string]any{
+		"area": area, "kind": kind, "mode": fmt.Sprintf("%04o", mode.Perm()),
+		"recommended_mode": fmt.Sprintf("%04o", recommended), "warning": warning,
+	})
+}
 
 // Payload converts a JSON-shaped value (struct or map) into the field map of a
 // log line. It is what the playback records use: one payload stays one shape
