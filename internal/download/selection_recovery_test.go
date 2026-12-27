@@ -79,6 +79,11 @@ func TestRetryOnlyWhenVersionProbePreventedCommand(t *testing.T) {
 	if canceled, err := f.runner(t).Cancel(f.ctx, job.ID, job.Version); !errors.Is(err, ErrSelectionPending) || canceled.State != registry.JobCanceled || a.stops != 0 {
 		t.Fatalf("lost cancellation: %+v %v", canceled, err)
 	}
+	before := a.inspect
+	if report, err := f.runner(t).Recover(f.ctx); err != nil || len(report.Errors) > 0 || a.inspect != before || a.stops != 0 {
+		t.Fatalf("retried during stop backoff: checks=%d stops=%d errors=%v err=%v", a.inspect-before, a.stops, report.Errors, err)
+	}
+	next = next.Add(f.policy.DownloadConfig().PollInterval)
 	for i := 0; i < 2; i++ {
 		if report, err := f.runner(t).Recover(f.ctx); err != nil || len(report.Errors) > 0 {
 			t.Fatalf("recovery: %+v %v", report, err)

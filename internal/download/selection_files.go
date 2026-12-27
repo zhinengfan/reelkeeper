@@ -221,8 +221,8 @@ func (t *transfer) wanted(ctx context.Context, files []ExternalFile, firstStart 
 			continue
 		}
 		auth, err := t.runner.authorize(ctx, job)
-		// A missing snapshot can defer a new selection, never withdraw a running one.
-		if errors.Is(err, errFavoritePending) && (firstStart || f.Priority == 0) {
+		// A pending grant can defer a new selection, never withdraw a running one.
+		if pendingGrant(err) && (firstStart || f.Priority == 0) {
 			continue
 		}
 		if deniedGrant(err) {

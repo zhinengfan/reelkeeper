@@ -288,9 +288,9 @@ func (r *Runner) recoverSelections(ctx context.Context) []string {
 	return failures
 }
 
-// A rejected control leaves a proven add. Keep it available for retry,
-// without releasing a canceled submitter's pending withdrawal.
-func (t *transfer) confirmStoppedAdd(ctx context.Context, state ExternalState) error {
+// A verified add belongs to its submitter even when only a sibling can start.
+// Keep a canceled submitter's withdrawal pending until selection is verified.
+func (t *transfer) confirmAdd(ctx context.Context, state ExternalState, rejected bool) error {
 	id := t.unconfirmedAdd()
 	if id == 0 {
 		return nil
@@ -313,7 +313,7 @@ func (t *transfer) confirmStoppedAdd(ctx context.Context, state ExternalState) e
 		return err
 	}
 	// Settle the late add before counting the first failed withdrawal.
-	if err := s.RecordClosedProbe(ctx, a, now, true); err != nil {
+	if err := s.RecordClosedProbe(ctx, a, now, true); err != nil || !rejected {
 		return err
 	}
 	a, err = s.GetAttempt(ctx, id)

@@ -99,10 +99,7 @@ func (t *transfer) setRunning(ctx context.Context, start bool, files []ExternalF
 		requestErr = t.driver.Stop(ctx, t.handle)
 	}
 	if errors.Is(requestErr, bt.ErrCommandNotSent) {
-		if start {
-			return ExternalState{}, t.restoreSelection(ctx, previous, files)
-		}
-		return ExternalState{}, errors.Join(requestErr, t.remember(context.WithoutCancel(ctx), previous, files))
+		return ExternalState{}, t.restoreSelection(ctx, previous, files)
 	}
 	state, err := t.inspect(ctx)
 	if err != nil {
@@ -299,6 +296,10 @@ func (t *transfer) stoppedBeforeFirstStart(state ExternalState) bool {
 		t.row.SelectionState == "staged" && torrentStopped(state.State) && t.owns(state)
 }
 
+func (t *transfer) commandPending() bool {
+	return t.row.SelectionState == "starting" || t.row.SelectionState == "selecting" || t.row.SelectionState == "stopping"
+}
+
 func (r *Runner) confirmSelected(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, state ExternalState) (registry.DownloadJob, string, error) {
 	observed := state
 	t, err := r.loadTransfer(ctx, *attempt.ExternalID)
@@ -316,7 +317,7 @@ func (r *Runner) confirmSelected(ctx context.Context, job registry.DownloadJob, 
 	if errors.Is(err, store.ErrVersionConflict) || errors.Is(err, store.ErrMaintenance) {
 		return job, reason, err
 	}
-	if t != nil && (t.row.SelectionState == "starting" || t.row.SelectionState == "selecting") {
+	if t != nil && t.commandPending() {
 		if id := t.unconfirmedAdd(); id != 0 {
 			owner, loadErr := r.cfg.Store.GetAttempt(ctx, id)
 			if loadErr != nil {
@@ -328,7 +329,7 @@ func (r *Runner) confirmSelected(ctx context.Context, job registry.DownloadJob, 
 	}
 	if errors.Is(err, commandRejected) {
 		ctx = context.WithoutCancel(ctx)
-		if err := t.confirmStoppedAdd(ctx, observed); err != nil {
+		if err := t.confirmAdd(ctx, observed, true); err != nil {
 			return job, "confirm", err
 		}
 		return t.waitForSelection(ctx, job, reason)
@@ -390,17 +391,20 @@ func (t *transfer) waitForSelection(ctx context.Context, primary registry.Downlo
 // can finish confirming a partially recorded group without another start.
 func (t *transfer) confirmBindings(ctx context.Context, primary registry.DownloadJob, state ExternalState, files []ExternalFile) (registry.DownloadJob, string, error) {
 	r := t.runner
-	if err := r.cfg.Store.FinishSelection(ctx, t.row); err != nil {
-		return primary, "selection_pending", err
-	}
 	selected := map[string]int{}
 	for _, f := range files {
 		if f.Priority == 1 {
 			selected[f.Name] = f.Index
 		}
 	}
+	owner := t.unconfirmedAdd()
 	for _, b := range t.bindings {
 		index, wanted := selected[b.Name]
+		if !wanted && b.AttemptID == owner {
+			if err := t.confirmAdd(ctx, state, false); err != nil {
+				return primary, "confirm", err
+			}
+		}
 		if !b.Current || !wanted || b.LedgerState != registry.AttemptEpisodePlanned || b.Index != nil && *b.Index != index || (b.JobState != registry.JobQueued && b.JobState != registry.JobWaiting) {
 			continue
 		}
@@ -434,6 +438,9 @@ func (t *transfer) confirmBindings(ctx context.Context, primary registry.Downloa
 		if b.JobID == primary.ID {
 			primary = out
 		}
+	}
+	if err := r.cfg.Store.FinishSelection(ctx, t.row); err != nil {
+		return primary, "selection_pending", err
 	}
 	if primary.State != registry.JobDownloading {
 		out, err := r.wait(ctx, primary, string(changedSelection), "bound file not selected", r.now().Add(r.policyConfig().PollInterval))
@@ -498,7 +505,7 @@ func (t *transfer) withdraw(ctx context.Context) error {
 	if err == nil || errors.Is(err, store.ErrVersionConflict) || errors.Is(err, store.ErrMaintenance) {
 		return err
 	}
-	if pending.ID != 0 && (pending.Rechecks > 0 || errors.Is(err, commandRejected) || errors.Is(err, unconfirmed)) {
+	if pending.ID != 0 && (pending.Rechecks > 0 || t.commandPending() || errors.Is(err, commandRejected) || errors.Is(err, unconfirmed)) {
 		if err := r.cfg.Store.RecordClosedProbe(context.WithoutCancel(ctx), pending, r.now().Unix(), false); err != nil {
 			return err
 		}
