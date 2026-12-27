@@ -47,8 +47,7 @@ func SyncLibrary(ctx context.Context, engine *Engine, client *FeiniuClient) (*Sy
 			ReconcileFavorites(context.Context, store.FavoriteReader) (store.FavoriteResult, error)
 		}); ok {
 			sync, err := st.ReconcileFavorites(ctx, client.FetchFavoriteSnapshot)
-			if err != nil && !errors.Is(err, store.ErrFavoriteUnavailable) && !errors.Is(err, store.ErrFavoriteIdentity) &&
-				!errors.Is(err, store.ErrFavoriteUnconfirmed) && !errors.Is(err, store.ErrFavoriteIncomplete) {
+			if err != nil && !store.IsFavoriteReadError(err) {
 				return result, err
 			}
 			if sync.Reason != store.FavoriteDisabled {

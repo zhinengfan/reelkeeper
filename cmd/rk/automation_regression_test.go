@@ -70,31 +70,23 @@ func TestAutoDownloadRefreshesFollow(t *testing.T) {
 		}
 		return out
 	}
-	version := func() int64 {
-		t.Helper()
-		state, err := f.stack.store.FavoriteStatus(f.ctx)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return state.Revision
-	}
 	f.favorites.Store("")
-	before := version()
+	before := f.favoriteRevision(t)
 	auto()
-	if len(f.jobs(t)) != 0 || version() <= before {
+	if len(f.jobs(t)) != 0 || f.favoriteRevision(t) <= before {
 		t.Fatal("expected a fresh sync failure and no new job")
 	}
 	f.feed(v3OldFavorite, v3Favorite)
-	before = version()
+	before = f.favoriteRevision(t)
 	auto("--dry-run")
-	if len(f.jobs(t)) != 0 || version() != before {
+	if len(f.jobs(t)) != 0 || f.favoriteRevision(t) != before {
 		t.Fatal("dry run refreshed favorites or authorized a new job")
 	}
 	for range 2 {
-		before = version()
+		before = f.favoriteRevision(t)
 		out := auto()
 		jobs := f.jobs(t)
-		if version() <= before || len(jobs) != 1 || jobs[2].ID <= 0 || strings.Contains(out, "favorite_sync_required") {
+		if f.favoriteRevision(t) <= before || len(jobs) != 1 || jobs[2].ID <= 0 || strings.Contains(out, "favorite_sync_required") {
 			t.Fatalf("expected exactly one job after live sync, got %d", len(jobs))
 		}
 	}

@@ -10,10 +10,12 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/download"
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
+	"github.com/zhinengfan/reelkeeper/internal/setup"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
@@ -30,6 +32,8 @@ type downloadOptions struct {
 // (no external service is ever contacted).
 type downloadJobStore interface {
 	GetJob(context.Context, int64) (registry.DownloadJob, error)
+	NeedsFavoriteSync(context.Context, int64) (bool, error)
+	ReconcileFavorites(context.Context, store.FavoriteReader) (store.FavoriteResult, error)
 	ListJobs(context.Context, store.JobFilter) ([]registry.DownloadJob, error)
 	ListAttempts(context.Context, int64) ([]registry.DownloadAttempt, error)
 	ListIngests(context.Context, store.IngestFilter) ([]registry.LibraryIngest, error)
@@ -104,9 +108,33 @@ func openExistingRegistry(global *globalOptions, command string, open func(strin
 	return s, nil
 }
 
-// resolveDownloadRuntime opens the real collaborators. needRunner is false
-// for read-only queries and retry, so those commands never read BT env vars
-// or construct HTTP clients.
+func (rt *downloadRuntime) refreshFavorites(ctx context.Context, global *globalOptions, retryID int64) error {
+	if rt.jobs == nil {
+		return nil
+	}
+	needed, err := rt.jobs.NeedsFavoriteSync(ctx, retryID)
+	if err != nil || !needed {
+		return err
+	}
+	path := resolveSourcesPath(global, "")
+	doc, err := config.LoadSources(path)
+	if err != nil {
+		return err
+	}
+	if doc.Automation.FavoriteRef == setup.FollowDisabled {
+		return nil
+	}
+	sync := roundSyncForSources(doc, path, nil)
+	if !sync.enabled || sync.skipReason != "" {
+		return nil
+	}
+	_, err = rt.jobs.ReconcileFavorites(ctx, sync.client.FetchFavoriteSnapshot)
+	if store.IsFavoriteReadError(err) {
+		return nil
+	}
+	return err
+}
+
 func resolveDownloadRuntime(global *globalOptions, needRunner bool, command string) (*downloadRuntime, error) {
 	var s *store.Store
 	var err error
@@ -307,6 +335,9 @@ func executeDownloadRetry(cmd *cobra.Command, rt *downloadRuntime, global *globa
 	if job.State != registry.JobFailed {
 		return fmt.Errorf("download retry: job %d is %s. Only failed jobs can be retried", job.ID, job.State)
 	}
+	if err := rt.refreshFavorites(ctx, global, job.ID); err != nil {
+		return fmt.Errorf("download retry: refresh favorites: %w", err)
+	}
 	out, err := rt.jobs.TransitionJob(ctx, job.ID, job.Version, registry.JobRequested, registry.JobTransition{})
 	if err != nil {
 		return fmt.Errorf("download retry: job %d version %d CAS: %w", job.ID, job.Version, err)
@@ -419,6 +450,9 @@ func executeDownloadRun(cmd *cobra.Command, rt *downloadRuntime, global *globalO
 		return errors.New("download run: executor unavailable")
 	}
 	ctx := cmd.Context()
+	if err := rt.refreshFavorites(ctx, global, 0); err != nil {
+		return fmt.Errorf("download run: refresh favorites: %w", err)
+	}
 	report, err := rt.ops.RunDue(ctx, opts.limit)
 	return renderRunReport(cmd, global, report, err)
 }
@@ -452,6 +486,9 @@ func executeDownloadReconcile(cmd *cobra.Command, rt *downloadRuntime, global *g
 	// below share the id (Recover and RunDue only fill in a missing id, and the
 	// derived context never reaches back here).
 	ctx, _ = rklog.EnsureRound(ctx)
+	if err := rt.refreshFavorites(ctx, global, 0); err != nil {
+		return fmt.Errorf("download reconcile: refresh favorites: %w", err)
+	}
 	recovery, err := rt.ops.Recover(ctx)
 	if err != nil {
 		return fmt.Errorf("download reconcile: Recover: %w", err)

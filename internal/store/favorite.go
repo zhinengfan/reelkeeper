@@ -341,6 +341,16 @@ WHERE generation=? AND revision=? AND closed_at IS NULL`, result.Reason, result.
 	return result, nil
 }
 
+// Only a failed snapshot leaves independent manual work available. A joined
+// error may also mean that recording the failure in the registry failed.
+func IsFavoriteReadError(err error) bool {
+	switch err {
+	case ErrFavoriteUnavailable, ErrFavoriteIdentity, ErrFavoriteUnconfirmed, ErrFavoriteIncomplete:
+		return true
+	}
+	return false
+}
+
 func favoriteFailure(err error) error {
 	for _, reason := range []error{ErrFavoriteIdentity, ErrFavoriteIncomplete, ErrFavoriteUnconfirmed} {
 		if errors.Is(err, reason) {

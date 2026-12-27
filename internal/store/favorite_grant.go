@@ -10,6 +10,21 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 )
 
+// NeedsFavoriteSync selects either one retry or active jobs in a download round.
+// This is only a hint to refresh the login. Each operation still checks its grant.
+func (s *Store) NeedsFavoriteSync(ctx context.Context, retryID int64) (bool, error) {
+	var needed bool
+	err := s.db.QueryRowContext(ctx, `SELECT EXISTS (
+ SELECT 1 FROM download_job j
+ JOIN local_save_intent i ON i.id=j.intent_id AND i.revision=j.intent_revision
+ JOIN favorite_sync f ON f.generation=i.favorite_generation AND f.closed_at IS NULL
+ WHERE i.mode='follow_favorite' AND i.state='active'
+ AND ((?1=0 AND `+activeJob+` AND j.wait_reason IS NOT ?2)
+   OR (j.id=?1 AND j.state='failed' AND NOT `+unresolvedJob+`)))`,
+		retryID, registry.PausedByAgent).Scan(&needed)
+	return needed, err
+}
+
 // DecideEpisodeSave selects the most specific manual decision, then an
 // enrolled favorite. A denied decision has a stable Reason.
 func (s *Store) DecideEpisodeSave(ctx context.Context, key registry.EpisodeKey) (registry.SaveDecision, error) {

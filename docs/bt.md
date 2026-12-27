@@ -203,4 +203,6 @@ rk download list --tmdb 123 --json
 
 只有管理员掌握独立证据时才可使用 `rk download resolve --attempt 9 --if-version 3 --outcome not_sent`，替换为实际尝试编号和任务版本。`not_sent` 表示确认从未发出，`ended` 表示确认外部动作已经结束。这会释放对应占位，不会停止外部任务或删除文件。证据不足时保持等待。
 
+处理跟随收藏的任务时，单独运行 `rk download run --once`、`rk download reconcile` 或 `rk download retry` 会向飞牛重新核对收藏。无法确认账号或清单时，跟随任务暂停派发，独立的手动任务仍可继续。查询、取消和核对回执无需刷新收藏。
+
 已失败的任务经核对后，可以用 `rk download retry --job-id 42` 重试，替换为原任务号。重试会保留旧回执，按原来允许的渠道重新选择。取件曾经中断时，如果同一账号已确认转存该版本，会先向网盘复核目标文件，身份和版本都吻合才重新取件。目标发生变化会停止取件。
