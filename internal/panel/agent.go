@@ -37,20 +37,30 @@ type AgentDraft struct {
 	InboxID              string      `json:"inbox_id,omitempty"`
 }
 
+// Limit the identifiers in one receipt. The count includes the entire queue.
+const MaxPreviewJobs = 100
+
+type PreviousDownloader struct {
+	InstanceID string  `json:"instance_id"`
+	Count      int     `json:"count"`
+	JobIDs     []int64 `json:"job_ids,omitempty"`
+}
+
 // AgentReport carries identifiers and reason codes, never setup forms or raw diagnostics.
 type AgentReport struct {
-	BusinessHealth      *health.Report `json:"business_health,omitempty"`
-	Why                 *AgentWhy      `json:"why,omitempty"`
-	Revision            string         `json:"revision"`
-	RunningRevision     string         `json:"running_revision,omitempty"`
-	DefaultDownloaderID string         `json:"default_downloader_id,omitempty"`
-	Downloaders         []string       `json:"downloaders,omitempty"`
-	RestartRequired     bool           `json:"restart_required,omitempty"`
-	Reason              string         `json:"reason,omitempty"`
-	State               string         `json:"state,omitempty"`
-	JobID               int64          `json:"job_id,omitempty"`
-	Version             int64          `json:"version,omitempty"`
-	Count               int            `json:"count,omitempty"`
+	PreviousDownloader  *PreviousDownloader `json:"previous_downloader,omitempty"`
+	BusinessHealth      *health.Report      `json:"business_health,omitempty"`
+	Why                 *AgentWhy           `json:"why,omitempty"`
+	Revision            string              `json:"revision"`
+	RunningRevision     string              `json:"running_revision,omitempty"`
+	DefaultDownloaderID string              `json:"default_downloader_id,omitempty"`
+	Downloaders         []string            `json:"downloaders,omitempty"`
+	RestartRequired     bool                `json:"restart_required,omitempty"`
+	Reason              string              `json:"reason,omitempty"`
+	State               string              `json:"state,omitempty"`
+	JobID               int64               `json:"job_id,omitempty"`
+	Version             int64               `json:"version,omitempty"`
+	Count               int                 `json:"count,omitempty"`
 }
 
 // AgentWhy describes the job and version on AgentReport. Times are Unix seconds.
@@ -132,6 +142,19 @@ func (w AgentWhy) Sanitized() AgentWhy {
 func (r AgentReport) Safe() bool {
 	if !r.BusinessHealth.Safe() {
 		return false
+	}
+	if old := r.PreviousDownloader; old != nil {
+		if !config.ValidServiceID(old.InstanceID) || r.DefaultDownloaderID == "" || r.DefaultDownloaderID == old.InstanceID ||
+			len(old.JobIDs) != min(MaxPreviewJobs, old.Count) {
+			return false
+		}
+		var last int64
+		for _, id := range old.JobIDs {
+			if id <= last {
+				return false
+			}
+			last = id
+		}
 	}
 	if w := r.Why; w != nil {
 		if *w != w.Sanitized() || r.Reason != "" && r.Reason != w.Reason && r.Reason != w.NextStep {

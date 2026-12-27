@@ -124,6 +124,10 @@ func (a *setupApplication) agentSetting(ctx context.Context, base *rules.Snapsho
 		return r, panel.ErrDenied
 	}
 	if id := d.DefaultDownloaderID; id != "" && id != r.DefaultDownloaderID {
+		r.PreviousDownloader, err = a.previousDownloader(ctx, p.SwitchedFrom)
+		if err != nil {
+			return r, err
+		}
 		if rec != nil {
 			i := slices.IndexFunc(p.Sources.Downloaders, func(device config.Downloader) bool { return device.ID == id })
 			if i < 0 {

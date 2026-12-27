@@ -141,8 +141,13 @@ func TestAgentCommands(t *testing.T) {
 				}
 				writes.Add(1)
 			}
+			var previous *panel.PreviousDownloader
+			if change.Draft.DefaultDownloaderID != "" {
+				previous = &panel.PreviousDownloader{InstanceID: "home", Count: 2, JobIDs: []int64{23, 42}}
+			}
 			json.NewEncoder(w).Encode(panel.AgentReport{
-				Revision: "v2", State: string(change.Draft.Action), JobID: change.Draft.JobID,
+				PreviousDownloader: previous,
+				Revision:           "v2", State: string(change.Draft.Action), JobID: change.Draft.JobID,
 				Version: change.Draft.IfVersion, DefaultDownloaderID: change.Draft.DefaultDownloaderID,
 			})
 		default:
@@ -156,6 +161,7 @@ func TestAgentCommands(t *testing.T) {
 		{"agent status --json", "", `"office"`},
 		{"agent preview --action why --tmdb 123 --season 2 --episode 3", "", "why"},
 		{"agent preview --stdin --json", `{"action":"why","tmdb":123,"season":2,"episode":3}`, `"state": "why"`},
+		{"agent preview --downloader office --base-revision v1 --request-id op-1", "", "Previous downloader  home (2 jobs) [23 42]"},
 		{"agent apply --downloader office --base-revision v1 --request-id op-1", "", "office"},
 		{"agent apply --stdin --base-revision v1 --request-id op-1", `{"action":"retry","job_id":27,"if_version":3}`, "27 (version 3)"},
 		{"agent apply --action submit --tmdb 123 --season 2 --inbox-id item3 --base-revision v1 --request-id op-1", "", "submit"},

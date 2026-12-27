@@ -32,19 +32,20 @@ type setupApplication struct {
 }
 
 type setupReport struct {
-	FollowChange    setup.FollowChange `json:"follow_change,omitempty"`
-	DriveAuth       *driveAuthView     `json:"drive_auth,omitempty"`
-	Revision        string             `json:"revision"`
-	RunningRevision string             `json:"running_revision"`
-	RestartRequired bool               `json:"restart_required"`
-	Reason          string             `json:"reason,omitempty"`
-	Applied         bool               `json:"applied,omitempty"`
-	Changes         []string           `json:"changes,omitempty"`
-	ChangedRules    []int              `json:"changed_rules,omitempty"`
-	ProtectedRules  []int              `json:"protected_rules,omitempty"`
-	Checks          []setupCheck       `json:"checks,omitempty"`
-	Stages          saveStatus         `json:"stages"`
-	Favorites       *followView        `json:"favorites,omitempty"`
+	PreviousDownloader *panel.PreviousDownloader `json:"previous_downloader,omitempty"`
+	FollowChange       setup.FollowChange        `json:"follow_change,omitempty"`
+	DriveAuth          *driveAuthView            `json:"drive_auth,omitempty"`
+	Revision           string                    `json:"revision"`
+	RunningRevision    string                    `json:"running_revision"`
+	RestartRequired    bool                      `json:"restart_required"`
+	Reason             string                    `json:"reason,omitempty"`
+	Applied            bool                      `json:"applied,omitempty"`
+	Changes            []string                  `json:"changes,omitempty"`
+	ChangedRules       []int                     `json:"changed_rules,omitempty"`
+	ProtectedRules     []int                     `json:"protected_rules,omitempty"`
+	Checks             []setupCheck              `json:"checks,omitempty"`
+	Stages             saveStatus                `json:"stages"`
+	Favorites          *followView               `json:"favorites,omitempty"`
 }
 
 type setupStatus struct {
@@ -309,6 +310,10 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 		}
 		return report, nil
 	}
+	report.PreviousDownloader, err = a.previousDownloader(ctx, p.SwitchedFrom)
+	if err != nil {
+		return nil, err
+	}
 	if needsReview {
 		report.Reason = "review_routes"
 	}
@@ -347,6 +352,7 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 	updated.Checks = report.Checks
 	updated.Changes = report.Changes
 	updated.FollowChange = report.FollowChange
+	updated.PreviousDownloader = report.PreviousDownloader
 	return updated, rec.Finish(updated)
 }
 

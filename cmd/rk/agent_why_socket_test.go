@@ -55,6 +55,14 @@ func TestRestrictedAgentWhyLostReceiptSocket(t *testing.T) {
 		return raw
 	}
 	beforeA, beforeB, beforeIndex := f.a.counts(), f.b.counts(), f.index.counts()
+	previous, err := app.previousDownloader(f.ctx, "a")
+	if err != nil || previous.Count != 1 || !reflect.DeepEqual(previous.JobIDs, []int64{job.ID}) {
+		t.Fatal("the original device is still needed until its missing receipt is resolved", err)
+	}
+	other, err := app.previousDownloader(f.ctx, "b")
+	if err != nil || other.Count != 0 {
+		t.Fatal("the new default must not inherit a missing receipt", err)
+	}
 	event, err := f.stack.store.LatestEventID(f.ctx)
 	if err != nil {
 		t.Fatal(err)

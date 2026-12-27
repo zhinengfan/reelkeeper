@@ -16,6 +16,7 @@ import (
 )
 
 type Plan struct {
+	SwitchedFrom   string
 	Updates        map[string][]byte
 	Sources        *config.Sources
 	Vault          config.Credentials

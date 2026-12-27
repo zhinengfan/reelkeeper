@@ -74,6 +74,9 @@ func (p *Plan) instances(s *document, old *config.Sources, d Draft, o DownloadOv
 		}
 	}
 	if d.DefaultDownloaderID != "" {
+		if d.DefaultDownloaderID != old.DefaultDownloaderID && config.ValidServiceID(old.DefaultDownloaderID) {
+			p.SwitchedFrom = old.DefaultDownloaderID
+		}
 		s.set(s.root, "default_downloader_id", d.DefaultDownloaderID)
 	}
 	clear(seen)

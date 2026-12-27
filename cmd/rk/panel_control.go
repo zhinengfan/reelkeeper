@@ -157,7 +157,7 @@ func newAgentChangeCmd(global *globalOptions, name, short string) *cobra.Command
 }
 
 func printAgentReport(cmd *cobra.Command, asJSON bool, report panel.AgentReport) error {
-	if report.Why != nil && !report.Safe() {
+	if !report.Safe() {
 		return panel.ErrUnavailable
 	}
 	if asJSON {
@@ -172,6 +172,16 @@ func printAgentReport(cmd *cobra.Command, asJSON bool, report panel.AgentReport)
 	line("Revision", report.Revision)
 	line("Running revision", report.RunningRevision)
 	line("Default downloader", report.DefaultDownloaderID)
+	if old := report.PreviousDownloader; old != nil {
+		fmt.Fprintf(&text, "Previous downloader  %s (%d jobs)", old.InstanceID, old.Count)
+		if len(old.JobIDs) != 0 {
+			fmt.Fprintf(&text, " %v", old.JobIDs)
+		}
+		if old.Count > len(old.JobIDs) {
+			fmt.Fprintf(&text, " (first %d shown)", len(old.JobIDs))
+		}
+		text.WriteByte('\n')
+	}
 	line("Approved downloaders", strings.Join(report.Downloaders, ", "))
 	line("State", report.State)
 	line("Reason", report.Reason)

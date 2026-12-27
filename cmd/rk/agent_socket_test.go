@@ -382,8 +382,9 @@ func agentSwitch(t *testing.T, bin string) {
 	}
 	loaded(initial.Revision, "home", true)
 	const switchDraft = `{"default_downloader_id":"office"}`
-	if p := cli.change(t, nil, "preview", initial.Revision, "switch", switchDraft); p.DefaultDownloaderID != "office" {
-		t.Fatal("preview did not select the verified downloader")
+	if p := cli.change(t, nil, "preview", initial.Revision, "switch", switchDraft); p.DefaultDownloaderID != "office" ||
+		!reflect.DeepEqual(p.PreviousDownloader, &panel.PreviousDownloader{InstanceID: "home"}) {
+		t.Fatal("preview did not show an empty queue on the previous downloader")
 	}
 	loaded(initial.Revision, "home", true)
 
@@ -430,11 +431,18 @@ func agentSwitch(t *testing.T, bin string) {
 		t.Fatal("why did not identify the paused job and its new version")
 	}
 	cli.change(t, panel.ErrConflict, "apply", rev, "stale", pause)
-	cli.change(t, nil, "preview", rev, "switch", switchDraft)
+	wantPrevious := &panel.PreviousDownloader{InstanceID: "home", Count: 1, JobIDs: []int64{old.JobID}}
+	preview := cli.change(t, nil, "preview", rev, "switch", switchDraft)
+	view, err := a.AdminPreview(ctx, changeSetup(t, a, "review", setup.Draft{DefaultDownloaderID: "office"}))
+	if err != nil || !reflect.DeepEqual(preview.PreviousDownloader, wantPrevious) ||
+		!reflect.DeepEqual(view.(setupReport).PreviousDownloader, wantPrevious) || logins.Load() != loginCount ||
+		!maps.Equal(home.counts(), oldRequests) || !maps.Equal(office.counts(), newRequests) {
+		t.Fatal("switch previews must identify the paused job without contacting either device", err)
+	}
 	switched := cli.call(t, nil, "", "apply", "--base-revision", rev, "--request-id", "switch", "--downloader", "office")
 	loaded(switched.Revision, "office", true)
 	replay := cli.change(t, nil, "apply", rev, "switch", switchDraft)
-	if switched.Revision == rev || !reflect.DeepEqual(switched, replay) {
+	if switched.Revision == rev || !reflect.DeepEqual(switched.PreviousDownloader, wantPrevious) || !reflect.DeepEqual(switched, replay) {
 		t.Fatal("lost original switch result on replay")
 	}
 	cli.change(t, panel.ErrConflict, "apply", rev, "obsolete", next)

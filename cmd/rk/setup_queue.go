@@ -20,6 +20,33 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
+func (a *setupApplication) previousDownloader(ctx context.Context, id string) (*panel.PreviousDownloader, error) {
+	if id == "" {
+		return nil, nil
+	}
+	old := &panel.PreviousDownloader{InstanceID: id}
+	err := a.withReader(func(st *store.Store) error {
+		jobs, err := st.ListJobs(ctx, store.JobFilter{ReservingOnly: true})
+		if err != nil {
+			return err
+		}
+		for _, job := range jobs {
+			if download.BoundBTInstanceID(job) != id {
+				continue
+			}
+			old.Count++
+			if len(old.JobIDs) < panel.MaxPreviewJobs {
+				old.JobIDs = append(old.JobIDs, job.ID)
+			}
+		}
+		return nil
+	})
+	if err != nil && !errors.Is(err, os.ErrNotExist) {
+		return nil, panel.ErrUnavailable
+	}
+	return old, nil
+}
+
 func episodeKey(d panel.AgentDraft) registry.EpisodeKey {
 	return registry.EpisodeKey{MediaType: "tv", TMDBID: d.TMDBID, Season: d.Season, Episode: d.Episode}
 }

@@ -481,7 +481,18 @@ export function previewReport(box, draft, report, status) {
     const id = draft.default_downloader_id;
     const device = [...(draft.downloaders || []), ...(status.draft.downloaders || [])].find(d => d.id === id);
     const note = device?.driver === "fnos" ? "飞牛下载只支持交接已完成文件，不能自动接单。" : "";
-    box.append(hint(note + "新默认值只影响新任务。请让 Agent 核对旧实例上尚未完成的任务。"));
+    box.append(hint(note + "新默认值只影响新任务。"));
+    const old = report.previous_downloader;
+    if (old) {
+      const jobs = old.job_ids || [];
+      box.append(hint(old.count
+        ? "仍有 " + old.count + " 个任务依赖 " + old.instance_id + "，请保留这台下载器。"
+        : "当前没有任务依赖 " + old.instance_id + "。"));
+      if (jobs.length) {
+        const label = jobs.length < old.count ? "查看前 " + jobs.length + " 个任务号" : "查看任务号";
+        box.append(element("details", "", element("summary", "", label), hint(jobs.join("、"))));
+      }
+    }
   }
   switch (report.follow_change) {
     case "enable":

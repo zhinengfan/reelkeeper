@@ -147,3 +147,30 @@ func TestAgentReportRejectsRawDiagnostics(t *testing.T) {
 	defer s.Close()
 	socketCall(t, opts.DataDir, "agent", "/agent/status", "", 503)
 }
+
+func TestAgentPreviousDownloader(t *testing.T) {
+	for _, old := range []panel.PreviousDownloader{
+		{InstanceID: "https://private.example", Count: 0},
+		{InstanceID: "home", Count: -1},
+		{InstanceID: "home", Count: 2, JobIDs: []int64{1}},
+		{InstanceID: "home", Count: 2, JobIDs: []int64{1, 1}},
+		{InstanceID: "home", Count: 2, JobIDs: []int64{0, 2}},
+		{InstanceID: "home", Count: 2, JobIDs: []int64{2, 1}},
+	} {
+		if (panel.AgentReport{DefaultDownloaderID: "office", PreviousDownloader: &old}).Safe() {
+			t.Error("accepted an invalid previous downloader summary")
+		}
+	}
+	old := &panel.PreviousDownloader{InstanceID: "home", Count: panel.MaxPreviewJobs + 1}
+	for id := 1; id <= panel.MaxPreviewJobs; id++ {
+		old.JobIDs = append(old.JobIDs, int64(id))
+	}
+	report := panel.AgentReport{DefaultDownloaderID: "office", PreviousDownloader: old}
+	if !report.Safe() {
+		t.Error("expected a bounded list with an exact total")
+	}
+	old.JobIDs = append(old.JobIDs, int64(old.Count))
+	if report.Safe() {
+		t.Error("accepted an oversized job list")
+	}
+}
