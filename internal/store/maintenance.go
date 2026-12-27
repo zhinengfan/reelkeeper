@@ -16,6 +16,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zhinengfan/reelkeeper/internal/health"
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 )
@@ -95,13 +96,14 @@ func CheckConfigWrite(ctx context.Context, dir string) error {
 	return checkVersionBeforeWrite(ctx, filepath.Join(dir, "registry.db"))
 }
 
-// CheckStartup blocks known version mismatches. Individual commands still
+// CheckStartup blocks lost registries and version mismatches. Commands still
 // diagnose missing columns and unreadable files, and playback can degrade.
 func CheckStartup(ctx context.Context, dir string) error {
 	if err := checkDispatch(ctx, dir); err != nil {
 		return err
 	}
-	if err := checkVersionBeforeWrite(ctx, filepath.Join(dir, "registry.db")); errors.Is(err, errWrongVersion) {
+	err := checkVersionBeforeWrite(ctx, filepath.Join(dir, "registry.db"))
+	if errors.Is(err, errWrongVersion) || errors.Is(err, ErrRegistryLost) {
 		return err
 	}
 	return nil
@@ -143,6 +145,9 @@ func checkNewRegistry(ctx context.Context, path string) error {
 	evidence := []string{path + "-wal", path + "-shm", path + "-journal"}
 	if filepath.Base(path) == "registry.db" {
 		dir := filepath.Dir(path)
+		if err := checkRegistryHistory(dir); err != nil {
+			return err
+		}
 		evidence = append(evidence, filepath.Join(dir, "db-snapshots"), filepath.Join(dir, "downloads"))
 	}
 	for _, name := range evidence {
@@ -166,6 +171,30 @@ func checkNewRegistry(ctx context.Context, path string) error {
 			return ErrRegistryLost
 		}
 		return waitForFirstPage(ctx, path, db)
+	}
+	return nil
+}
+
+// Disabled timers and a failed first snapshot can predate the registry.
+// Successful rounds and verified copies require a registry to have existed.
+func checkRegistryHistory(dir string) error {
+	raw, err := readPrivateRecord(filepath.Join(dir, "runtime-health", "current.json"), 1<<20)
+	if errors.Is(err, os.ErrNotExist) {
+		return nil
+	}
+	var h struct {
+		Snapshot      health.Times   `json:"snapshot"`
+		Stages        []health.Times `json:"stages"`
+		VerifiedFiles []string       `json:"verified_files"`
+	}
+	if err != nil || json.Unmarshal(raw, &h) != nil || h.Snapshot.LastSuccessAt > 0 ||
+		h.Snapshot.LastCompleteAt > 0 || len(h.VerifiedFiles) > 0 {
+		return ErrRegistryLost
+	}
+	for _, stage := range h.Stages {
+		if stage.LastSuccessAt > 0 {
+			return ErrRegistryLost
+		}
 	}
 	return nil
 }

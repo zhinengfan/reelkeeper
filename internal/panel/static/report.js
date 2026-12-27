@@ -7,6 +7,7 @@ const reasons = {
   invalid_setup: "配置未通过校验。请核对目录、地址、实例 ID、时区和授权范围。",
   external_sources: "服务使用外部配置文件。请先在部署中改回受管配置，再通过向导修改。",
   review_routes: "新的保存规则会影响已有规则，请核对下面的编号。",
+  review_account: "收藏账号或清单与确认内容不符。请重新预览并确认更换账号。",
   verification_record_failed: "设置已保存，但下载器验证结果未记录。请检查服务私有目录的写权限。",
   config_audit_failed: "设置已保存，但审计记录未完成。请检查审计目录。",
   credential_retirement_failed: "新设置已保存，但旧凭据未清除。请检查服务私有目录。",
@@ -528,7 +529,14 @@ export function previewReport(box, draft, report, status) {
       box.append(element("p", "note", "授权范围已变。原有跟随计划将停止，现有收藏需要重新确认接管。已保存的正片会保留。"));
       break;
     case "check_account":
-      box.append(hint("应用时会核对账号。更换账号会停止原有跟随计划，新账号的现有收藏需要单独接管。"));
+      box.append(hint("已核实是原账号。更新登录后保留原有跟随计划和收藏记录。"));
+      break;
+    case "switch_account":
+      box.append(element("p", "note", "新登录属于另一个账号。确认后将停止原账号的跟随计划，保留手动计划和已保存的正片。"));
+      box.append(hint("新账号有 " + report.favorites.count + " 条收藏。首次同步只记录已有收藏，若要保存这些作品，请另行确认接管。"));
+      if (!draft.saving && status.draft.saving?.follow) {
+        box.append(hint("新账号沿用当前保存设置。" + describe("saving", status.draft.saving)));
+      }
       break;
     case "disable":
       if (status.draft.saving?.follow) box.append(element("p", "note", "将停止当前收藏跟随，保留已保存的正片。"));

@@ -64,17 +64,18 @@ func (o DownloadOverrides) ReadView(base *rules.Snapshot) (View, error) {
 		}
 	}
 	field("metadata", "api_key", "tmdb", doc.TMDBCredential, "TMDB_API_KEY")
-	if pinned := fntv.BaseFromEnv(); pinned != "" {
-		doc.FNTv.Base = pinned
+	library, pinned := doc.FNTv.Deployed()
+	if pinned {
 		v.Managed = append(v.Managed, "library.base")
 	}
-	field("library", "token", doc.FNTv.Scope(), doc.FNTv.Credential, fntv.TokenEnv)
-	field("library", "salt", doc.FNTv.Scope(), doc.FNTv.Credential, fntv.AuthXSaltEnv)
-	field("library", "api_key", doc.FNTv.Scope(), doc.FNTv.Credential, fntv.AuthXAPIKeyEnv)
-	if doc.FNTv.Base != "" || doc.FNTv.Credential != "" || LibraryManaged() {
-		d.Library = &Library{Base: publicURL(doc.FNTv.Base), Sync: doc.SyncUserStateEnabled()}
-		if doc.FNTv.ScanOnIngest {
-			d.Library.ScanLibrary = &doc.FNTv.TVLibraryGUID
+	scope := library.Scope()
+	field("library", "token", scope, library.Credential, fntv.TokenEnv)
+	field("library", "salt", scope, library.Credential, fntv.AuthXSaltEnv)
+	field("library", "api_key", scope, library.Credential, fntv.AuthXAPIKeyEnv)
+	if library.Base != "" || library.Credential != "" || LibraryManaged() {
+		d.Library = &Library{Base: publicURL(library.Base), Sync: doc.SyncUserStateEnabled()}
+		if library.ScanOnIngest {
+			d.Library.ScanLibrary = &library.TVLibraryGUID
 		}
 	}
 	for _, c := range doc.CMS {

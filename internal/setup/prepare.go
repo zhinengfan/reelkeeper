@@ -23,6 +23,7 @@ type Plan struct {
 	ChangedRules   []int
 	ProtectedRules []int
 	retire         map[string]string
+	loginChanged   bool
 }
 
 func (o DownloadOverrides) Prepare(base *rules.Snapshot, draft Draft) (*Plan, error) {
@@ -192,27 +193,37 @@ func (p *Plan) library(s *document, prior config.FNTVConfig, lib Library) error 
 	if !safeText(lib.Base) {
 		return ErrInvalid
 	}
+	current, pinned := prior.Deployed()
 	base, err := config.Endpoint(lib.Base)
-	if err != nil && !(lib.Base == "" && lib.Revoke) {
+	if err != nil && !(lib.Base == "" && (lib.Revoke || pinned)) {
 		return ErrInvalid
 	}
-	pinned := fntv.BaseFromEnv()
-	if pinned != "" {
-		target, err := config.Endpoint(pinned)
-		if err != nil || !lib.Revoke && base != target {
+	editingLogin := lib.Revoke || lib.Token != "" || lib.Salt != "" || lib.APIKey != ""
+	previous, _ := config.Endpoint(prior.Base)
+	if pinned {
+		target, err := config.Endpoint(current.Base)
+		if err != nil || lib.Base != "" && base != target {
 			return ErrManaged
 		}
-		previous, _ := config.Endpoint(prior.Base)
-		if prior.Base != "" && previous != target && (lib.Revoke || lib.Token != "" || lib.Salt != "" || lib.APIKey != "") {
+		if prior.Base != "" && previous != target && editingLogin {
 			return ErrManaged
 		}
+		base = target
 	}
 	if lib.Revoke {
-		base = prior.Base
+		base = current.Base
 		lib.Sync = false
 	}
 	ref := prior.Credential
-	changedBase := pinned == "" && strings.TrimRight(prior.Base, "/") != base
+	changedBase := !pinned && !lib.Revoke && previous != base
+	p.loginChanged = editingLogin || changedBase
+	// A full replacement or revocation never needs to read an individual
+	// field. Verify the old binding before publishing either change.
+	if ref != "" && p.loginChanged {
+		if _, err := p.Vault.Value(current.Scope(), ref, "", ""); err != nil {
+			return ErrManaged
+		}
+	}
 	if changedBase {
 		if LibraryManaged() {
 			return ErrManaged
@@ -223,7 +234,7 @@ func (p *Plan) library(s *document, prior config.FNTVConfig, lib Library) error 
 		ref = ""
 		s.remove(row, "credential_ref")
 	}
-	if pinned == "" {
+	if !pinned {
 		s.set(row, "base", base)
 	}
 	s.set(row, "sync_user_state", lib.Sync)

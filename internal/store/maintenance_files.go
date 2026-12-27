@@ -109,14 +109,22 @@ func newMaintenanceTarget(target string, protected ...string) (string, error) {
 }
 
 func readManifest(dir string) ([]byte, error) {
-	control := filepath.Join(dir, maintenanceDir)
-	info, err := os.Lstat(control)
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	return readPrivateRecord(filepath.Join(dir, maintenanceDir, manifestName), 0)
+}
+
+func readPrivateRecord(path string, maxBytes int64) ([]byte, error) {
+	info, err := os.Lstat(filepath.Dir(path))
+	if err != nil {
+		return nil, err
+	}
+	if !info.IsDir() || info.Mode().Perm() != 0700 {
 		return nil, errMaintenanceCopy
 	}
-	path := filepath.Join(control, manifestName)
 	info, err = os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0600 {
+	if err != nil {
+		return nil, err
+	}
+	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || maxBytes > 0 && info.Size() > maxBytes {
 		return nil, errMaintenanceCopy
 	}
 	return os.ReadFile(path)
@@ -278,7 +286,8 @@ type credentialUse struct {
 }
 
 func credentialUses(s *config.Sources) []credentialUse {
-	refs := []credentialUse{{s.TMDBCredential, "tmdb"}, {s.FNTv.Credential, s.FNTv.Scope()}}
+	library, _ := s.FNTv.Deployed()
+	refs := []credentialUse{{s.TMDBCredential, "tmdb"}, {library.Credential, library.Scope()}}
 	for _, d := range s.Downloaders {
 		refs = append(refs, credentialUse{d.Credential, d.Scope()})
 	}

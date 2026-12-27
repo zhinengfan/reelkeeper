@@ -30,6 +30,7 @@ type Draft struct {
 	Saving              *Saving                   `json:"saving,omitempty"`
 	Test                *TestScope                `json:"test,omitempty"`
 	ConfirmRoutes       bool                      `json:"confirm_routes,omitempty"`
+	ConfirmAccount      string                    `json:"confirm_account,omitempty"`
 	Takeover            string                    `json:"takeover,omitempty"`
 	CheckNow            bool                      `json:"check_now,omitempty"`
 }

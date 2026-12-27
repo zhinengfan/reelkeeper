@@ -604,3 +604,43 @@ func TestLostRegistryStopsNewWrites(t *testing.T) {
 		})
 	}
 }
+
+func TestMaintenanceUsesDeployedLibraryAddress(t *testing.T) {
+	ctx := context.Background()
+	source := maintenanceFixture(t, 3)
+	const endpoint = "https://screen.example/library"
+	vault := config.Credentials{DataDir: source.Dir}
+	scope := config.FNTVConfig{Base: endpoint}.Scope()
+	ref, err := vault.Save(scope, map[string]string{"token": "fixture"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	cfg := "fntv:\n  credential_ref: " + ref + "\n"
+	if err := os.WriteFile(filepath.Join(source.Dir, rules.SourcesFile), []byte(cfg), 0600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FNTV_BASE", "https://SCREEN.example/library/")
+	m := source.makeBackup(t)
+	m.KeysFrom = source.Dir
+	for _, wrong := range []string{"", "https://elsewhere.example/library", endpoint + "/other"} {
+		t.Setenv("FNTV_BASE", wrong)
+		if _, err := m.Restore(ctx); !errors.Is(err, ErrMaintenanceKeys) {
+			t.Fatal("restored credentials to a different endpoint", err)
+		}
+		if _, err := os.Stat(m.Target); !errors.Is(err, os.ErrNotExist) {
+			t.Fatal("created a target before checking library credentials")
+		}
+	}
+	t.Setenv("FNTV_BASE", endpoint)
+	if _, err := m.Upgrade(ctx); err != nil {
+		t.Fatal(err)
+	}
+	m.Dir = m.Target
+	if _, err := m.Verify(ctx); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("FNTV_BASE", "https://elsewhere.example")
+	if _, err := m.Verify(ctx); !errors.Is(err, ErrMaintenanceKeys) {
+		t.Fatal("approved a copy with the wrong library endpoint", err)
+	}
+}

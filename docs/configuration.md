@@ -83,6 +83,8 @@ rk episode fetch --source pan --tmdb-id 123 --season 1 --episodes 2 --instance p
 
 `rk library sync` 同步收藏和观看进度。`rk scan trigger` 请求扫描，省略 `--library` 时请求全库扫描。在设置面板填写飞牛地址、登录令牌和当前客户端的两个签名参数。也可通过 `FNTV_BASE`、`FNTV_TOKEN`、`FNTV_AUTHX_SALT` 和 `FNTV_AUTHX_API_KEY` 注入。环境变量优先，同一数据目录下的命令可以复用面板保存的凭据。换地址后需为新服务器单独授权。
 
+跟随收藏时，更新登录信息的预览会连接飞牛，核对账号和收藏列表。同一个账号续期会保留跟随计划。换账号时，请核对新的收藏数量并确认。旧账号的跟随计划会停止，手动计划和正片保留。新账号原有的收藏需要另行接管。
+
 | 命令 | 飞牛地址的查找顺序 |
 | --- | --- |
 | `rk library sync` | `--base`、`FNTV_BASE`、`sources.yaml` 的 `fntv.base`。 |

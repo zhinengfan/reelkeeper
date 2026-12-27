@@ -205,6 +205,11 @@ function updatePending() {
   $("#reset").disabled = $("#preview").disabled = !keys.length;
   $("#pending").textContent = keys.length ? "待应用 · " + keys.map(key => groups[key]).join("、") : "没有待应用的更改。可以直接测试已保存的设置。";
   if ($("#check-now")) $("#check-now").disabled = !!keys.length;
+  const lib = draft.library;
+  if (lib?.sync && status.draft.saving?.follow && draft.saving?.follow !== false &&
+      (lib.token || lib.salt || lib.api_key || lib.base !== status.draft.library?.base)) {
+    $("#pending").append(element("p", "hint", "预览时将连接飞牛影视，核对账号并读取收藏列表。"));
+  }
   if ($("#takeover")) $("#takeover").disabled = !!keys.length;
   if ($("#takeover-hint")) $("#takeover-hint").hidden = !keys.length;
 }
@@ -338,13 +343,19 @@ function checkDraft(test) {
     return perform("preview", "正在核对更改…", async () => {
       const report = await request("preview", input);
       if (report.reason && report.reason !== "review_routes") return notice(reason(report.reason));
+      const switching = report.follow_change === "switch_account";
+      if (switching && !report.account_review) return notice(reason("review_account"));
       const body = element("div", "");
       previewReport(body, draft, report, status);
       const review = report.reason === "review_routes" || report.changed_rules?.length;
-      dialog("确认这些更改", body, "确认并应用", () => {
+      const consent = [];
+      if (review) consent.push("已核对受影响的规则，同意调整保存顺序");
+      if (switching) consent.push("同意停止原账号的跟随计划，改为跟随新账号");
+      dialog(switching ? "确认更换收藏账号" : "确认这些更改", body, "确认并应用", () => {
         if (review) draft.confirm_routes = true;
+        if (switching) draft.confirm_account = report.account_review;
         apply(input);
-      }, review && "已核对受影响的规则，同意调整保存顺序");
+      }, consent.join("。"));
     });
   }
   draft.test = testScope(draft);

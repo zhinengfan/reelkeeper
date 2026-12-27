@@ -101,6 +101,7 @@ import { officialURL } from "./drive.js";
 import { waitingForApply } from "./report.js";
 import { createHash, webcrypto } from "node:crypto";
 import { panSouNames, sourceFilter, validDriveFolder } from "./editor.js";
+import { previewReport } from "./report.js";
 
 const saved = { revision: "new", running_revision: "new" };
 const check = snapshot => waitingForApply({ ...saved, business_health: { snapshot } }, "new");
@@ -157,6 +158,23 @@ for (const dir of ["/", "/apps/bdpan2", "/apps/bdpan/../a", "/apps/bdpan/a%2Fb",
 for (const id of ["0", "folder_1", "a".repeat(256)]) assert.ok(validDriveFolder("quark", id));
 for (const id of ["", "/a", "-1", "a".repeat(257)]) assert.ok(!validDriveFolder("quark", id));
 assert.ok(!validDriveFolder("aliyun", "0"));
+
+globalThis.document = { createElement() {
+  return { textContent: "", append(...items) { for (const item of items) this.textContent += item.textContent ?? item; } };
+} };
+function loginPreview(follow_change) {
+  const box = document.createElement("div");
+  const draft = { library: { sync: true, token: "fixture-login" } };
+  const saving = { follow: true, kinds: ["bt"], seasons: [2] };
+  previewReport(box, draft, { follow_change, favorites: { count: 3 } }, { draft: { saving } });
+  assert.ok(!box.textContent.includes("fixture-login"));
+  return box.textContent;
+}
+const switched = loginPreview("switch_account");
+assert.match(switched, /停止原账号的跟随计划/);
+assert.match(switched, /3 条收藏.*另行确认接管/);
+assert.match(switched, /第 2 季/);
+assert.match(loginPreview("check_account"), /原账号.*保留原有跟随计划/);
 `)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("wizard input checks: %v\n%s", err, out)

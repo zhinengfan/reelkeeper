@@ -16,7 +16,6 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/health"
 	"github.com/zhinengfan/reelkeeper/internal/panel"
-	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/setup"
 	"github.com/zhinengfan/reelkeeper/internal/source/pan"
@@ -32,6 +31,7 @@ type setupApplication struct {
 }
 
 type setupReport struct {
+	AccountReview      string                    `json:"account_review,omitempty"`
 	PreviousDownloader *panel.PreviousDownloader `json:"previous_downloader,omitempty"`
 	FollowChange       setup.FollowChange        `json:"follow_change,omitempty"`
 	DriveAuth          *driveAuthView            `json:"drive_auth,omitempty"`
@@ -301,18 +301,14 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 	}
 	report.ChangedRules, report.ProtectedRules = p.ChangedRules, p.ProtectedRules
 	report.Stages = stages
-	report.FollowChange, err = p.FollowChange(base, d)
-	if err != nil {
+	needsReview := op != "test" && len(p.ChangedRules) > 0 && !d.ConfirmRoutes
+	apply := op == "apply" && !needsReview
+	if err := report.prepareFollow(ctx, p, base, d, apply); err != nil {
 		report.Reason = setupIssue(err)
 		return report, nil
 	}
-	needsReview := op != "test" && len(p.ChangedRules) > 0 && !d.ConfirmRoutes
-	apply := op == "apply" && !needsReview
-	if apply {
-		if err = a.bindFollow(ctx, p, base, d, report.FollowChange); err != nil {
-			report.Reason = setupIssue(err)
-			return report, nil
-		}
+	if report.Reason != "" {
+		return report, nil
 	}
 	for _, name := range rules.DocumentNames {
 		raw, ok := p.Updates[name]
@@ -324,7 +320,7 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 	if op == "test" {
 		report.Checks = storageChecks(ctx, a.dir, a.saves.opts, p.Sources, *d.Test)
 		report.Checks = append(report.Checks, connectionChecks(ctx, p, *d.Test)...)
-		if d.Test.Library && d.Saving != nil && d.Saving.Follow {
+		if d.Test.Library && (d.Saving != nil && d.Saving.Follow || report.FollowChange == setup.FollowCheckAccount) {
 			snap, err := readAccount(ctx, p)
 			report.Checks = append(report.Checks, checkResult("favorites", "", setupIssue(err), err == nil))
 			if err == nil {
@@ -412,20 +408,6 @@ func (a *setupApplication) publish(ctx context.Context, base *rules.Snapshot, p 
 		report.Reason = "favorite_setup_pending"
 	}
 	return report, nil
-}
-
-func (a *setupApplication) bindFollow(ctx context.Context, p *setup.Plan, base *rules.Snapshot, d setup.Draft, change setup.FollowChange) error {
-	switch change {
-	case setup.FollowStop:
-		return p.BindFollow(base, registry.FavoriteAccount{}, setup.Saving{})
-	case setup.FollowEnable, setup.FollowReset, setup.FollowCheckAccount:
-		snap, err := readAccount(ctx, p)
-		if err != nil {
-			return err
-		}
-		return p.BindFollow(base, snap.Account, *d.Saving)
-	}
-	return nil
 }
 
 func (a *setupApplication) requestCheck(ctx context.Context, base *rules.Snapshot, rec *setup.Receipt, response any) (string, error) {

@@ -309,3 +309,59 @@ func TestStartupWaitsForFirstSQLiteCommit(t *testing.T) {
 		t.Fatal("first commit misidentified as a lost database", err)
 	}
 }
+
+func TestNewRegistryChecksRuntimeHistory(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		history string
+		lost    bool
+	}{
+		{"disabled before setup", `{"stages":[{"stage":"sync","state":"disabled","updated_at":50}]}`, false},
+		{"failed first attempt", `{"snapshot":{"last_attempt_at":50,"reason":"registry_missing"}}`, false},
+		{"previous snapshot", `{"snapshot":{"last_success_at":10,"last_attempt_at":50,"reason":"registry_missing"}}`, true},
+		{"completed snapshot", `{"snapshot":{"last_complete_at":10}}`, true},
+		{"verified copies", `{"verified_files":["copy-a","copy-b"]}`, true},
+		{"previous sync", `{"stages":[{"stage":"sync","state":"disabled","last_success_at":10}]}`, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			dir := t.TempDir()
+			path := filepath.Join(dir, "registry.db")
+			history := filepath.Join(dir, "runtime-health", "current.json")
+			if err := os.Mkdir(filepath.Dir(history), 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(history, []byte(tc.history), 0600); err != nil {
+				t.Fatal(err)
+			}
+			if !tc.lost {
+				if err := CheckStartup(ctx, dir); err != nil {
+					t.Fatal(err)
+				}
+				st, err := Open(path)
+				if err != nil {
+					t.Fatal("first installation blocked", err)
+				}
+				st.Close()
+				return
+			}
+			for _, state := range []string{"missing", "zero bytes", "empty SQLite database"} {
+				switch state {
+				case "zero bytes":
+					if err := os.WriteFile(path, nil, 0600); err != nil {
+						t.Fatal(err)
+					}
+				case "empty SQLite database":
+					legacyBindingSQL(t, dir, "PRAGMA user_version=0")
+				}
+				if !errors.Is(CheckStartup(ctx, dir), ErrRegistryLost) || !errors.Is(CheckConfigWrite(ctx, dir), ErrRegistryLost) {
+					t.Fatal("old health history allowed a new registry", state)
+				}
+				requireWriteRefusal(t, path, ErrRegistryLost)
+			}
+			if raw, err := os.ReadFile(history); err != nil || string(raw) != tc.history {
+				t.Fatal("lost the evidence from the original volume")
+			}
+		})
+	}
+}

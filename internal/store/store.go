@@ -90,7 +90,11 @@ func checkVersionBeforeWrite(ctx context.Context, path string) error {
 	}
 	db := sql.OpenDB(readOnlyRegistry{path: absolute, versionOnly: true})
 	defer db.Close()
-	_, err = writableVersion(ctx, db)
+	version, err := writableVersion(ctx, db)
+	// A file with a valid SQLite header can still require initialization.
+	if err == nil && version == 0 && filepath.Base(path) == "registry.db" {
+		return checkRegistryHistory(filepath.Dir(path))
+	}
 	return err
 }
 

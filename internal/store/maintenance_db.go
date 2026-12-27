@@ -33,6 +33,15 @@ func backupMaintenanceDB(ctx context.Context, dir, target string) error {
 }
 
 func backupSQLite(ctx context.Context, conn *sql.Conn, path string) error {
+	// Before first setup SQLite may already have written a header. A snapshot
+	// of that file would record a successful backup before any schema exists.
+	var initialized bool
+	if err := conn.QueryRowContext(ctx, "SELECT EXISTS(SELECT 1 FROM sqlite_schema)").Scan(&initialized); err != nil {
+		return fmt.Errorf("%w: %w", ErrSnapshotRegistry, err)
+	}
+	if !initialized {
+		return ErrSnapshotRegistry
+	}
 	dst := url.URL{Scheme: "file", Path: path, RawQuery: "mode=rw&_pragma=journal_mode(OFF)&_pragma=temp_store(2)"}
 	return conn.Raw(func(driver any) error {
 		if ro, ok := driver.(*readOnlyConnection); ok {

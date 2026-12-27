@@ -23,10 +23,12 @@ func fntvBase(explicit string, doc *config.Sources) string {
 	if override := strings.TrimSpace(explicit); override != "" {
 		return override
 	}
-	if base := fntv.BaseFromEnv(); base != "" || doc == nil {
-		return base
+	var cfg config.FNTVConfig
+	if doc != nil {
+		cfg = doc.FNTv
 	}
-	return strings.TrimSpace(doc.FNTv.Base)
+	cfg, _ = cfg.Deployed()
+	return strings.TrimSpace(cfg.Base)
 }
 
 func fntvSettings(dir string, doc *config.Sources, base string) (fntv.Config, error) {

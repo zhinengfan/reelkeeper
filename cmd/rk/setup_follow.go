@@ -44,6 +44,40 @@ func readAccount(ctx context.Context, p *setup.Plan) (registry.FavoriteSnapshot,
 	return client.FetchFavoriteSnapshot(ctx)
 }
 
+func (r *setupReport) prepareFollow(ctx context.Context, p *setup.Plan, base *rules.Snapshot, d setup.Draft, apply bool) error {
+	f, err := p.PlanFollow(base, d)
+	if err != nil {
+		return err
+	}
+	newBaseline := f.Change == setup.FollowEnable || f.Change == setup.FollowReset
+	if d.Test == nil && (f.CheckLogin || apply && newBaseline) {
+		snap, err := readAccount(ctx, p)
+		if err != nil {
+			return err
+		}
+		if !f.CheckLogin && f.Enrollment.Account.Valid() && f.Enrollment.Account != snap.Account {
+			return store.ErrFavoriteIdentity
+		}
+		r.AccountReview, err = f.Review(r.Revision, snap)
+		if err != nil {
+			return err
+		}
+		if f.Change == setup.FollowSwitchAccount {
+			r.Favorites = &followView{Count: snap.Total}
+		}
+	}
+	r.FollowChange = f.Change
+	if !apply {
+		return nil
+	}
+	if d.ConfirmAccount != r.AccountReview {
+		r.Reason = "review_account"
+		r.AccountReview = ""
+		return nil
+	}
+	return p.BindFollow(base, f)
+}
+
 func syncEnrollment(ctx context.Context, dir string, doc *config.Sources) error {
 	ref := doc.Automation.FavoriteRef
 	if ref == "" {

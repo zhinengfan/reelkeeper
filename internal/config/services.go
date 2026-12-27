@@ -9,6 +9,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/zhinengfan/reelkeeper/internal/fntv"
 	"github.com/zhinengfan/reelkeeper/internal/source/drive"
 	"github.com/zhinengfan/reelkeeper/internal/source/pan/panwire"
 )
@@ -139,8 +140,22 @@ func (i Indexer) Scope() string {
 	return fmt.Sprintf("indexer/%s/%x", i.ID, sha256.Sum256([]byte(i.Driver+"\x00"+address)))
 }
 
+// Deployed resolves the address without copying an environment override into YAML.
+func (f FNTVConfig) Deployed() (FNTVConfig, bool) {
+	base := fntv.BaseFromEnv()
+	if base != "" {
+		f.Base = base
+	}
+	return f, base != ""
+}
+
+// Scope always binds to the selected address, including an explicit CLI override.
 func (f FNTVConfig) Scope() string {
-	return fmt.Sprintf("fntv/%x", sha256.Sum256([]byte(strings.TrimRight(f.Base, "/"))))
+	base, err := Endpoint(strings.TrimSpace(f.Base))
+	if err != nil {
+		return ""
+	}
+	return fmt.Sprintf("fntv/%x", sha256.Sum256([]byte(base)))
 }
 
 func (d Downloader) Validate() error {

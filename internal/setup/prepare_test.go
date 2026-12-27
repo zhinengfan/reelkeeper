@@ -364,3 +364,54 @@ func TestManagedDownloadDefaults(t *testing.T) {
 		}
 	}
 }
+
+func TestDeploymentLibraryRetiresOnlyAtOriginalEndpoint(t *testing.T) {
+	s := emptyConfig(t)
+	const base = "https://screen.example/library"
+	t.Setenv(fntv.BaseEnv, base)
+	o := DownloadOverrides{}
+	lib := Library{Sync: true, Token: "fixture-user", Salt: "fixture-salt", Key: Key{APIKey: "fixture-signing"}}
+	p, err := o.Prepare(s, Draft{Library: &lib})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = commitSetup(t, s, p)
+	original := p.Sources.FNTv.Credential
+	t.Setenv(fntv.BaseEnv, "https://elsewhere.example")
+	lib.Base = fntv.BaseFromEnv()
+	for _, edit := range []Library{lib, {Key: Key{Revoke: true}}, {Base: lib.Base, Token: "replacement", Sync: true}} {
+		if _, err := o.Prepare(s, Draft{Library: &edit}); err == nil {
+			t.Error("permitted a credential change under a different deployment address")
+		}
+	}
+	t.Setenv(fntv.BaseEnv, "https://SCREEN.example/library/")
+	view, err := o.ReadView(s)
+	if err != nil || len(view.Configured) != 3 {
+		t.Fatal("equivalent deployment address lost the saved login", err)
+	}
+	view.Draft.Library.Token = "renewed"
+	p, err = o.Prepare(s, Draft{Library: view.Draft.Library})
+	if err != nil {
+		t.Fatal(err)
+	}
+	s = commitSetup(t, s, p)
+	if p.Sources.FNTv.Base != "" || p.Sources.FNTv.Credential == original {
+		t.Fatal("rotation persisted an environment address or reused the old credential")
+	}
+	vault := config.Credentials{DataDir: s.Dir}
+	scope := config.FNTVConfig{Base: base}.Scope()
+	for field, want := range map[string]string{"token": "renewed", "salt": lib.Salt, "api_key": lib.APIKey} {
+		if got, err := vault.Value(scope, p.Sources.FNTv.Credential, field, ""); err != nil || got != want {
+			t.Fatal("partial update lost a library credential", field)
+		}
+	}
+	t.Setenv(fntv.BaseEnv, base)
+	p, err = o.Prepare(s, Draft{Library: &Library{Key: Key{Revoke: true}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	commitSetup(t, s, p)
+	if files, err := os.ReadDir(filepath.Join(s.Dir, "credentials")); err != nil || len(files) != 0 {
+		t.Fatal("revocation left old library credentials on disk")
+	}
+}
