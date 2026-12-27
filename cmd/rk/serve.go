@@ -548,6 +548,10 @@ type roundLibrarySync struct {
 }
 
 func roundSyncForSources(doc *config.Sources, sourcesPath string, logf func(string, ...any)) *roundLibrarySync {
+	return roundSyncWithCredentials(doc, sourcesPath, config.Credentials{DataDir: filepath.Dir(sourcesPath)}, logf)
+}
+
+func roundSyncWithCredentials(doc *config.Sources, sourcesPath string, vault config.Credentials, logf func(string, ...any)) *roundLibrarySync {
 	if logf == nil {
 		logf = func(string, ...any) {}
 	}
@@ -557,7 +561,7 @@ func roundSyncForSources(doc *config.Sources, sourcesPath string, logf func(stri
 	}
 
 	base := fntvBase("", doc)
-	settings, err := fntvSettings(filepath.Dir(sourcesPath), doc, base)
+	settings, err := fntvWithCredentials(vault, doc, base)
 	if err != nil {
 		sync.skipReason = err.Error()
 		return sync

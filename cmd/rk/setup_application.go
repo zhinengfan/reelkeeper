@@ -179,6 +179,12 @@ func (a *setupApplication) prepare(base *rules.Snapshot, d setup.Draft) (*setup.
 		return nil, saveStatus{}, err
 	}
 	stages := saveIntervals(plan.Sources, a.saves.opts)
+	if stages.Sync.Interval > 0 {
+		syncer := roundSyncWithCredentials(plan.Sources, filepath.Join(a.dir, rules.SourcesFile), plan.Vault, nil)
+		if syncer.skipReason != "" {
+			stages.Sync.block("fntv_authorization_required")
+		}
+	}
 	err = next.Validate(func(dir string) error {
 		if err := checkSetup(dir); err != nil {
 			return err
@@ -190,7 +196,7 @@ func (a *setupApplication) prepare(base *rules.Snapshot, d setup.Draft) (*setup.
 		stages.applyPolicy(policy.DownloadConfig())
 		if stages.Download.Interval > 0 {
 			targets, err := downloadDestinations(plan.Sources, a.saves.opts.autoMediaRoot, plan.Vault, a.saves.opts.downloadOverrides(), autoSourceTimeout)
-			stages.applyTargets(targets.boundOnly(), err)
+			stages.applyTargets(targets.planBlock(policy.DownloadConfig()), err)
 		}
 		return nil
 	})

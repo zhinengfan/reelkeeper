@@ -40,10 +40,10 @@ func (s *saveStatus) applyPolicy(policy rules.DownloadRules) {
 	}
 }
 
-func (s *saveStatus) applyTargets(boundOnly bool, err error) {
+func (s *saveStatus) applyTargets(planBlock string, err error) {
 	if err == nil {
-		if boundOnly && s.Plan.Interval > 0 {
-			s.Plan.block("downloader_required")
+		if planBlock != "" && s.Plan.Interval > 0 {
+			s.Plan.block(planBlock)
 		}
 		return
 	}
@@ -390,7 +390,7 @@ func (c *saveController) build(ctx context.Context) *saveCycle {
 		Policy: policy, Store: st, DataDir: dir, SourcesPath: path, MediaRoot: opts.autoMediaRoot, Health: cycle.health,
 		SavePath: opts.downloadSavePath, Category: opts.downloadCategory,
 	})
-	cycle.status.applyTargets(wiring.BoundOnly, err)
+	cycle.status.applyTargets(wiring.PlanBlock, err)
 	if err != nil {
 		log.Printf("rk serve: save execution unavailable (%s)", cycle.status.Download.Reason)
 		return cycle

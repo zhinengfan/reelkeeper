@@ -137,7 +137,7 @@ const reasons = {
   sync_failed: "上次同步失败，请检查网络和授权。",
   sync_no_result: "上次同步没有返回可确认的结果。",
   download_config_invalid: "无法启动下载，请检查渠道、默认下载器及挂载目录。",
-  downloader_required: "请配置可执行下载的实例。",
+  downloader_required: "请为允许的渠道配置默认下载器或网盘交接目录。",
   plan_failed: "上次生成计划时出错。可让 Agent 查询具体原因。",
   download_failed: "上次推进下载时出错。可让 Agent 核对原任务。",
   recovery_failed: "旧任务恢复失败。请先核对原服务的接单记录，避免重复提交。"
@@ -396,7 +396,7 @@ const skipped = {
   favorite_special: "特别篇暂不支持自动保存", favorite_unmatched: "未匹配作品", favorite_unregistered: "作品未登记", favorite_movie: "电影暂不支持自动保存",
   route_permission: "规则未授权", channel_not_allowed: "渠道未获授权",
   capacity: "空间不足", capacity_unknown: "无法读取媒体目录剩余空间",
-  downloader_required: "缺少可用下载器", download_config_invalid: "下载设置无效",
+  downloader_required: "所选渠道缺少可用下载器或网盘", download_config_invalid: "下载设置无效",
   automation_disabled: "自动任务已关闭", upgrade_only: "仅可升级画质"
 };
 

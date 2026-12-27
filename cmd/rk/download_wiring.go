@@ -45,7 +45,7 @@ type downloadWiringDeps struct {
 // downloadWiringResult describes what was built. It contains no credentials:
 // only the env var *names* are ever reported when one is missing.
 type downloadWiringResult struct {
-	BoundOnly  bool
+	PlanBlock  string
 	InstanceID string
 	Kind       string
 	SavePath   string
@@ -62,8 +62,17 @@ type downloadTargets struct {
 	warnings  []string
 }
 
-func (t downloadTargets) boundOnly() bool {
-	return t.target.Driver == nil && len(t.drives) == 0 && len(t.instances) > 0
+func (t downloadTargets) planBlock(policy rules.DownloadRules) string {
+	if len(t.drives) > 0 && slices.Contains(policy.Kinds, rules.SourceKindPan) {
+		return ""
+	}
+	if t.target.Driver == nil || !slices.Contains(policy.Kinds, rules.SourceKindBT) {
+		return "downloader_required"
+	}
+	if !t.target.Driver.Capabilities().Submit {
+		return "manual_delivery_required"
+	}
+	return ""
 }
 
 func downloadDestinations(sources *config.Sources, mediaRoot string, vault config.Credentials, overrides setup.DownloadOverrides, timeout time.Duration) (downloadTargets, error) {
@@ -197,13 +206,13 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 		if !target.Driver.Capabilities().Submit {
 			result.Summary = fmt.Sprintf("BT requires manual file handoff for %s", result.InstanceID)
 		}
-	} else if targets.boundOnly() {
-		result.BoundOnly = true
+	} else if len(drives) == 0 {
 		result.Kind = rules.SourceKindBT
 		result.Summary = "BT can only continue jobs bound to an available downloader"
 	} else {
 		result.Kind = rules.SourceKindPan
 	}
+	result.PlanBlock = targets.planBlock(deps.Policy.DownloadConfig())
 	if len(drives) > 0 {
 		result.Summary = strings.TrimSpace(fmt.Sprintf("%s drives=%d", result.Summary, len(drives)))
 	}

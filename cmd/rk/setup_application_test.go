@@ -253,6 +253,8 @@ func TestAdminPreviewUsesDraftScheduleAndGrants(t *testing.T) {
 		{"manual", &setup.Saving{Manual: true, Kinds: []string{"bt"}, Preferred: "2160p", Minimum: "1080p"}, false, "download_auto_disabled"},
 		{"manual_retained", nil, false, "download_auto_disabled"},
 		{"enable_intent", &setup.Saving{Intent: true, Kinds: []string{"bt"}, Preferred: "2160p", Minimum: "1080p"}, false, ""},
+		{"pan_only_without_drive", &setup.Saving{Intent: true, Kinds: []string{"pan"}, Preferred: "2160p", Minimum: "1080p"}, false, "downloader_required"},
+		{"mixed_with_bt", &setup.Saving{Intent: true, Kinds: []string{"bt", "pan"}, Preferred: "2160p", Minimum: "1080p"}, false, ""},
 		{"explicit_zero", nil, true, "download_interval_zero"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -359,6 +361,38 @@ func TestAdminPreviewRequiresActiveDestination(t *testing.T) {
 				preview.Download.Reason != "downloader_required" || preview.Plan.Reason != wantPlan ||
 				preview.Download.Seconds != 0 || preview.Plan.Seconds != 0 {
 				t.Errorf("preview=%+v actual=%+v", preview, actual)
+			}
+		})
+	}
+}
+
+func TestAdminSyncPreviewChecksDraftLogin(t *testing.T) {
+	for _, withLogin := range []bool{false, true} {
+		t.Run(map[bool]string{false: "address_only", true: "with_login"}[withLogin], func(t *testing.T) {
+			a := fixtureSetup(t)
+			server := httptest.NewServer(http.HandlerFunc(func(http.ResponseWriter, *http.Request) {
+				t.Error("schedule preview contacted the server")
+			}))
+			defer server.Close()
+			t.Setenv("FNTV_BASE", server.URL)
+			draft := setup.Draft{MediaRoot: t.TempDir(), Library: &setup.Library{Sync: true}}
+			if withLogin {
+				draft.Library.Token = "fixture"
+				draft.Library.Salt = "test-setup-salt"
+				draft.Library.APIKey = "test-setup-key"
+			}
+			change := changeSetup(t, a, "preview", draft)
+			raw, err := a.AdminPreview(t.Context(), change)
+			if err != nil || raw.(setupReport).Reason != "" {
+				t.Fatal("sync preview unavailable", err)
+			}
+			preview := raw.(setupReport).Stages.Sync
+			applySetup(t, a, change)
+			cycle := a.saves.build(t.Context())
+			defer cycle.stack.Close()
+			if preview != cycle.status.Sync || (preview.Seconds > 0) != withLogin ||
+				!withLogin && preview.Reason != "fntv_authorization_required" {
+				t.Errorf("sync preview=%+v actual=%+v", preview, cycle.status.Sync)
 			}
 		})
 	}

@@ -120,7 +120,7 @@ func (a *setupApplication) planTakeover(ctx context.Context, st *store.Store, do
 	if stages.Plan.Interval == 0 || stages.Sync.Interval == 0 {
 		return download.PlanReport{}, "automation_disabled", nil
 	}
-	runner, _, err := buildDownloadRunner(downloadWiringDeps{
+	runner, wiring, err := buildDownloadRunner(downloadWiringDeps{
 		Policy: policy, Store: st, DataDir: a.dir, SourcesPath: filepath.Join(a.dir, rules.SourcesFile),
 		MediaRoot: opts.autoMediaRoot, SavePath: opts.downloadSavePath, Category: opts.downloadCategory,
 	})
@@ -129,6 +129,9 @@ func (a *setupApplication) planTakeover(ctx context.Context, st *store.Store, do
 	}
 	if err != nil {
 		return download.PlanReport{}, "download_config_invalid", nil
+	}
+	if wiring.PlanBlock != "" {
+		return download.PlanReport{}, wiring.PlanBlock, nil
 	}
 	report, err := runner.PreviewFavoriteTakeover(ctx, time.Now(), p)
 	if err != nil || len(report.Errors) != 0 {
