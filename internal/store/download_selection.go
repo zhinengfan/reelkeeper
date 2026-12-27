@@ -122,14 +122,36 @@ func (s *Store) SetTorrentSelection(ctx context.Context, t registry.DownloadTorr
 	return nil
 }
 
-func markSelectionPending(ctx context.Context, tx *sql.Tx, job registry.DownloadJob) error {
-	// A withdrawal gets its own checks only after the add has settled.
+func markSelectionPending(ctx context.Context, tx *sql.Tx, job registry.DownloadJob, rejected int64) error {
+	// A later rejection joins the pack's withdrawal. A settled rejection must
+	// not reopen it when the search subsequently ends without a replacement.
 	_, err := tx.ExecContext(ctx, `UPDATE download_attempt AS a SET failure_class='selection_pending',
- rechecks=CASE WHEN a.submission_state='confirmed' AND a.failure_class IS NOT 'selection_pending' THEN 0 ELSE a.rechecks END
- WHERE a.job_id=? AND a.generation=? AND a.submission_state!='failed' AND EXISTS (
- SELECT 1 FROM download_torrent t WHERE t.downloader_kind=a.downloader_kind AND t.downloader_instance_id=a.downloader_instance_id
- AND t.infohash=a.external_id AND t.selection_state!='')`, job.ID, job.AttemptNo)
+ rechecks=CASE WHEN a.submission_state IN ('pending','confirmed') AND a.failure_class IS NOT 'selection_pending' THEN
+  (SELECT COALESCE(MAX(b.rechecks),0) FROM download_attempt b
+   WHERE b.downloader_kind=a.downloader_kind AND b.downloader_instance_id=a.downloader_instance_id
+    AND b.external_id=a.external_id AND b.failure_class='selection_pending' AND b.submission_state IN ('pending','confirmed'))
+  ELSE a.rechecks END
+ WHERE a.job_id=? AND a.generation=? AND a.submission_state!='failed'
+ AND (a.id=? OR NOT EXISTS (SELECT 1 FROM download_attempt_episode e WHERE e.attempt_id=a.id AND e.state='rejected'))
+ AND EXISTS (SELECT 1 FROM download_torrent t WHERE t.downloader_kind=a.downloader_kind AND t.downloader_instance_id=a.downloader_instance_id
+ AND t.infohash=a.external_id AND t.selection_state!='')`, job.ID, job.AttemptNo, rejected)
 	return err
+}
+
+// The downloader applies one selection to the whole pack. Keep the budget on
+// every affected episode so resolving one receipt cannot grant another retry.
+func (s *Store) RecordWithdrawalProbe(ctx context.Context, a registry.DownloadAttempt, at int64) error {
+	if a.FailureClass == nil || *a.FailureClass != "selection_pending" ||
+		(a.SubmissionState != registry.SubmissionPending && a.SubmissionState != registry.SubmissionConfirmed) {
+		return ErrVersionConflict
+	}
+	return checkProbeUpdate(s.db.ExecContext(ctx, `UPDATE download_attempt SET last_seen_at=?1,updated_at=?1,rechecks=?2+1
+ WHERE failure_class='selection_pending' AND rechecks<=?2 AND submission_state IN ('pending','confirmed')
+ AND (downloader_kind,downloader_instance_id,external_id)=(
+  SELECT a.downloader_kind,a.downloader_instance_id,a.external_id FROM download_attempt a JOIN download_job j ON j.id=a.job_id
+  WHERE a.id=?3 AND a.rechecks=?2 AND a.submission_state=?4 AND a.failure_class='selection_pending'
+   AND a.generation=j.attempt_no AND j.state IN ('waiting','searching','canceled','failed')
+ )`, at, a.Rechecks, a.ID, a.SubmissionState))
 }
 
 func (s *Store) PendingSelections(ctx context.Context, kind, instance string, maxChecks int) ([]string, error) {

@@ -124,7 +124,7 @@ func (r *Runner) reconcileRemote(ctx context.Context, j registry.DownloadJob, a 
 	// Older cancellations could leave action_open between the two sends.
 	if transfer.State == registry.SubmissionConfirmed && a.SubmissionState == registry.SubmissionConfirmed &&
 		(step.State == registry.SubmissionPending || step.State == registry.SubmissionConfirmed) {
-		err = r.cfg.Store.RecordRecoveryProbe(ctx, a, r.now().Unix(), true)
+		err = r.cfg.Store.RecordClosedProbe(ctx, a, r.now().Unix(), true)
 		return err == nil, err
 	}
 	if transfer.State != registry.SubmissionConfirmed {

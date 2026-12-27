@@ -384,8 +384,11 @@ func TestTransmissionClosedProbeSkipsStaleReceipt(t *testing.T) {
 		t.Fatal("lost receipt on cancellation", err)
 	}
 	f.now = f.now.Add(time.Minute)
-	if err := f.st.RecordRecoveryProbe(f.ctx, before, f.now.Unix(), true); !errors.Is(err, store.ErrVersionConflict) {
+	if err := f.st.RecordClosedProbe(f.ctx, before, f.now.Unix(), true); !errors.Is(err, store.ErrVersionConflict) {
 		t.Fatal("accepted a receipt from before cancellation", err)
+	}
+	if err := f.st.RecordWithdrawalProbe(f.ctx, before, f.now.Unix()); !errors.Is(err, store.ErrVersionConflict) {
+		t.Fatal("charged a withdrawal using a receipt from before cancellation", err)
 	}
 	requests := d.requestCount()
 	var report RecoveryReport
@@ -515,5 +518,60 @@ func TestTransmissionSelectionRespectsNewEvidence(t *testing.T) {
 				t.Fatalf("overrode manual selection: adds=%d starts=%d sets=%d selected=%v", d.adds, d.starts, d.sets, d.selected())
 			}
 		})
+	}
+}
+
+func TestShortEpisodesShareWithdrawalBudget(t *testing.T) {
+	f, d, ids := selectionFixture(t, 12, 13)
+	packStep(t, f, ids, 0)
+	d.mu.Lock()
+	for _, i := range []int{1, 2} {
+		d.files[i].Completed = d.files[i].Size
+	}
+	d.mu.Unlock()
+	f.verifier.verification.Duration = time.Minute
+	for _, i := range []int{1, 0} {
+		if j := packStep(t, f, ids, i); j.State != registry.JobVerifying {
+			t.Fatal(j.ID, j.State)
+		}
+	}
+	d.refuse("torrent-set", http.StatusConflict, 2)
+	for _, i := range []int{1, 0} {
+		if j := packStep(t, f, ids, i); j.State != registry.JobWaiting || strValue(j.ResumeState) != "searching" {
+			t.Fatal(j.ID, j.State)
+		}
+	}
+
+	r, _ := ForService(f.reopen(t))
+	for range 12 {
+		f.now = f.now.Add(time.Minute)
+		if rep, err := r.RunDue(f.ctx, 1); err != nil || len(rep.Errors) != 0 {
+			t.Fatal(rep.Errors, err)
+		}
+	}
+	d.mu.Lock()
+	d.visible = false
+	d.mu.Unlock()
+	before := d.requestCount()
+	for _, i := range []int{1, 0} {
+		j, err := f.st.GetJob(f.ctx, ids[i])
+		if err != nil || j.State != registry.JobFailed || strValue(j.ErrorClass) != "receipt_required" {
+			t.Fatalf("job %d: %s (%s): %v", ids[i], j.State, strValue(j.ErrorClass), err)
+		}
+		r := f.runner(t)
+		a, err := r.latestAttempt(f.ctx, j.ID)
+		if err != nil || a.Rechecks != 2 || !errors.Is(r.CheckRetry(f.ctx, j), store.ErrExists) {
+			t.Fatal("unresolved withdrawal lost its reservation or budget", a.Rechecks, err)
+		}
+		if err := f.st.ResolveSubmission(f.ctx, a.ID, j.Version, "ended"); err != nil {
+			t.Fatal(err)
+		}
+		f.now = f.now.Add(time.Hour)
+		d.expectIdle(t, f)
+	}
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	if d.requests != before || d.adds != 1 || d.sets != 3 {
+		t.Fatalf("extra requests after review: adds=%d sets=%d", d.adds, d.sets)
 	}
 }

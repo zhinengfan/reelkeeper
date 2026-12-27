@@ -541,7 +541,7 @@ func (t *transfer) withdraw(ctx context.Context) error {
 		return err
 	}
 	if pending.ID != 0 && (pending.Rechecks > 0 || t.commandPending() || errors.Is(err, commandRejected) || errors.Is(err, unconfirmed)) {
-		if err := r.cfg.Store.RecordRecoveryProbe(context.WithoutCancel(ctx), pending, r.now().Unix(), false); err != nil {
+		if err := r.cfg.Store.RecordWithdrawalProbe(context.WithoutCancel(ctx), pending, r.now().Unix()); err != nil {
 			return err
 		}
 		return ErrSelectionPending

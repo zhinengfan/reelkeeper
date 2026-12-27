@@ -381,7 +381,7 @@ WHERE id = ? AND version = ?`,
 			}
 		}
 		if next == registry.JobCanceled || next == registry.JobFailed || opts.RejectedAttempt != 0 {
-			if err := markSelectionPending(ctx, tx, current); err != nil {
+			if err := markSelectionPending(ctx, tx, current, opts.RejectedAttempt); err != nil {
 				return err
 			}
 		}

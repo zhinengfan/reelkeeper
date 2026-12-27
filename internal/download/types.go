@@ -71,7 +71,8 @@ type Store interface {
 	AppendEvent(context.Context, string, any) error
 	AppendDownloadPlan(context.Context, string, any) error
 	AppendDownloadSearch(context.Context, string, any, any) error
-	RecordRecoveryProbe(context.Context, registry.DownloadAttempt, int64, bool) error
+	RecordClosedProbe(context.Context, registry.DownloadAttempt, int64, bool) error
+	RecordWithdrawalProbe(context.Context, registry.DownloadAttempt, int64) error
 	UnresolvedSubmissions(context.Context, bool) ([]int64, error)
 	ListAttempts(context.Context, int64) ([]registry.DownloadAttempt, error)
 	ListManagedTorrentSubmissions(context.Context, string, string, string) ([]store.TorrentSubmission, error)

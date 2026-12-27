@@ -313,14 +313,14 @@ func (t *transfer) confirmAdd(ctx context.Context, state ExternalState, rejected
 		return err
 	}
 	// Settle the late add before counting the first failed withdrawal.
-	if err := s.RecordRecoveryProbe(ctx, a, now, true); err != nil || !rejected {
+	if err := s.RecordClosedProbe(ctx, a, now, true); err != nil || !rejected {
 		return err
 	}
 	a, err = s.GetAttempt(ctx, id)
 	if err != nil {
 		return err
 	}
-	return s.RecordRecoveryProbe(ctx, a, now, false)
+	return s.RecordWithdrawalProbe(ctx, a, now)
 }
 
 // A second cancellation must not give the same pack a fresh retry budget.
@@ -423,7 +423,7 @@ func (r *Runner) reconcileAttempt(ctx context.Context, job registry.DownloadJob,
 	// A matching receipt lets file selection recovery proceed, even if
 	// the original stopped add hasn't downloaded anything yet.
 	reconciled := owned && (state.Complete || current.FailureClass != nil && *current.FailureClass == "selection_pending")
-	if err := r.cfg.Store.RecordRecoveryProbe(ctx, current, now.Unix(), reconciled); err != nil {
+	if err := r.cfg.Store.RecordClosedProbe(ctx, current, now.Unix(), reconciled); err != nil {
 		report.Errors = append(report.Errors, err.Error())
 	} else if reconciled {
 		report.Reconciled++

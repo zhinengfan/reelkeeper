@@ -44,7 +44,7 @@ func TestSharedAddLastCancellation(t *testing.T) {
 			if err != nil || after.SubmissionState != registry.SubmissionConfirmed || after.FailureClass != nil || strValue(after.Tags) != *before.Tags {
 				t.Errorf("original receipt=%s hold=%s err=%v", after.SubmissionState, strValue(after.FailureClass), err)
 			}
-			if err := f.st.RecordRecoveryProbe(f.ctx, before, f.now.Unix(), false); !errors.Is(err, store.ErrVersionConflict) {
+			if err := f.st.RecordClosedProbe(f.ctx, before, f.now.Unix(), false); !errors.Is(err, store.ErrVersionConflict) {
 				t.Fatal("accepted stale add probe", err)
 			}
 			if _, err := f.reopen(t).Cancel(f.ctx, peer.ID, peer.Version); err != nil {
