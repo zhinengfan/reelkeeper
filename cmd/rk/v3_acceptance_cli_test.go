@@ -2,14 +2,17 @@ package main
 
 import (
 	"database/sql"
+	"errors"
 	"fmt"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/download"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
 func TestV3AcceptanceResolveFollow(t *testing.T) {
@@ -228,4 +231,106 @@ func TestV3AcceptanceManualFirstDuringSyncOutage(t *testing.T) {
 		t.Fatal("untrusted follow episode joined the search", err)
 	}
 	f.a.checkStart(t, release, 2)
+}
+
+func TestV3AcceptanceEndCompletedTorrent(t *testing.T) {
+	rel := v3Torrent("1080p", 1, 2, 3)
+	f := newV3Run(t, false, rel)
+	f.rules(t, v3Rules("bt", "1080p"))
+	f.open(t, "a")
+	f.follow(t, 2)
+	f.plan(t, 2)
+	running := f.until(t, map[int]registry.JobState{2: registry.JobDownloading})[2]
+	a, _ := f.attempt(t, running)
+	resolve := func(version int64, outcome string) error {
+		return f.downloadCLI(t, "resolve", "--attempt", fmt.Sprint(a.ID), "--if-version", fmt.Sprint(version), "--outcome", outcome)
+	}
+	if resolve(running.Version, "ended") == nil {
+		t.Fatal("released a running torrent")
+	}
+	f.a.finish(t, rel, 1)
+	j := f.until(t, map[int]registry.JobState{2: registry.JobCompleted})[2]
+	before, ledger := f.attempt(t, j)
+	f.a.mu.Lock()
+	f.a.transfers[rel.hash].state = ""
+	f.a.mu.Unlock()
+	if resolve(running.Version, "ended") == nil || resolve(j.Version, "not_sent") == nil ||
+		!errors.Is(f.stack.store.CheckTorrentInstance(f.ctx, "b", rel.hash), store.ErrExists) {
+		t.Fatal("completed file or missing torrent was treated as permission to switch devices")
+	}
+	if err := resolve(j.Version, "ended"); err != nil {
+		t.Fatal(err)
+	}
+	if resolve(j.Version, "ended") == nil {
+		t.Fatal("released the same receipt twice")
+	}
+	if _, err := f.stack.store.ConfirmDownloadSubmission(f.ctx, a.ID, registry.TorrentOwnershipManaged, a.ExternalState, a.SavePath, a.Category, time.Now().Unix()); !errors.Is(err, store.ErrInvalidTransition) {
+		t.Fatalf("late confirmation for completed torrent: %v", err)
+	}
+	f.open(t, "b")
+	f.sync(t)
+	f.episode(t, 3, strPtr("20240101"))
+	f.plan(t, 3)
+	jobs := f.until(t, map[int]registry.JobState{2: registry.JobCompleted, 3: registry.JobDownloading})
+	f.b.checkStart(t, rel, 2)
+	after, got := f.attempt(t, jobs[2])
+	if derefString(after.FailureClass) != "operator_ended" || after.SubmissionState != registry.SubmissionConfirmed {
+		t.Fatal("missing operator decision or original receipt")
+	}
+	before.FailureClass, before.UpdatedAt = after.FailureClass, after.UpdatedAt
+	if !reflect.DeepEqual(before, after) || !reflect.DeepEqual(ledger, got) || !reflect.DeepEqual(j, jobs[2]) {
+		t.Fatal("ending a torrent changed a completed job, receipt or registration")
+	}
+	if f.a.counts()["torrents/add"] != 1 || f.b.counts()["torrents/add"] != 1 {
+		t.Fatal("unexpected external submissions")
+	}
+	f.library(t, map[string]string{"Harbor Lights S02E02.1080p.mp4": rel.contents[1]}, 1)
+	check, err := store.InspectUpgrade(f.ctx, filepath.Join(f.dir, "registry.db"), f.media)
+	if err != nil || check.SharedHashes != 0 {
+		t.Fatalf("released hash counted as conflicting by preflight: %d, %v", check.SharedHashes, err)
+	}
+}
+
+func TestV3AcceptanceEndTorrentNeedsIdlePack(t *testing.T) {
+	rel := v3Torrent("1080p", 2, 3)
+	f := newV3Run(t, false, rel)
+	f.open(t, "a")
+	f.follow(t, 2, 3)
+	f.plan(t, 2, 3)
+	first := f.until(t, map[int]registry.JobState{2: registry.JobDownloading, 3: registry.JobDownloading})[2]
+	f.a.finish(t, rel, 0, 1)
+	for range 8 {
+		var err error
+		first, _, err = f.stack.downloadRunner.(*download.Runner).AdvanceJob(f.ctx, first.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if first.State == registry.JobCompleted {
+			break
+		}
+	}
+	if first.State != registry.JobCompleted {
+		t.Fatal(first.State)
+	}
+	a, _ := f.attempt(t, first)
+	end := func(j registry.DownloadJob, a registry.DownloadAttempt) error {
+		return f.stack.store.ResolveSubmission(f.ctx, a.ID, j.Version, "ended")
+	}
+	if err := end(first, a); !errors.Is(err, store.ErrInvalidTransition) {
+		t.Fatalf("release while sibling still in progress: %v", err)
+	}
+	jobs := f.until(t, map[int]registry.JobState{2: registry.JobCompleted, 3: registry.JobCompleted})
+	if err := end(first, a); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.stack.store.CheckTorrentInstance(f.ctx, "b", rel.hash); !errors.Is(err, store.ErrExists) {
+		t.Fatal("one decision released another episode")
+	}
+	other, _ := f.attempt(t, jobs[3])
+	if err := end(jobs[3], other); err != nil {
+		t.Fatal(err)
+	}
+	if err := f.stack.store.CheckTorrentInstance(f.ctx, "b", rel.hash); err != nil {
+		t.Fatal(err)
+	}
 }

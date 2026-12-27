@@ -23,8 +23,17 @@ const unsettledAttempt = `a.submission_state IN ('submitted','unknown')
  OR a.failure_class IN ('selection_pending','action_open')
  OR EXISTS (SELECT 1 FROM library_ingest i WHERE i.attempt_id=a.id AND i.state IN ('prepared','published','rolling_back'))`
 
-const holdsTorrent = `((a.submission_state!='failed' AND ` + activeJob + ` AND a.generation=j.attempt_no)
- OR a.submission_state='confirmed' OR ` + unsettledAttempt + `)`
+const attachedTorrent = `a.submission_state!='failed' AND a.failure_class IS NOT 'operator_ended'`
+
+const openTorrentWork = `((` + attachedTorrent + ` AND ` + activeJob + ` AND a.generation=j.attempt_no)
+ OR ` + unsettledAttempt + `)`
+
+const holdsTorrent = `(` + openTorrentWork + ` OR
+ (a.submission_state='confirmed' AND a.failure_class IS NOT 'operator_ended'))`
+
+func closedSubmission(a registry.DownloadAttempt) bool {
+	return a.SubmissionState == registry.SubmissionFailed || a.FailureClass != nil && *a.FailureClass == "operator_ended"
+}
 
 func (s *Store) CheckTorrentInstance(ctx context.Context, instance, hash string) error {
 	return checkTorrentInstance(ctx, s.db, instance, hash)
@@ -96,7 +105,16 @@ func (s *Store) ResolveSubmission(ctx context.Context, id, jobVersion int64, out
 		if j.Version != jobVersion {
 			return ErrVersionConflict
 		}
-		if j.State != registry.JobCanceled && j.State != registry.JobFailed {
+		state := registry.SubmissionFailed
+		if j.State == registry.JobCompleted {
+			if outcome != "ended" {
+				return ErrInvalidTransition
+			}
+			if err := requireCompletedTorrent(ctx, tx, j, a); err != nil {
+				return err
+			}
+			state = registry.SubmissionConfirmed
+		} else if j.State != registry.JobCanceled && j.State != registry.JobFailed {
 			return ErrInvalidTransition
 		}
 		var ingestOpen bool
@@ -124,8 +142,8 @@ WHERE attempt_id=? AND state IN ('submitted','unknown')`, a.ID); err != nil {
 				return err
 			}
 		}
-		_, err = tx.ExecContext(ctx, `UPDATE download_attempt SET submission_state='failed',
- failure_class=?, updated_at=unixepoch() WHERE id=?`, "operator_"+outcome, id)
+		_, err = tx.ExecContext(ctx, `UPDATE download_attempt SET submission_state=?,
+ failure_class=?, updated_at=unixepoch() WHERE id=?`, state, "operator_"+outcome, id)
 		if err != nil {
 			return err
 		}
@@ -134,6 +152,28 @@ WHERE attempt_id=? AND state IN ('submitted','unknown')`, a.ID); err != nil {
 		})
 		return err
 	})
+}
+
+func requireCompletedTorrent(ctx context.Context, tx *sql.Tx, j registry.DownloadJob, a registry.DownloadAttempt) error {
+	if a.DownloaderKind != "bt" || a.DownloaderInstanceID == "" || a.ExternalID == nil || *a.ExternalID == "" ||
+		a.Generation != j.AttemptNo || a.SubmissionState != registry.SubmissionConfirmed || a.FailureClass != nil {
+		return ErrInvalidTransition
+	}
+	var ready bool
+	err := tx.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM download_torrent WHERE downloader_kind='bt' AND downloader_instance_id=? AND infohash=?
+ AND ownership='managed' AND selection_state IN ('','running','stopped'))
+ AND EXISTS(SELECT 1 FROM library_ingest WHERE attempt_id=? AND state='committed' AND tmdb_id=? AND season=? AND episode=?)
+ AND NOT EXISTS(SELECT 1 FROM download_attempt a JOIN download_job j ON j.id=a.job_id
+ WHERE a.downloader_kind='bt' AND a.external_id=? AND `+openTorrentWork+`)`,
+		a.DownloaderInstanceID, a.ExternalID, a.ID, j.TMDBID, j.Season, j.Episode, a.ExternalID).Scan(&ready)
+	if err != nil {
+		return err
+	}
+	if !ready {
+		return ErrInvalidTransition
+	}
+	return nil
 }
 
 func (s *Store) RecordClosedProbe(ctx context.Context, a registry.DownloadAttempt, at int64, complete bool) error {

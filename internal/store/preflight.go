@@ -107,9 +107,12 @@ func inspectUpgrade(ctx context.Context, db *sql.DB, mediaRoot string) (Prefligh
  (SELECT count(*) FROM library_ingest WHERE state IN ('prepared','published','rolling_back')),
  (SELECT count(*) FROM download_attempt WHERE submission_state IN ('submitted','unknown') OR failure_class='action_open'),
  (SELECT count(*) FROM (SELECT lower(infohash) FROM (
- SELECT infohash,downloader_instance_id FROM download_torrent WHERE downloader_kind='bt'
- UNION ALL SELECT external_id,downloader_instance_id FROM download_attempt
- WHERE downloader_kind='bt' AND external_id!='' AND submission_state!='failed')
+ SELECT t.infohash,t.downloader_instance_id FROM download_torrent t WHERE t.downloader_kind='bt'
+ AND (t.ownership='external' OR NOT EXISTS (SELECT 1 FROM download_attempt a
+ WHERE a.downloader_kind='bt' AND a.downloader_instance_id=t.downloader_instance_id AND a.external_id=t.infohash
+ AND a.failure_class IN ('operator_ended','operator_not_sent')))
+ UNION ALL SELECT a.external_id,a.downloader_instance_id FROM download_attempt a LEFT JOIN download_job j ON j.id=a.job_id
+ WHERE a.downloader_kind='bt' AND a.external_id!='' AND (j.id IS NULL OR `+holdsTorrent+`))
  GROUP BY lower(infohash) HAVING count(DISTINCT downloader_instance_id)>1))`).Scan(
 		&out.Titles, &out.Jobs, &out.Artifacts, &out.Attempts, &out.Bindings,
 		&out.Unbound, &out.PendingSelections, &out.OpenIngests, &out.Unknown, &out.SharedHashes); err != nil {

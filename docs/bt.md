@@ -214,6 +214,8 @@ rk download list --tmdb 123 --json
 
 只有管理员掌握独立证据时才可使用 `rk download resolve --attempt 9 --if-version 3 --outcome not_sent`，替换为实际尝试编号和任务版本。`not_sent` 表示确认从未发出，`ended` 表示确认外部动作已经结束。这会释放对应占位，不会停止外部任务或删除文件。证据不足时保持等待。
 
+已入库的 BT 合集即使在原机上查不到，也仍绑定原机。确认原机任务已结束并移除后，按每集当前的尝试编号和版本分别执行 `rk download resolve --attempt 9 --if-version 3 --outcome ended`。同一包中仍有任务在跑、回执待核对或文件待登记时，请先处理这些任务。解除最后一条绑定后，新集才可在另一台下载器使用同一个包。已完成任务的回执、正片和登记都会保留。
+
 处理跟随收藏的任务时，单独运行 `rk download run --once`、`rk download reconcile` 或 `rk download retry` 会向飞牛重新核对收藏。无法确认账号或清单时，跟随任务暂停派发，独立的手动任务仍可继续。查询、取消和核对回执无需刷新收藏。
 
 如果下载器明确未接单，或验片工具无法读出结果，ReelKeeper 会逐次延长等待时间。连续失败达到 `max_attempts` 后，任务分别显示 `submission_review` 或 `verification_review`，重启也不会自动再试。用 `rk download show --job-id 42` 查看原因和次数。修好下载器、验片工具或文件读取权限后，用 `rk download retry --job-id 42` 恢复原步骤。验片会复查保留的暂存件，无需再次下载。回执不明的请求仍要先向原设备核对。

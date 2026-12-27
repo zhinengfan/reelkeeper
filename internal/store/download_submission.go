@@ -401,7 +401,8 @@ JOIN download_torrent AS t
  AND t.downloader_instance_id = a.downloader_instance_id
  AND t.infohash = a.external_id
 WHERE t.downloader_kind = ? AND t.downloader_instance_id = ? AND t.infohash = ?
-  AND t.ownership = ? AND a.submission_state = ? AND a.submitted_at IS NOT NULL`,
+  AND t.ownership = ? AND a.submission_state = ? AND a.submitted_at IS NOT NULL
+  AND a.failure_class IS NOT 'operator_ended'`,
 		kind, instanceID, infohash, registry.TorrentOwnershipManaged, registry.SubmissionConfirmed)
 	if err != nil {
 		return nil, err
@@ -427,7 +428,7 @@ func (s *Store) ConfirmDownloadSubmission(ctx context.Context, attemptID int64, 
 		if err != nil {
 			return err
 		}
-		if attempt.SubmissionState == registry.SubmissionFailed {
+		if closedSubmission(attempt) {
 			return ErrInvalidTransition
 		}
 		if attempt.ExternalID == nil {
@@ -503,7 +504,7 @@ func (s *Store) UpdateDownloadObservation(ctx context.Context, attemptID int64, 
 		if err != nil {
 			return err
 		}
-		if attempt.SubmissionState == registry.SubmissionFailed {
+		if closedSubmission(attempt) {
 			return ErrInvalidTransition
 		}
 		attempt.ExternalState, attempt.SavePath, attempt.Category = externalState, savePath, category

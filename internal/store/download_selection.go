@@ -60,7 +60,7 @@ func (s *Store) TorrentBindings(ctx context.Context, t registry.DownloadTorrent)
  FROM download_attempt a
  JOIN download_job j ON j.id=a.job_id
  JOIN download_attempt_episode e ON e.attempt_id=a.id AND e.season=j.season AND e.episode=j.episode
- WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND a.external_id=? AND a.submission_state!='failed'
+ WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND a.external_id=? AND `+attachedTorrent+`
  ORDER BY a.id`, t.DownloaderKind, t.DownloaderInstanceID, t.Infohash)
 	if err != nil {
 		return nil, err
@@ -151,7 +151,7 @@ func requireFreeBinding(ctx context.Context, tx *sql.Tx, job registry.DownloadJo
 	err := tx.QueryRowContext(ctx, `SELECT j.id FROM download_attempt a JOIN download_job j ON j.id=a.job_id
  JOIN download_attempt_episode e ON e.attempt_id=a.id
  WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND a.external_id=?
- AND a.submission_state!='failed'
+ AND `+attachedTorrent+`
  AND (j.tmdb_id!=? OR e.season!=? OR (e.source_rel_path=? AND
  (e.episode!=? OR (j.state NOT IN ('canceled','failed','completed') AND j.attempt_no=a.generation AND e.state!='rejected'
  AND NOT EXISTS (SELECT 1 FROM library_ingest i WHERE j.id=? AND e.state IN ('verified','published')
