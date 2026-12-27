@@ -58,7 +58,7 @@ func newScanTriggerCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "trigger",
 		Short: "Trigger an FNTV library scan",
-		Long:  "Rescan libraries to pick up missed changes and remove stale entries. FNTV detects new local files automatically.\nSet FNTV_TOKEN, FNTV_AUTHX_SALT and FNTV_AUTHX_API_KEY in the environment.",
+		Long:  "Rescan libraries to pick up missed changes and remove stale entries. FNTV detects new local files automatically.\nUse the panel or set FNTV_TOKEN, FNTV_AUTHX_SALT and FNTV_AUTHX_API_KEY in the environment.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			global := globalFlags(cmd)
 			opts.sourcesPath = resolveSourcesPath(global, "")
@@ -69,7 +69,7 @@ func newScanTriggerCmd() *cobra.Command {
 	cmd.Flags().StringVar(&opts.library, "library", "",
 		"Scan only this library GUID from mdb/list (default all)")
 	cmd.Flags().StringVar(&opts.base, "base", "",
-		"FNTV API base URL. Defaults to fntv.base, then FNTV_BASE, then "+fntv.DefaultBase)
+		"FNTV API base URL. Defaults to FNTV_BASE, then fntv.base, then "+fntv.DefaultBase)
 	cmd.Flags().DurationVar(&opts.timeout, "timeout", 20*time.Second,
 		"Timeout per FNTV API request")
 	return cmd
@@ -168,12 +168,8 @@ func runScanTrigger(ctx context.Context, opts *scanTriggerOptions, out, errOut i
 	return nil
 }
 
-// resolveScanBase picks the API base and reports whether sources.yaml carries
-// a token that this command deliberately ignores (it only reads FNTV_TOKEN).
-// A broken sources.yaml is a warning, not a failure: --base or FNTV_BASE may
-// be enough, and the default keeps the command usable on the NAS.
 func resolveScanBase(opts *scanTriggerOptions) (base, warning string) {
-	base = strings.TrimSpace(opts.base)
+	base = fntvBase(opts.base, nil)
 	if base == "" && strings.TrimSpace(opts.sourcesPath) != "" {
 		sources, err := config.LoadSources(opts.sourcesPath)
 		if err != nil {
@@ -181,11 +177,8 @@ func resolveScanBase(opts *scanTriggerOptions) (base, warning string) {
 				warning = fmt.Sprintf("sources.yaml unavailable. Using the environment or default URL: %v", err)
 			}
 		} else {
-			base = strings.TrimSpace(sources.FNTv.Base)
+			base = fntvBase("", sources)
 		}
-	}
-	if base == "" {
-		base = fntv.BaseFromEnv()
 	}
 	if base == "" {
 		base = fntv.DefaultBase

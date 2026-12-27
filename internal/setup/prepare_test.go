@@ -17,7 +17,7 @@ import (
 
 func emptyConfig(t *testing.T) *rules.Snapshot {
 	t.Helper()
-	for _, name := range []string{"TMDB_API_KEY", fntv.TokenEnv, fntv.AuthXSaltEnv, fntv.AuthXAPIKeyEnv} {
+	for _, name := range []string{"TMDB_API_KEY", fntv.BaseEnv, fntv.TokenEnv, fntv.AuthXSaltEnv, fntv.AuthXAPIKeyEnv} {
 		t.Setenv(name, "")
 	}
 	s, err := rules.ReadSnapshot(t.TempDir())
@@ -251,5 +251,54 @@ func TestIncompleteSetupRequiresValidCorrection(t *testing.T) {
 	base.Files[rules.SourcesFile] = []byte("cms: [")
 	if _, err := Prepare(base, Draft{}, nil); err == nil {
 		t.Fatal("malformed document accepted")
+	}
+}
+
+func TestDeploymentLibraryPreservesPrivateServer(t *testing.T) {
+	prior := emptyConfig(t)
+	original := Library{Base: "https://home.invalid", Token: "first-session", Sync: true}
+	first, err := Prepare(prior, Draft{Library: &original}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	saved := commitSetup(t, prior, first)
+	t.Setenv(fntv.BaseEnv, "https://active.invalid/")
+	t.Setenv(fntv.TokenEnv, "test-env")
+	view, err := ReadView(saved)
+	if err != nil || view.Draft.Library == nil || view.Draft.Library.Base != fntv.BaseFromEnv() || len(view.Configured) > 0 {
+		t.Fatalf("active view %+v error %v", view, err)
+	}
+	for _, lib := range []Library{
+		{Base: original.Base}, {Base: fntv.BaseFromEnv(), Key: Key{Revoke: true}}, {Base: fntv.BaseFromEnv(), Salt: "replacement"},
+	} {
+		if _, err := Prepare(saved, Draft{Library: &lib}, nil); !errors.Is(err, ErrManaged) {
+			t.Errorf("expected managed address: %v", err)
+		}
+	}
+	draft := Draft{Library: view.Draft.Library, MediaRoot: "/data/media"}
+	plan, err := Prepare(saved, draft, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	next := commitSetup(t, saved, plan)
+	if bytes.Contains(next.Files[rules.SourcesFile], []byte("active.invalid")) {
+		t.Fatal("overwrote private server")
+	}
+	t.Setenv(fntv.BaseEnv, "")
+	t.Setenv(fntv.TokenEnv, "")
+	view, err = ReadView(next)
+	if err != nil || view.Draft.Library == nil || view.Draft.Library.Base != original.Base || len(view.Configured) != 1 || view.Configured[0] != "library.token" {
+		t.Fatalf("private settings lost %+v %v", view, err)
+	}
+}
+
+func TestDeploymentLibraryCanEnableSyncOnFirstInstall(t *testing.T) {
+	first := emptyConfig(t)
+	t.Setenv(fntv.BaseEnv, "https://library.invalid/")
+	t.Setenv(fntv.TokenEnv, "test-env")
+	lib := &Library{Base: "https://library.invalid", Sync: true}
+	p, err := Prepare(first, Draft{Library: lib}, nil)
+	if err != nil || !p.Sources.SyncUserStateEnabled() || p.Sources.FNTv.Base != "" || p.Sources.FNTv.Credential != "" {
+		t.Fatalf("cannot use injected credentials: %v", err)
 	}
 }

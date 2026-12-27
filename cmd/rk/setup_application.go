@@ -13,7 +13,6 @@ import (
 	"gopkg.in/yaml.v3"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
-	"github.com/zhinengfan/reelkeeper/internal/fntv"
 	"github.com/zhinengfan/reelkeeper/internal/health"
 	"github.com/zhinengfan/reelkeeper/internal/panel"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
@@ -146,9 +145,6 @@ func (a *setupApplication) prepare(base *rules.Snapshot, d setup.Draft) (*setup.
 			return nil, setup.ErrLegacy
 		}
 		migrated = &catalog
-	}
-	if d.Library != nil && !d.Library.Revoke && fntv.BaseFromEnv() != "" && d.Library.Base != fntv.BaseFromEnv() {
-		return nil, setup.ErrManaged
 	}
 	plan, err := setup.Prepare(base, d, migrated)
 	if err != nil {

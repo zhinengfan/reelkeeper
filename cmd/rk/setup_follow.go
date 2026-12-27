@@ -10,7 +10,6 @@ import (
 	"path/filepath"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
-	"github.com/zhinengfan/reelkeeper/internal/fntv"
 	"github.com/zhinengfan/reelkeeper/internal/lifecycle"
 	"github.com/zhinengfan/reelkeeper/internal/panel"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
@@ -30,10 +29,7 @@ type followView struct {
 }
 
 func readAccount(ctx context.Context, p *setup.Plan) (registry.FavoriteSnapshot, error) {
-	base := fntv.BaseFromEnv()
-	if base == "" {
-		base = p.Sources.FNTv.Base
-	}
+	base := fntvBase("", p.Sources)
 	if base == "" || !p.Sources.SyncUserStateEnabled() {
 		return registry.FavoriteSnapshot{}, store.ErrFavoriteIdentity
 	}

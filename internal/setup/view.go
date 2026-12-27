@@ -61,13 +61,14 @@ func ReadView(base *rules.Snapshot) (View, error) {
 		}
 	}
 	field("metadata", "api_key", "tmdb", doc.TMDBCredential, "TMDB_API_KEY")
+	if pinned := fntv.BaseFromEnv(); pinned != "" {
+		doc.FNTv.Base = pinned
+		v.Managed = append(v.Managed, "library.base")
+	}
 	field("library", "token", doc.FNTv.Scope(), doc.FNTv.Credential, fntv.TokenEnv)
 	field("library", "salt", doc.FNTv.Scope(), doc.FNTv.Credential, fntv.AuthXSaltEnv)
 	field("library", "api_key", doc.FNTv.Scope(), doc.FNTv.Credential, fntv.AuthXAPIKeyEnv)
-	if fntv.BaseFromEnv() != "" {
-		v.Managed = append(v.Managed, "library.base")
-	}
-	if doc.FNTv.Base != "" || doc.FNTv.Credential != "" || LibraryManaged() || fntv.BaseFromEnv() != "" {
+	if doc.FNTv.Base != "" || doc.FNTv.Credential != "" || LibraryManaged() {
 		d.Library = &Library{Base: publicURL(doc.FNTv.Base), Sync: doc.SyncUserStateEnabled()}
 		if doc.FNTv.ScanOnIngest {
 			d.Library.ScanLibrary = &doc.FNTv.TVLibraryGUID

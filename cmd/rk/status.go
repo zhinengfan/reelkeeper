@@ -325,17 +325,7 @@ FROM artifact`).Scan(&a.Total, &a.STRM, &a.MP4, &w.Titles, &w.Episodes); err != 
 		report.Warnings = append(report.Warnings, fmt.Sprintf("invalid serve_url (source: %s), %s", report.ServeURL.Source, report.ServeURL.Reason))
 	}
 
-	// Precedence mirrors the other ops commands: sources.yaml first, then the
-	// environment. There is deliberately no localhost fallback here: probing a
-	// guessed address would waste the timeout on a deployment that does not
-	// run 飞牛 next to rk.
-	base := ""
-	if sources != nil {
-		base = strings.TrimSpace(sources.FNTv.Base)
-	}
-	if base == "" {
-		base = fntv.BaseFromEnv()
-	}
+	base := fntvBase("", sources)
 	settings, credErr := fntvSettings(filepath.Dir(opts.dbPath), sources, base)
 	if credErr != nil {
 		report.Warnings = append(report.Warnings, credErr.Error())

@@ -13,6 +13,7 @@ import (
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/fntv"
+	"github.com/zhinengfan/reelkeeper/internal/setup"
 )
 
 func TestCredentialsSharedBySyncScanAndDiscovery(t *testing.T) {
@@ -63,5 +64,65 @@ func TestCredentialsSharedBySyncScanAndDiscovery(t *testing.T) {
 	cfg, err := scanSettings(path, origin.URL)
 	if err != nil || cfg.Token != "injected" {
 		t.Fatal("deployment did not override panel")
+	}
+}
+
+func TestDeploymentAddressWinsAcrossLibraryChecks(t *testing.T) {
+	var oldCalls, scans, checks atomic.Int32
+	old := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		oldCalls.Add(1)
+		w.WriteHeader(http.StatusForbidden)
+	}))
+	defer old.Close()
+	active := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/health":
+			fmt.Fprint(w, `{"code":0,"data":true}`)
+		case "/v/api/v1/mdb/list":
+			if r.Header.Get("Authorization") == "test-deployment" {
+				checks.Add(1)
+			}
+			fmt.Fprint(w, `{"code":0,"data":[]}`)
+		case "/v/api/v1/mdb/scan/series":
+			if r.Header.Get("Authorization") == "test-deployment" {
+				scans.Add(1)
+			}
+			fmt.Fprint(w, `{"code":0,"data":true}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer active.Close()
+	setTestAuthX(t)
+	t.Setenv(fntv.BaseEnv, active.URL)
+	t.Setenv(fntv.TokenEnv, "test-deployment")
+	path := scanTestSources(t, "fntv:\n  base: "+old.URL+"\n  scan_on_ingest: true\n  tv_library_guid: series\n")
+	dir := filepath.Dir(path)
+	g := &globalOptions{config: dir}
+	ctx := context.Background()
+	doc := sourceDocument(path)
+	if doc == nil {
+		t.Fatal("missing sources")
+	}
+	base, _, err := resolveLibraryBase("", fntv.TokenFromEnv(), g)
+	if err != nil || base != active.URL {
+		t.Errorf("library sync base %s: %v", base, err)
+	}
+	if _, err := triggerQueueScan(ctx, g, "series"); err != nil {
+		t.Error(err)
+	}
+	if err := scanAfterSave(dir, doc).Notify(ctx, ""); err != nil {
+		t.Error(err)
+	}
+	probes := connectionChecks(ctx, &setup.Plan{Sources: doc, Vault: config.Credentials{DataDir: dir}}, setup.Draft{})
+	if len(probes) != 1 || probes[0].State != "ok" {
+		t.Errorf("setup: %+v", probes)
+	}
+	report, err := collectStatus(ctx, statusOptions{dbPath: newStatusTestFixture(t).dbPath, sourcesPath: path})
+	if err != nil || report.FNTV.Base != active.URL || !report.FNTV.Reachable {
+		t.Errorf("status: %+v %v", report.FNTV, err)
+	}
+	if oldCalls.Load() != 0 || scans.Load() != 2 || checks.Load() != 1 {
+		t.Fatalf("unexpected requests old=%d scans=%d checks=%d", oldCalls.Load(), scans.Load(), checks.Load())
 	}
 }

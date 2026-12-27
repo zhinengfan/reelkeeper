@@ -180,12 +180,24 @@ func (p *Plan) library(s *document, prior config.FNTVConfig, lib Library) error 
 	if err != nil && !(lib.Base == "" && lib.Revoke) {
 		return ErrInvalid
 	}
+	pinned := fntv.BaseFromEnv()
+	if pinned != "" {
+		target, err := config.Endpoint(pinned)
+		if err != nil || !lib.Revoke && base != target {
+			return ErrManaged
+		}
+		previous, _ := config.Endpoint(prior.Base)
+		if prior.Base != "" && previous != target && (lib.Revoke || lib.Token != "" || lib.Salt != "" || lib.APIKey != "") {
+			return ErrManaged
+		}
+	}
 	if lib.Revoke {
 		base = prior.Base
 		lib.Sync = false
 	}
 	ref := prior.Credential
-	if strings.TrimRight(prior.Base, "/") != base {
+	changedBase := pinned == "" && strings.TrimRight(prior.Base, "/") != base
+	if changedBase {
 		if LibraryManaged() {
 			return ErrManaged
 		}
@@ -195,7 +207,9 @@ func (p *Plan) library(s *document, prior config.FNTVConfig, lib Library) error 
 		ref = ""
 		s.remove(row, "credential_ref")
 	}
-	s.set(row, "base", base)
+	if pinned == "" {
+		s.set(row, "base", base)
+	}
 	s.set(row, "sync_user_state", lib.Sync)
 	switch {
 	case lib.Revoke:
@@ -211,7 +225,7 @@ func (p *Plan) library(s *document, prior config.FNTVConfig, lib Library) error 
 		} else {
 			s.remove(row, "scan_on_ingest")
 		}
-	case strings.TrimRight(prior.Base, "/") != base:
+	case changedBase:
 		s.remove(row, "scan_on_ingest")
 	}
 	return p.bind(s, row, "credential_ref", (config.FNTVConfig{Base: base}).Scope(), ref, lib.Revoke,

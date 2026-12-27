@@ -193,8 +193,8 @@ func connectionChecks(ctx context.Context, p *setup.Plan, draft setup.Draft) []s
 		result := checkIndex(ctx, i, p.Vault, timeout)
 		checks = append(checks, checkResult("indexer", i.ID, "search_failed", result.OK))
 	}
-	if lib := p.Sources.FNTv; lib.Base != "" {
-		cfg, err := fntvWithCredentials(p.Vault, p.Sources, lib.Base)
+	if base := fntvBase("", p.Sources); base != "" {
+		cfg, err := fntvWithCredentials(p.Vault, p.Sources, base)
 		if err == nil && (cfg.Token == "" || cfg.Signing == nil || cfg.Signing.APIKey == "" || cfg.Signing.Salt == "") {
 			err = setup.ErrInvalid
 		}

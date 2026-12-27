@@ -19,6 +19,16 @@ func sourceDocument(path string) *config.Sources {
 	return &config.Sources{}
 }
 
+func fntvBase(explicit string, doc *config.Sources) string {
+	if override := strings.TrimSpace(explicit); override != "" {
+		return override
+	}
+	if base := fntv.BaseFromEnv(); base != "" || doc == nil {
+		return base
+	}
+	return strings.TrimSpace(doc.FNTv.Base)
+}
+
 func fntvSettings(dir string, doc *config.Sources, base string) (fntv.Config, error) {
 	return fntvWithCredentials(config.Credentials{DataDir: dir}, doc, base)
 }

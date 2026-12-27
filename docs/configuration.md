@@ -72,14 +72,14 @@ rk episode fetch --source pan --tmdb-id 123 --season 1 --episodes 2 --instance p
 
 ## 飞牛连接和签名
 
-`rk library sync` 同步收藏和观看进度。`rk scan trigger` 请求扫描，省略 `--library` 时请求全库扫描。两者都需要在运行命令的环境中设置 `FNTV_TOKEN`、`FNTV_AUTHX_SALT` 和 `FNTV_AUTHX_API_KEY`。后两项为当前客户端对应的签名参数。若服务也需要这些功能，给服务进程设置相同的变量。
+`rk library sync` 同步收藏和观看进度。`rk scan trigger` 请求扫描，省略 `--library` 时请求全库扫描。在设置面板填写飞牛地址、登录令牌和当前客户端的两个签名参数。也可通过 `FNTV_BASE`、`FNTV_TOKEN`、`FNTV_AUTHX_SALT` 和 `FNTV_AUTHX_API_KEY` 注入。环境变量优先，同一数据目录下的命令可以复用面板保存的凭据。换地址后需为新服务器单独授权。
 
 | 命令 | 飞牛地址的查找顺序 |
 | --- | --- |
 | `rk library sync` | `--base`、`FNTV_BASE`、`sources.yaml` 的 `fntv.base`。 |
-| `rk scan trigger` | `--base`、`sources.yaml` 的 `fntv.base`、`FNTV_BASE`、内置默认值。 |
+| `rk scan trigger` | `--base`、`FNTV_BASE`、`sources.yaml` 的 `fntv.base`、内置默认值。 |
 
-缺少 `FNTV_TOKEN` 时，同步命令跳过同步并返回成功，主动扫描命令报错。`fntv.sync_user_state: false` 关闭服务定时同步，仍可手动同步。扫描返回 `triggered: true` 仅表示请求已受理。进度和结果以媒体服务器为准。
+没有可用令牌时，同步命令跳过同步并返回成功，主动扫描命令报错。`fntv.sync_user_state: false` 关闭服务定时同步，仍可手动同步。扫描返回 `triggered: true` 仅表示请求已受理。进度和结果以媒体服务器为准。
 
 ## 输出与退出码
 

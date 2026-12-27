@@ -282,8 +282,8 @@ func TestResolveScanBasePrecedence(t *testing.T) {
 	}
 
 	base, _ = resolveScanBase(&scanTriggerOptions{sourcesPath: sourcesPath})
-	if base != "http://from-yaml:8005" {
-		t.Errorf("base = %q, want sources.yaml to win over the environment", base)
+	if base != "http://from-env:8005" {
+		t.Errorf("base = %q, want the environment to override sources.yaml", base)
 	}
 
 	base, _ = resolveScanBase(&scanTriggerOptions{
@@ -294,6 +294,10 @@ func TestResolveScanBasePrecedence(t *testing.T) {
 	}
 
 	t.Setenv("FNTV_BASE", "")
+	base, _ = resolveScanBase(&scanTriggerOptions{sourcesPath: sourcesPath})
+	if base != "http://from-yaml:8005" {
+		t.Errorf("base = %q, want sources.yaml to win over the default", base)
+	}
 	base, _ = resolveScanBase(&scanTriggerOptions{
 		sourcesPath: filepath.Join(t.TempDir(), "missing.yaml"),
 	})

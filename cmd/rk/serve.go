@@ -20,7 +20,6 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
-	"github.com/zhinengfan/reelkeeper/internal/fntv"
 	"github.com/zhinengfan/reelkeeper/internal/lifecycle"
 	"github.com/zhinengfan/reelkeeper/internal/pipeline"
 	"github.com/zhinengfan/reelkeeper/internal/play"
@@ -588,10 +587,7 @@ func newRoundLibrarySync(sourcesPath string, logf func(string, ...any)) *roundLi
 		return sync
 	}
 
-	base := fntv.BaseFromEnv()
-	if base == "" {
-		base = strings.TrimSpace(doc.FNTv.Base)
-	}
+	base := fntvBase("", doc)
 	settings, err := fntvSettings(filepath.Dir(sourcesPath), doc, base)
 	if err != nil {
 		sync.skipReason = err.Error()

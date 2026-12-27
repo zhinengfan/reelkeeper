@@ -3,7 +3,6 @@ package main
 import (
 	"context"
 	"errors"
-	"strings"
 	"sync"
 	"time"
 
@@ -24,10 +23,7 @@ func scanAfterSave(dir string, doc *config.Sources) download.ScanNotifier {
 		return nil
 	}
 	scan := &savedFileScan{guid: doc.FNTv.TVLibraryGUID}
-	base := fntv.BaseFromEnv()
-	if base == "" {
-		base = strings.TrimSpace(doc.FNTv.Base)
-	}
+	base := fntvBase("", doc)
 	if base != "" && config.ValidServiceID(scan.guid) {
 		opts, err := fntvSettings(dir, doc, base)
 		if err == nil && opts.Token != "" && opts.Signing != nil && opts.Signing.Salt != "" && opts.Signing.APIKey != "" {
