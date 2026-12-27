@@ -156,32 +156,44 @@ func checkSetup(dir string) error {
 	return nil
 }
 
-func (a *setupApplication) prepare(base *rules.Snapshot, d setup.Draft) (*setup.Plan, error) {
+func (a *setupApplication) prepare(base *rules.Snapshot, d setup.Draft) (*setup.Plan, saveStatus, error) {
 	root, url := a.overrides()
 	if root.Source != "" {
 		if d.MediaRoot != "" && d.MediaRoot != root.Value {
-			return nil, setup.ErrManaged
+			return nil, saveStatus{}, setup.ErrManaged
 		}
 		d.MediaRoot = ""
 	}
 	if url.Source != "unset" {
 		if d.ServeURL != "" && d.ServeURL != url.Value {
-			return nil, setup.ErrManaged
+			return nil, saveStatus{}, setup.ErrManaged
 		}
 		d.ServeURL = ""
 	}
 	plan, err := a.saves.opts.downloadOverrides().Prepare(base, d)
 	if err != nil {
-		return nil, err
+		return nil, saveStatus{}, err
 	}
 	next, err := base.With(plan.Updates)
 	if err != nil {
-		return nil, err
+		return nil, saveStatus{}, err
 	}
-	if err = next.Validate(checkSetup); err != nil {
-		return nil, err
+	stages := saveIntervals(plan.Sources, a.saves.opts)
+	err = next.Validate(func(dir string) error {
+		if err := checkSetup(dir); err != nil {
+			return err
+		}
+		policy, err := rules.Load(dir)
+		if err != nil {
+			return err
+		}
+		stages.applyPolicy(policy.DownloadConfig())
+		return nil
+	})
+	if err != nil {
+		return nil, saveStatus{}, err
 	}
-	return plan, nil
+	return plan, stages, nil
 }
 
 func setupIssue(err error) string {
@@ -271,13 +283,13 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 		}
 		return a.takeover(ctx, base, report, d.Takeover, rec)
 	}
-	p, err := a.prepare(base, d)
+	p, stages, err := a.prepare(base, d)
 	if err != nil {
 		report.Reason = setupIssue(err)
 		return report, nil
 	}
 	report.ChangedRules, report.ProtectedRules = p.ChangedRules, p.ProtectedRules
-	report.Stages = saveIntervals(p.Sources, a.saves.opts)
+	report.Stages = stages
 	report.FollowChange, err = p.FollowChange(base, d)
 	if err != nil {
 		report.Reason = setupIssue(err)

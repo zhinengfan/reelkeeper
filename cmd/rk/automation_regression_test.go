@@ -5,6 +5,9 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	"github.com/zhinengfan/reelkeeper/internal/health"
+	"github.com/zhinengfan/reelkeeper/internal/registry"
 )
 
 func TestInitialSetupBlocksExplicitTimer(t *testing.T) {
@@ -89,5 +92,65 @@ func TestAutoDownloadRefreshesFollow(t *testing.T) {
 		if f.favoriteRevision(t) <= before || len(jobs) != 1 || jobs[2].ID <= 0 || strings.Contains(out, "favorite_sync_required") {
 			t.Fatalf("expected exactly one job after live sync, got %d", len(jobs))
 		}
+	}
+}
+
+func TestLibrarySyncPartialHealthAndRecovery(t *testing.T) {
+	for _, feed := range []string{"favorite", "play"} {
+		t.Run(feed, func(t *testing.T) {
+			env := newRoundSyncEnv(t, "")
+			setTestAuthX(t)
+			t.Setenv("FNTV_TOKEN", "tok-048")
+			seedRoundSyncTitle(t, env.dir, 3101, registry.StateAvailable, "示例剧集2")
+			seedRoundSyncTitle(t, env.dir, 900001, registry.StateAvailable, "示例长片")
+			c := newSaveController(&globalOptions{config: env.dir}, &serveOptions{autoInterval: time.Hour})
+			cycle := c.build()
+			defer cycle.stack.Close()
+			app, err := newSetupApplication(c)
+			if err != nil {
+				t.Fatal(err)
+			}
+			ctx := context.Background()
+			observe := func(failed string, empty bool, wantCount, failures int) {
+				t.Helper()
+				env.feiniu.mu.Lock()
+				env.feiniu.failedFeed, env.feiniu.emptyFeeds = failed, empty
+				env.feiniu.mu.Unlock()
+				count, reason := cycle.sync(ctx)
+				if count != wantCount {
+					t.Fatalf("wrote %d records, want %d", count, wantCount)
+				}
+				cycle.health.finish("sync", stageStatus{Interval: time.Hour, Reason: reason, Count: count, Next: time.Now().Add(time.Hour).Unix()})
+				agent, err := app.AgentStatus(ctx)
+				if err != nil || agent.BusinessHealth == nil {
+					t.Fatal("agent status", err)
+				}
+				for _, report := range []health.Report{cliHealth(t, env.dir), adminStatus(t, app).BusinessHealth, *agent.BusinessHealth} {
+					if len(report.Stages) != 1 || report.Stages[0].Stage != "sync" {
+						t.Fatal(report.Stages)
+					}
+					row := report.Stages[0]
+					if failures > 0 {
+						if row.State != "incomplete" || row.Reason != "sync_incomplete" || row.Complete || row.ConsecutiveFailures != failures || row.NextRetryAt == 0 {
+							t.Fatalf("partial feed lost: %+v", row)
+						}
+					} else if !row.Complete || row.State != "ok" || row.RecoveredAt == 0 || row.ConsecutiveFailures != 0 {
+						t.Fatalf("recovery lost: %+v", row)
+					}
+				}
+			}
+			failed := "/v/api/v1/" + feed + "/list"
+			observe(failed, true, 0, 1)
+			observe(failed, false, 1, 2)
+			id := int64(900001)
+			if feed == "favorite" {
+				id = 3101
+			}
+			state, ok, err := cycle.stack.aux.GetUserState(ctx, id)
+			if err != nil || !ok || (id == 3101 && (state.WatchedTo == nil || *state.WatchedTo != 1)) || (id == 900001 && (state.Favorited == nil || !*state.Favorited)) {
+				t.Fatal("lost successful records", err)
+			}
+			observe("", false, 2, 0)
+		})
 	}
 }

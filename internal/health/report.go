@@ -13,6 +13,7 @@ type SearchHints struct {
 // Samples contain public identifiers and reason codes only, never raw errors.
 type Sample struct {
 	SearchHints
+	ObservedAt      int64         `json:"-"`
 	Remaining       int           `json:"remaining,omitempty"`
 	Stage           string        `json:"stage"`
 	Source          string        `json:"source,omitempty"`

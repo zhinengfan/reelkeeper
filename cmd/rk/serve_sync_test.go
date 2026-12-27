@@ -46,10 +46,12 @@ const fakeFeiniuPlays = `{"code":0,"data":[
 // fakeFeiniu is the 飞牛 API the round sync talks to. It counts requests so the
 // switch-off test can prove the timer never touched it.
 type fakeFeiniu struct {
-	server *httptest.Server
-	mu     sync.Mutex
-	hits   int
-	fail   bool
+	server     *httptest.Server
+	mu         sync.Mutex
+	hits       int
+	fail       bool
+	failedFeed string
+	emptyFeeds bool
 }
 
 func newRoundSyncFeiniu(t *testing.T) *fakeFeiniu {
@@ -59,7 +61,22 @@ func newRoundSyncFeiniu(t *testing.T) *fakeFeiniu {
 		fake.mu.Lock()
 		fake.hits++
 		fail := fake.fail
+		failedFeed, empty := fake.failedFeed, fake.emptyFeeds
 		fake.mu.Unlock()
+		if r.URL.Path == failedFeed {
+			w.WriteHeader(http.StatusServiceUnavailable)
+			return
+		}
+		if empty {
+			switch r.URL.Path {
+			case "/v/api/v1/favorite/list":
+				_, _ = io.WriteString(w, `{"code":0,"data":{"total":0,"list":[]}}`)
+				return
+			case "/v/api/v1/play/list":
+				_, _ = io.WriteString(w, `{"code":0,"data":[]}`)
+				return
+			}
+		}
 		if fail {
 			http.Error(w, `{"code":5000,"msg":"token 已过期"}`, http.StatusInternalServerError)
 			return

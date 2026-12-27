@@ -15,6 +15,7 @@ import (
 
 // SyncResult is the observable outcome of `rk library sync`.
 type SyncResult struct {
+	UserStateFeeds
 	OK              bool                  `json:"ok"`
 	TokenConfigured bool                  `json:"token_configured"`
 	FeiniuReachable bool                  `json:"feiniu_reachable"`
@@ -60,6 +61,7 @@ func SyncLibrary(ctx context.Context, engine *Engine, client *FeiniuClient) (*Sy
 	if fetched != nil {
 		result.TokenConfigured = client.TokenConfigured()
 		result.FeiniuReachable = fetched.Reachable
+		result.UserStateFeeds = fetched.UserStateFeeds
 		result.Warnings = append(result.Warnings, fetched.Warnings...)
 		result.Notes = append(result.Notes, fetched.Notes...)
 	}

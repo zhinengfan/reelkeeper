@@ -376,6 +376,9 @@ func (rt *serveRuntime) activate(ctx context.Context, revision string) (func(), 
 		return nil, ctx.Err()
 	}
 	rt.active.Store(gen)
+	if rt.saves.opts.autoInterval <= 0 {
+		saveSamples(resolveDataDir(rt.saves.global), time.Now(), roundSample("maintenance", 0, 0, "auto_interval_zero"))
+	}
 	done := startAutoLoop(ctx, gen.stack, rt.saves.opts.autoInterval, pipeline.Options{
 		Discover: gen.discover, MatchLimit: 20, AdvanceLimit: 50,
 	})
@@ -628,6 +631,9 @@ func (s *roundLibrarySync) run(ctx context.Context, stack *autoStack) (int, stri
 	}
 	if result.Favorites != nil && result.Favorites.Reason != "" {
 		return result.UserStates, result.Favorites.Reason
+	}
+	if !result.FavoritesRead || !result.PlaybackRead {
+		return result.UserStates, "sync_incomplete"
 	}
 	return result.UserStates, ""
 }

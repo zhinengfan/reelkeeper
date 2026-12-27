@@ -22,24 +22,55 @@ func recordBusinessHealth(dir string, now time.Time, samples ...health.Sample) e
 	}
 	return updateHealth(dir, func(h *healthHistory) {
 		for _, s := range samples {
-			var row health.Stage
-			i := slices.IndexFunc(h.Stages, func(v health.Stage) bool {
-				return v.Stage == s.Stage && v.Source == s.Source && v.Account == s.Account
-			})
-			if i >= 0 {
-				row = h.Stages[i]
-				if now.Unix() < row.UpdatedAt {
-					continue
-				}
-				h.Stages = slices.Delete(h.Stages, i, i+1)
-			}
-			row.ObserveSample(now.Unix(), s, defaultAutoInterval)
-			h.Stages = append(h.Stages, row)
+			h.recordStage(now.Unix(), s)
 		}
 		if len(h.Stages) > maxHealthStages {
 			h.Stages = h.Stages[len(h.Stages)-maxHealthStages:]
 		}
 	})
+}
+
+func (h *healthHistory) recordStage(at int64, sample health.Sample) {
+	if sample.ObservedAt != 0 {
+		at = sample.ObservedAt
+	}
+	if sample.Stage == "sync" {
+		for _, old := range h.Stages {
+			if old.Stage == "sync" && old.UpdatedAt > at {
+				return
+			}
+		}
+		h.Stages = slices.DeleteFunc(h.Stages, func(old health.Stage) bool {
+			return old.Stage == "sync" && old.Account != sample.Account
+		})
+	}
+	if sample.State == "disabled" {
+		h.Stages = slices.DeleteFunc(h.Stages, func(old health.Stage) bool {
+			if old.UpdatedAt > at {
+				return false
+			}
+			switch sample.Stage {
+			case "maintenance":
+				return old.Stage == "cms"
+			case "download":
+				return old.Stage == "bt_search" || old.Stage == "pan_search"
+			}
+			return false
+		})
+	}
+	var row health.Stage
+	i := slices.IndexFunc(h.Stages, func(v health.Stage) bool {
+		return v.Stage == sample.Stage && v.Source == sample.Source && v.Account == sample.Account
+	})
+	if i >= 0 {
+		row = h.Stages[i]
+		if at < row.UpdatedAt || (sample.ObservedAt != 0 && at == row.UpdatedAt && sample.State == row.State && sample.Reason == row.Reason) {
+			return
+		}
+		h.Stages = slices.Delete(h.Stages, i, i+1)
+	}
+	row.ObserveSample(at, sample, defaultAutoInterval)
+	h.Stages = append(h.Stages, row)
 }
 
 func readBusinessHealth(ctx context.Context, dir string, now time.Time) health.Report {

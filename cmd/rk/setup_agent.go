@@ -111,7 +111,7 @@ func (a *setupApplication) agentSetting(ctx context.Context, base *rules.Snapsho
 	if d.DefaultDownloaderID != "" && !slices.Contains(r.Downloaders, d.DefaultDownloaderID) {
 		return r, panel.ErrDenied
 	}
-	p, err := a.prepare(base, setup.Draft{DefaultDownloaderID: d.DefaultDownloaderID})
+	p, _, err := a.prepare(base, setup.Draft{DefaultDownloaderID: d.DefaultDownloaderID})
 	if err != nil {
 		return r, panel.ErrDenied
 	}

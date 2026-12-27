@@ -124,10 +124,16 @@ type WatchRecord struct {
 	LastSeen  *int64 `json:"last_seen,omitempty"`
 }
 
+type UserStateFeeds struct {
+	FavoritesRead bool `json:"favorites_read"`
+	PlaybackRead  bool `json:"playback_read"`
+}
+
 // FetchResult is one library sync fetch. Notes are informational observations (a skipped
 // season, a name matched through scoring instead of a literal name) that must not look
 // like failures; Warnings are records that could not be used.
 type FetchResult struct {
+	UserStateFeeds
 	Records   []WatchRecord `json:"records,omitempty"`
 	Warnings  []string      `json:"warnings,omitempty"`
 	Notes     []string      `json:"notes,omitempty"`
@@ -168,6 +174,7 @@ func (c *FeiniuClient) fetchUserState(ctx context.Context, following bool, favor
 		favorites, favoriteErr = c.fetchFavorites(ctx)
 	}
 	if favoriteErr == nil {
+		result.FavoritesRead = true
 		result.Reachable = true
 	} else {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("cannot read FNTV favorites: %v", favoriteErr))
@@ -178,6 +185,7 @@ func (c *FeiniuClient) fetchUserState(ctx context.Context, following bool, favor
 	// that owns the registry and therefore the only one that can map a name.
 	plays, playNotes, playErr := c.fetchPlays(ctx)
 	if playErr == nil {
+		result.PlaybackRead = true
 		for i := range plays {
 			plays[i].Favorited = nil
 		}

@@ -34,6 +34,12 @@ type saveStatus struct {
 	ReloadFailed bool        `json:"reload_failed,omitempty"`
 }
 
+func (s *saveStatus) applyPolicy(policy rules.DownloadRules) {
+	if !policy.Auto && s.Plan.Interval > 0 {
+		s.Plan.block("download_auto_disabled")
+	}
+}
+
 func (s *stageStatus) block(reason string) {
 	s.Interval, s.Seconds, s.Reason, s.Next, s.Running = 0, 0, reason, 0, false
 }
@@ -288,9 +294,7 @@ func (c *saveController) build() *saveCycle {
 	if err != nil {
 		return block("rules_invalid")
 	}
-	if !policy.DownloadConfig().Auto && state.Plan.Interval > 0 {
-		cycle.status.Plan.block("download_auto_disabled")
-	}
+	cycle.status.applyPolicy(policy.DownloadConfig())
 	dbPath := filepath.Join(dir, "registry.db")
 	st, err := store.Open(dbPath)
 	if err != nil {

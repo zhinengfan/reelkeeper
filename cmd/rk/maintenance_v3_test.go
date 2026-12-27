@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zhinengfan/reelkeeper/internal/health"
 	"github.com/zhinengfan/reelkeeper/internal/pipeline"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/store"
@@ -235,18 +236,35 @@ func TestMaintainF8IsolateSourceAndRecover(t *testing.T) {
 	})
 	now := time.Now()
 	stack.maintenance.now = func() time.Time { return now }
+	controller := newSaveController(&globalOptions{config: env.dir}, &serveOptions{autoInterval: time.Hour})
 	run := func(i int) pipeline.MaintainSource {
 		t.Helper()
 		show := shows[i-1]
 		seedAvailableWithEpisode(t, env, int64(i), show.title, show.vodID, []int{2})
-		report := env.runRound(t, stack).Maintain
+		round := env.runRound(t, stack)
+		controller.recordMaintenance(round, nil)
+		report := round.Maintain
 		if report.Filled != 1 || report.Failed != 0 || len(report.Sources) != 1 || report.Sources[0].Source != "cms:faulty" {
 			t.Fatalf("healthy result lost or source status missing: %+v", report)
 		}
 		if !healthy.Load() && report.Reasons["partial_upstream_failed"] != 1 {
 			t.Fatalf("partial failure hidden: %+v", report)
 		}
-		return report.Sources[0]
+		source := report.Sources[0]
+		for _, stage := range readBusinessHealth(context.Background(), env.dir, time.Now()).Stages {
+			if stage.Stage != "cms" || stage.Source != "faulty" {
+				continue
+			}
+			if source.RetryAt != nil && (stage.NextRetryAt != source.RetryAt.Unix() || stage.Reason != source.Reason || stage.ConsecutiveFailures != source.Failures) {
+				t.Fatalf("CMS retry evidence lost: %+v", stage)
+			}
+			if source.RecoveredAt != nil && (stage.RecoveredAt == 0 || stage.NextRetryAt != 0 || stage.State != "ok") {
+				t.Fatalf("CMS recovery evidence lost: %+v", stage)
+			}
+			return source
+		}
+		t.Fatal("missing CMS health")
+		return source
 	}
 	first := run(1)
 	if first.Failures != 1 || first.RetryAt == nil || first.RetryAt.Sub(now) < time.Minute || first.RetryAt.Sub(now) > 66*time.Second {
@@ -541,7 +559,16 @@ func TestMaintainWaitsForSourcePermission(t *testing.T) {
 		w.WriteHeader(http.StatusUnauthorized)
 	})
 	seedAvailableWithEpisode(t, env, 1, "授权甲", 1, []int{2})
-	first := env.runRound(t, stack).Maintain
+	report := env.runRound(t, stack)
+	controller := newSaveController(&globalOptions{config: env.dir}, &serveOptions{autoInterval: time.Minute})
+	controller.recordMaintenance(report, nil)
+	stages := readBusinessHealth(context.Background(), env.dir, time.Now()).Stages
+	if !slices.ContainsFunc(stages, func(s health.Stage) bool {
+		return s.Stage == "cms" && s.Source == "faulty" && s.State == "unauthorized" && !s.Retryable && s.NextRetryAt == 0
+	}) {
+		t.Fatalf("permission failure looks retryable: %+v", stages)
+	}
+	first := report.Maintain
 	if first.Failed != 1 || len(first.Rows) != 1 || first.Rows[0].RetryAt != nil ||
 		len(first.Sources) != 1 || first.Sources[0].Reason != "access_denied" {
 		t.Fatalf("expected permission failure without timed retry: %+v", first)

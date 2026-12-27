@@ -326,3 +326,62 @@ func TestSchedulerRecordsOnlyFinishedChecks(t *testing.T) {
 		}
 	}
 }
+
+func TestServeDisabledTimersRetireStaleStages(t *testing.T) {
+	env := newRoundSyncEnv(t, "sync_user_state: false")
+	seedRoundSyncTitle(t, env.dir, 900001, registry.StateAvailable, "示例长片")
+	old := time.Now().Add(-time.Hour)
+	err := recordBusinessHealth(env.dir, old,
+		health.Sample{Stage: "sync", Account: "former", State: "timeout", Reason: "timeout", Interval: time.Minute},
+		health.Sample{Stage: "maintenance", State: "ok", Complete: true, Interval: time.Minute},
+		health.Sample{Stage: "cms", Source: "former", State: "failed", Reason: "upstream_failed", Interval: time.Minute},
+		health.Sample{Stage: "bt_search", Source: "original", State: "failed", Reason: "timeout", Interval: time.Minute},
+		health.Sample{Stage: "pan_search", Source: "inactive", State: "ok", Complete: true, Interval: time.Minute})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		done <- runServe(ctx, &globalOptions{config: env.dir}, &serveOptions{addr: "127.0.0.1:0", autoExplicit: true, downloadExplicit: true})
+	}()
+	defer func() {
+		cancel()
+		if err := <-done; err != nil {
+			t.Error(err)
+		}
+	}()
+	waitForRoundSync(t, "disabled stages", 5*time.Second, func() bool {
+		h, err := loadHealth(env.dir)
+		return err == nil && slices.ContainsFunc(h.Stages, func(s health.Stage) bool { return s.Stage == "download" && s.State == "disabled" })
+	})
+	seen := map[string]bool{}
+	for _, row := range readBusinessHealth(ctx, env.dir, time.Now()).Stages {
+		if row.State != "disabled" || row.Account != "" || row.Source != "" || row.Stale || seen[row.Stage] {
+			t.Fatalf("retired stage still active: %+v", row)
+		}
+		seen[row.Stage] = true
+	}
+	if !seen["maintenance"] || !seen["plan"] || !seen["download"] || !seen["sync"] || env.feiniu.count() != 0 {
+		t.Fatal("unexpected stages or calls", seen, env.feiniu.count())
+	}
+}
+
+func TestHealthAccountChangeDropsPreviousSyncOnly(t *testing.T) {
+	dir, _ := healthFixture(t)
+	now := time.Now()
+	err := recordBusinessHealth(dir, now,
+		health.Sample{Stage: "sync", Account: "former", State: "timeout", Reason: "timeout"},
+		health.Sample{Stage: "search", Account: "former", Source: "index", State: "ok", Complete: true},
+		health.Sample{Stage: "sync", Account: "current", State: "ok", Complete: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := recordBusinessHealth(dir, now.Add(-time.Minute), health.Sample{Stage: "sync", Account: "former", State: "ok", Complete: true}); err != nil {
+		t.Fatal(err)
+	}
+	rows := cliHealth(t, dir).Stages
+	if len(rows) != 2 || rows[0].Stage != "search" || rows[0].Account != "former" || rows[1].Stage != "sync" || rows[1].Account != "current" || rows[1].ConsecutiveFailures != 0 {
+		t.Fatal(rows)
+	}
+}

@@ -242,3 +242,38 @@ func TestAdminScanLibraryWithDeploymentBaseOnly(t *testing.T) {
 		t.Fatalf("expected scan target only: %v", err)
 	}
 }
+
+func TestAdminPreviewUsesDraftScheduleAndGrants(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		saving       *setup.Saving
+		explicitZero bool
+		want         string
+	}{
+		{"manual", &setup.Saving{Manual: true, Kinds: []string{"bt"}, Preferred: "2160p", Minimum: "1080p"}, false, "download_auto_disabled"},
+		{"manual_retained", nil, false, "download_auto_disabled"},
+		{"enable_intent", &setup.Saving{Intent: true, Kinds: []string{"bt"}, Preferred: "2160p", Minimum: "1080p"}, false, ""},
+		{"explicit_zero", nil, true, "download_interval_zero"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a, _, _ := agentFixture(t)
+			if tc.name == "manual_retained" || tc.name == "enable_intent" {
+				applySetup(t, a, changeSetup(t, a, "prior", setup.Draft{Saving: &setup.Saving{Manual: true, Kinds: []string{"bt"}, Preferred: "2160p", Minimum: "1080p"}}))
+			}
+			a.saves.opts.downloadExplicit = tc.explicitZero
+			change := changeSetup(t, a, tc.name, setup.Draft{Saving: tc.saving, Schedule: &setup.Schedule{Enabled: true, TimeZone: "UTC", PlanSeconds: 10, DownloadSeconds: 30}})
+			raw, err := a.AdminPreview(context.Background(), change)
+			if err != nil || raw.(setupReport).Reason != "" {
+				t.Fatal("invalid preview", err, raw)
+			}
+			preview := raw.(setupReport).Stages
+			applySetup(t, a, change)
+			cycle := a.saves.build()
+			defer cycle.stack.Close()
+			actual := cycle.status
+			if actual.Plan.Reason != tc.want || actual.Plan != preview.Plan || actual.Download != preview.Download || (tc.want == "" && preview.Plan.Seconds != 10) {
+				t.Fatalf("plan %q, preview %+v, actual %+v", tc.want, preview, actual)
+			}
+		})
+	}
+}

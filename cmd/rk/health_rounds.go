@@ -50,7 +50,7 @@ func roundSample(name string, interval time.Duration, count int, reason string) 
 		}
 	case "disabled", "sync_disabled", "sync_user_state_disabled", "auto_interval_zero", "download_interval_zero", "download_auto_disabled", "setup_pending":
 		row.State = "disabled"
-	case "sync_not_configured", "fntv_authorization_required", "drive_authorization", "drive_confirmation", "drive_isolation", "unauthorized", "account_changed":
+	case "sync_not_configured", "fntv_authorization_required", "access_denied", "drive_authorization", "drive_confirmation", "drive_isolation", "unauthorized", "account_changed":
 		row.State, row.NextStep = "unauthorized", "check_authorization"
 	case "source_timeout", "timeout", "deadline_exceeded", "budget_exhausted":
 		row.State = "timeout"
@@ -229,11 +229,15 @@ func (c *saveController) recordMaintenance(report *pipeline.RunReport, err error
 			reason = "no_source"
 		}
 		for _, s := range m.Sources {
-			if s.LastAttempt.IsZero() || time.Since(s.LastAttempt) > interval {
+			if s.LastAttempt.IsZero() {
 				continue
 			}
 			row := roundSample("cms", interval, 1, s.Reason)
-			row.Source = s.Source
+			row.Source = strings.TrimPrefix(s.Source, "cms:")
+			if !health.ValidCode(row.Source) {
+				row.Source = fmt.Sprintf("source-%x", sha256.Sum256([]byte(s.Source)))
+			}
+			row.ObservedAt = s.LastAttempt.Unix()
 			if s.RetryAt != nil {
 				row.NextRetryAt = s.RetryAt.Unix()
 			}

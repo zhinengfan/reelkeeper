@@ -111,13 +111,14 @@ func (a *setupApplication) planTakeover(ctx context.Context, st *store.Store, do
 		return download.PlanReport{}, "", nil
 	}
 	opts := a.saves.opts
-	stages := saveIntervals(doc, opts)
-	if stages.Plan.Interval == 0 || stages.Sync.Interval == 0 {
-		return download.PlanReport{}, "automation_disabled", nil
-	}
 	policy, err := rules.Load(a.dir)
 	if err != nil {
 		return download.PlanReport{}, "rules_invalid", nil
+	}
+	stages := saveIntervals(doc, opts)
+	stages.applyPolicy(policy.DownloadConfig())
+	if stages.Plan.Interval == 0 || stages.Sync.Interval == 0 {
+		return download.PlanReport{}, "automation_disabled", nil
 	}
 	runner, _, err := buildDownloadRunner(downloadWiringDeps{
 		Policy: policy, Store: st, DataDir: a.dir, SourcesPath: filepath.Join(a.dir, rules.SourcesFile),
