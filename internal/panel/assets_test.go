@@ -98,8 +98,19 @@ func TestWizardInputs(t *testing.T) {
 	cmd.Stdin = strings.NewReader(`
 import assert from "node:assert/strict";
 import { officialURL } from "./drive.js";
+import { waitingForApply } from "./report.js";
 import { createHash, webcrypto } from "node:crypto";
 import { panSouNames, sourceFilter, validDriveFolder } from "./editor.js";
+
+const saved = { revision: "new", running_revision: "new" };
+const check = snapshot => waitingForApply({ ...saved, business_health: { snapshot } }, "new");
+assert.equal(check({ state: "missing" }), true);
+assert.equal(check({ state: "unavailable", inventory_error: "snapshot_locked" }), true);
+assert.equal(check({ state: "failed", last_attempt_at: 1, inventory_error: "snapshot_locked" }), false);
+assert.equal(check({ state: "unavailable", inventory_error: "verification_failed" }), false);
+assert.equal(check({ state: "ok" }), false);
+assert.equal(waitingForApply({ ...saved, running_revision: "old" }, "new"), true);
+assert.equal(waitingForApply(saved, "earlier"), false);
 
 const rows = ["plugin:one", "tg:two", "tg:three", "tg:four"].map((id, i) => ({ id, selectable: i !== 3 }));
 const filter = term => sourceFilter(term, rows, new Set(["tg:three"]));

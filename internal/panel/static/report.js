@@ -210,6 +210,14 @@ function stageRows(box, report, preview) {
   }
 }
 
+export function waitingForApply(status, revision) {
+  if (status.revision !== revision || status.reason || status.restart_required) return false;
+  if (status.running_revision !== revision) return true;
+  const snapshot = status.business_health?.snapshot;
+  return !snapshot?.last_attempt_at &&
+    (snapshot?.state === "missing" || snapshot?.inventory_error === "snapshot_locked");
+}
+
 export function runtime(status) {
   const same = status.revision === status.running_revision;
   const state = status.restart_required ? "部分设置需重启" : !same ? "等待服务加载" : "已读取当前配置";

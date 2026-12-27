@@ -1,5 +1,5 @@
 import { $, button, editor, element, FieldError, groups } from "./editor.js";
-import { changes, favoriteSummary, previewReport, reason, runtime, showChecks } from "./report.js";
+import { changes, favoriteSummary, previewReport, reason, runtime, showChecks, waitingForApply } from "./report.js";
 import { driveDialog } from "./drive.js";
 
 const workspace = $("#workspace");
@@ -289,10 +289,7 @@ async function load(index = 0, appliedRevision) {
   let data = await request("status");
   if (appliedRevision) {
     for (const delay of [100, 250, 450, 750, 850]) {
-      if (data.revision !== appliedRevision || data.reason || data.restart_required) break;
-      const snapshot = data.business_health?.snapshot;
-      const firstCopy = snapshot?.state === "missing" && !snapshot.last_attempt_at;
-      if (data.running_revision === appliedRevision && !firstCopy) break;
+      if (!waitingForApply(data, appliedRevision)) break;
       await new Promise(resolve => setTimeout(resolve, delay));
       data = await request("status");
     }
