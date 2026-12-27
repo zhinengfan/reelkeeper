@@ -100,7 +100,6 @@ func TestDBMaintenanceExternalAcceptanceAfterBackup(t *testing.T) {
 		}
 	}
 	post("/episode-1")
-	// The task accepted after this snapshot has no row in the restored registry.
 	target := filepath.Join(root, "isolated")
 	common := []string{"--migration", saved.MigrationID, "--program-version", "v2.0", "--media-root", media}
 	restored, err := runMaintenance(t, backup, append([]string{"restore", "--to", target}, common...)...)
@@ -137,7 +136,6 @@ func TestDBMaintenanceExternalAcceptanceAfterBackup(t *testing.T) {
 	if err := store.CheckRegistry(context.Background(), filepath.Join(target, "registry.db")); err != nil {
 		t.Fatal(err)
 	}
-	// The operator has now accounted for the original action and its files.
 	args := append([]string{"reconcile", "--downloaders", "clear", "--drives", "clear", "--selections", "clear", "--files", "clear"}, common...)
 	if report, err := runMaintenance(t, target, args...); err != nil || report.Review.Downloaders != "clear" {
 		t.Fatal(report, err)

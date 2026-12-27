@@ -157,7 +157,6 @@ func TestContainerSetup(t *testing.T) {
 	post("close", struct{}{})
 	closed()
 	ready()
-	// Only the restricted directory is visible to the separate, offline agent.
 	result := docker("run", "--rm", "--pull=never", "--network", "none", "--read-only", "--user", uid,
 		"-v", filepath.Join(dir, "config", "agent")+":/limited/agent:ro", image, "--config", "/limited", "agent", "status", "--json")
 	var status struct{ Revision string }

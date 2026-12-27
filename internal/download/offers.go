@@ -242,7 +242,6 @@ func (r *Runner) manifestOffer(ctx context.Context, needs []searchNeed, c *Candi
 	c.Manifest, c.Selective = true, len(files) > 1
 	offer = pack.Offer{Key: c.ExternalID, Files: map[int]pack.File{}, Priority: map[int]int{}, TotalFiles: len(files), Seeders: c.Seeders}
 	d.FileQualities = map[int]string{}
-	// Use the package label only when the manifest has no episode labels.
 	fallback := c.Quality
 	if c.Selective {
 		for _, file := range identified {

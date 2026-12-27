@@ -5,7 +5,6 @@ import (
 	"database/sql"
 )
 
-// migrateFavorites runs inside the registry upgrade transaction, after v3.
 func migrateFavorites(ctx context.Context, tx *sql.Tx) error {
 	// Some registries need the legacy download-job repair but already
 	// have these tables. Only accept the complete favorite schema.

@@ -161,8 +161,6 @@ func (f *officialFixture) manifest(d *Official) []OfficialFile {
 	return files
 }
 
-// This is the caller's happy path, with ledger writes represented by a
-// private receipt round trip and fresh driver instances at both restarts.
 func TestOfficialSelectedTransferAndRecovery(t *testing.T) {
 	t.Setenv("RK_UNUSED_ENV", "private-failure")
 	t.Setenv("NODE_OPTIONS", "private-failure")

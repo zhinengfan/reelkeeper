@@ -137,7 +137,6 @@ func equalIDs(got, want []int64) bool {
 func TestMaintainFavoritesFirstThenNonFavorites(t *testing.T) {
 	const favoriteID, otherID = 4321, 4322
 	env := newFullSeasonEnv(t)
-	// Both initially complete titles fit in the metadata budget.
 	env.tmdb = newPerTitleSeasonTMDB(t, map[int64][]string{
 		favoriteID: {"第1期", "第2期", "第3期"},
 		otherID:    {"第1期", "第2期"},
@@ -304,7 +303,6 @@ func TestMaintainReportsMissingFileAsRepair(t *testing.T) {
 	if maintain.NeedsRepair != 1 || maintain.Filled != 1 || fmt.Sprint(row.FilledEpisodes) != "[2]" {
 		t.Fatalf("maintain = needs_repair %d / filled %d, want 1/1", maintain.NeedsRepair, maintain.Filled)
 	}
-	// The missing file stays under reconcile's control. E02 is independent.
 	if _, err := os.Stat(seededFile); !os.IsNotExist(err) {
 		t.Errorf("the catch-up wrote the missing file: %v", err)
 	}
@@ -359,7 +357,6 @@ func seedAvailableWithEpisode(t *testing.T, env *fullSeasonEnv, tmdbID int64, na
 		t.Fatalf("UpsertEpisode(materialized): %v", err)
 	}
 	for _, ep := range missing {
-		// A metadata refresh discovered these episodes before this round.
 		state := registry.State(store.EpisodeStateDiscovered)
 		if err := st.UpsertEpisode(ctx, &registry.Episode{
 			TMDBID: tmdbID, Season: 1, Episode: ep, State: &state,

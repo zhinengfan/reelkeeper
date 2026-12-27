@@ -225,7 +225,6 @@ fntv:
   media_root: %s
 `, mountRoot, mediaRoot))
 
-	// One title with both a higher-priority pan row and a CMS source.
 	st, err := store.Open(filepath.Join(dir, "registry.db"))
 	if err != nil {
 		t.Fatalf("open store: %v", err)

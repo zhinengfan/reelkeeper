@@ -299,7 +299,6 @@ lifecycle:
 	}
 }
 
-// A stale authorization cannot override a failed rules reload.
 func TestSourcedPanUnverifiableRulesCloseLanding(t *testing.T) {
 	cases := []struct {
 		name    string
@@ -448,7 +447,6 @@ func (env *testEnv) seedCoordSource(t *testing.T, tmdbID int64, kind, locator st
 	}
 }
 
-// Manual repairs stay on CMS even when the configured rule prefers a drive.
 func TestMaterializeEpisodesIgnoresLandingChannels(t *testing.T) {
 	ctx := context.Background()
 	env := newTestEnv(t, transferPermitRules)

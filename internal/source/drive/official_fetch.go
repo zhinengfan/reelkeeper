@@ -53,7 +53,6 @@ func (d *Official) Fetch(ctx context.Context, target OfficialTarget, stage strin
 		started, err = d.quarkFetch(ctx, target, dir, local)
 	}
 	if !started {
-		// Only remove our own empty reservation if the child never ran.
 		if root.CheckDir(dir, reserved) == nil {
 			_ = os.Remove(dir)
 		}

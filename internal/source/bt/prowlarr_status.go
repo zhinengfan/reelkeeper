@@ -112,7 +112,6 @@ func (h *indexerHealth) schedule(runs []sourceRun) []*sourceRun {
 	h.mu.Lock()
 	defer h.mu.Unlock()
 	var pending []*sourceRun
-	// Retain backoff only for IDs still in this instance's inventory.
 	active := make(map[int]indexerWait, len(h.waits))
 	start := 0
 	for i := range runs {

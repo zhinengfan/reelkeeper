@@ -37,7 +37,6 @@ import (
 // same ranking depth.
 const autoDiscoverLimit = 20
 
-// autoSourceTimeout bounds one CMS probe during a round.
 const autoSourceTimeout = 20 * time.Second
 
 // defaultAutoInterval is the serve timer cadence. 0 disables it.
@@ -347,7 +346,7 @@ type autoBuildOptions struct {
 	// defaultMaintainLimit.
 	maintainLimit int
 	warnf         func(format string, args ...any)
-	// infof reports optional startup diagnostics.
+
 	infof           func(format string, args ...any)
 	exclusiveCreate bool
 	// rootGuard is the planned media-root identity. The reconcile passes the same
@@ -714,7 +713,6 @@ func newAutoStack(global *globalOptions, opts autoBuildOptions) (*autoStack, err
 		}
 	}
 
-	// Only explicit, non-preview rounds construct a save executor.
 	if opts.download && opts.dryRun {
 		warnf("--dry-run disables --download, no save requests or jobs")
 	}
@@ -1052,7 +1050,6 @@ func (a *autoMatcher) Match(ctx context.Context, title *registry.Title) (*lifecy
 	return result, nil
 }
 
-// autoSourceFinder finds CMS playback sources. Save searches belong to the executor.
 type autoSourceFinder struct {
 	health    *maintenanceState
 	backfill  *backfillPlan

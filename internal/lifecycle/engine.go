@@ -849,7 +849,6 @@ func (e *Engine) advanceDiscovered(ctx context.Context, title *registry.Title) *
 	}
 }
 
-// advanceMatched records CMS sources and queues titles without a playable candidate.
 func (e *Engine) advanceMatched(ctx context.Context, title *registry.Title) *Step {
 	if e.sources == nil {
 		return blockedStep(title.TMDBID, title.State, ActionSource, "source", ErrNoSourceFinder)
@@ -1267,7 +1266,6 @@ func saveReportSummary(report download.PlanReport) string {
 	return joinNotes(detail, strings.Join(reasons, ", "))
 }
 
-// A share or a title-level locator cannot prove which episodes were saved.
 func (e *Engine) landingComplete(ctx context.Context, title *registry.Title, sources []registry.Source) (bool, string, error) {
 	missing := make(map[EpisodeRef]bool, len(sources))
 	for _, source := range sources {
@@ -1733,7 +1731,6 @@ func (e *Engine) MaterializeEpisodes(ctx context.Context, title *registry.Title,
 	return e.materializeSourced(ctx, title, sources, MaterializationOutcome{Pending: pending, Withdrawn: withdrawn}, rules.ManualRepairDecision(), false)
 }
 
-// streamSourceRows excludes historical locators and any unknown source kinds.
 func streamSourceRows(rows []registry.Source) []registry.Source {
 	kept := make([]registry.Source, 0, len(rows))
 	for _, source := range rows {
@@ -1992,7 +1989,6 @@ func sourceQuality(source registry.Source) string {
 	return strings.TrimSpace(*source.Quality)
 }
 
-// sourceEpisodeExact never infers a season or an episode from a title-level row.
 func sourceEpisodeExact(source registry.Source) (EpisodeRef, bool) {
 	if source.Season == nil || source.Episode == nil || *source.Season <= 0 || *source.Episode <= 0 {
 		return EpisodeRef{}, false

@@ -49,7 +49,6 @@ func (s *Store) checkExpectedGrant(ctx context.Context, expected registry.Downlo
 		if err != nil {
 			return err
 		}
-		// Never validate one coordinate or intent and act on another.
 		if !reflect.DeepEqual(job, expected) {
 			return ErrVersionConflict
 		}

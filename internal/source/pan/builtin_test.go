@@ -19,7 +19,6 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/source/pan/panwire"
 )
 
-// An actual exec exercises stdin, cancellation, bounds, environment and reaping.
 func TestMain(m *testing.M) {
 	if filepath.Base(os.Args[0]) == "rk-pansearch-protocol-test" {
 		protocolPeer()

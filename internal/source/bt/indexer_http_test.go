@@ -181,7 +181,6 @@ func TestTorznabForeignRedirectStripsKeyAtEveryHop(t *testing.T) {
 	c.hc.Jar, _ = cookiejar.New(nil)
 	transport := c.hc.Transport.(*prowlarrTransport)
 	local := transport.next
-	// Route the simulated public host to a second loopback test server.
 	transport.next = prowlarrRoundTripFunc(func(r *http.Request) (*http.Response, error) {
 		if r.URL.Hostname() == "cdn.example" {
 			r = r.Clone(r.Context())
@@ -216,7 +215,6 @@ func TestCanceledIndexerMakesNoRequests(t *testing.T) {
 }
 
 func TestIndexerRejectsNonPublicDialAddresses(t *testing.T) {
-	// Exercise the socket guard with resolved addresses, without dialing them.
 	for _, address := range []string{
 		"10.0.0.1:80", "100.64.0.1:80", "169.254.0.1:80", "172.16.0.1:80", "192.168.0.1:80",
 		"[::1]:80", "[::ffff:127.0.0.1]:80", "[fc00::1]:80", "[fe80::1]:80", "[64:ff9b::a00:1]:80",

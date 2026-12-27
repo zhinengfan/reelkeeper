@@ -58,8 +58,6 @@ func TestSnapshotLoopAndRestore(t *testing.T) {
 		cli.Count != 1 || cli.NextBytes != first.Bytes || cli.PeakBytes != first.Bytes*2 || cli.BudgetBytes != 1<<30 || cli.AgeSeconds == nil {
 		t.Fatal(cli)
 	}
-	// Change the live database after publication. The restored copy must have
-	// the original committed title and job, not these later writes.
 	seedQueueTitle(t, st, 22, registry.StateMatched)
 	seedDownloadJob(t, st, 22, registry.JobRequested)
 	restored := t.TempDir()

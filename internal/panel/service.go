@@ -52,7 +52,6 @@ type localServer struct {
 	listener net.Listener
 }
 
-// Each open owns a listener, pairing code, session, timer and cancellation scope.
 type window struct {
 	server   *http.Server
 	listener net.Listener

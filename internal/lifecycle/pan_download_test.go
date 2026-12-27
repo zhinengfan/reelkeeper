@@ -7,7 +7,6 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 )
 
-// Legacy rules with both global and per-title download permissions enabled.
 const transferPermitRules = `match:
   auto_accept_score: 0.85
 routing:

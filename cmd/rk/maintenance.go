@@ -22,7 +22,7 @@ import (
 
 const (
 	defaultMaintainLimit = 8
-	// Metadata refreshes run separately from the per-title search budget.
+
 	maintainMetadataLimit    = 2
 	maintainMetadataInterval = time.Hour
 )
@@ -322,7 +322,6 @@ func pickMaintainWindow(candidates []maintainCandidate, limit, seed int) (favori
 			rest = append(rest, candidate)
 		}
 	}
-	// With one slot, each group rotates by the rounds it actually received.
 	if limit == 1 && len(favs) > 0 && len(rest) > 0 {
 		othersBefore := seed / 3
 		if seed%3 == 2 {
