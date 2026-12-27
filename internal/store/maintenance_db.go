@@ -65,7 +65,13 @@ func (backup maintenanceManifest) upgradeMaintenanceDB(ctx context.Context, back
 		return err
 	}
 	s := Store{db: db, path: "registry.db"}
-	return errors.Join(s.installSchema(ctx, backup.Registry.Version), s.Close())
+	if err = s.installSchema(ctx, backup.Registry.Version); err == nil {
+		// The copied files already match the verified backup, including their SHA-256.
+		prefix := filepath.Join(backup.OriginalDir, "downloads", "private") + string(filepath.Separator)
+		_, err = db.ExecContext(ctx, `UPDATE download_attempt SET payload_ref=payload_sha256||'.payload'
+ WHERE payload_ref=?||payload_sha256||'.payload'`, prefix)
+	}
+	return errors.Join(err, s.Close())
 }
 
 type maintenanceSnapshot struct {
@@ -74,7 +80,7 @@ type maintenanceSnapshot struct {
 	sources  *config.Sources
 }
 
-func inspectMaintenance(ctx context.Context, dir, mediaRoot, original string, files map[string]string) (maintenanceSnapshot, error) {
+func (manifest maintenanceManifest) inspect(ctx context.Context, dir string) (maintenanceSnapshot, error) {
 	var snap maintenanceSnapshot
 	path := filepath.Join(dir, "registry.db")
 	db := sql.OpenDB(readOnlyRegistry{path: path})
@@ -83,7 +89,7 @@ func inspectMaintenance(ctx context.Context, dir, mediaRoot, original string, fi
 	if err := integrityCheck(ctx, db); err != nil {
 		return snap, err
 	}
-	r, err := inspectUpgrade(ctx, db, mediaRoot)
+	r, err := inspectUpgrade(ctx, db, manifest.MediaRoot)
 	if err != nil {
 		return snap, err
 	}
@@ -104,7 +110,7 @@ func inspectMaintenance(ctx context.Context, dir, mediaRoot, original string, fi
 	if err != nil {
 		return snap, errors.New("cannot read sources.yaml for recovery")
 	}
-	if root := strings.TrimSpace(sources.FNTv.MediaRoot); root != "" && filepath.Clean(root) != mediaRoot {
+	if root := strings.TrimSpace(sources.FNTv.MediaRoot); root != "" && filepath.Clean(root) != manifest.MediaRoot {
 		return snap, errMaintenanceRoot
 	}
 	var broken bool
@@ -124,13 +130,13 @@ func inspectMaintenance(ctx context.Context, dir, mediaRoot, original string, fi
 			return snap, errors.New("registry authorization triggers are missing or changed")
 		}
 	}
-	if err := verifyPayloadRefs(ctx, db, r.Version, original, files); err != nil {
+	if err := manifest.verifyPayloadRefs(ctx, db, r.Version); err != nil {
 		return snap, err
 	}
 	return maintenanceSnapshot{registry: r, revision: documents.Revision(), sources: sources}, nil
 }
 
-func verifyPayloadRefs(ctx context.Context, db *sql.DB, version int, original string, files map[string]string) error {
+func (manifest maintenanceManifest) verifyPayloadRefs(ctx context.Context, db *sql.DB, version int) error {
 	query := `SELECT payload_ref,payload_sha256 FROM download_attempt WHERE coalesce(payload_ref,'')!='' OR coalesce(payload_sha256,'')!=''`
 	if version >= 4 {
 		query += ` UNION SELECT receipt_ref,receipt_sha256 FROM download_delivery WHERE receipt_ref!='' OR receipt_sha256!=''`
@@ -146,17 +152,43 @@ func verifyPayloadRefs(ctx context.Context, db *sql.DB, version int, original st
 			return err
 		}
 		name := sum + ".payload"
-		if !deliveryDigest(sum) || (ref != name && ref != filepath.Join(original, "downloads", "private", name)) {
+		file := filepath.Join("downloads", "private", name)
+		legacy := manifest.Operation != "upgrade" && filepath.IsAbs(ref) && ref == filepath.Join(manifest.OriginalDir, file)
+		if !deliveryDigest(sum) || ref != name && !legacy {
 			return errors.New("invalid private payload reference")
 		}
-		if files != nil && files[filepath.Join("downloads", "private", name)] != sum {
+		if manifest.Files != nil && manifest.Files[file] != sum {
 			return errors.New("missing or changed private payload")
 		}
 	}
 	return rows.Err()
 }
 
-// Only empty routes may change. Take the original column set from the backup.
+func (manifest maintenanceManifest) checkRestoredPayloads(ctx context.Context, dir string) error {
+	db := sql.OpenDB(readOnlyRegistry{path: filepath.Join(dir, "registry.db")})
+	defer db.Close()
+	var absolute, relative bool
+	if err := db.QueryRowContext(ctx, `SELECT
+ EXISTS(SELECT 1 FROM download_attempt WHERE payload_ref!='' AND payload_ref!=payload_sha256||'.payload'),
+ EXISTS(SELECT 1 FROM download_attempt WHERE payload_ref=payload_sha256||'.payload')`).Scan(&absolute, &relative); err != nil {
+		return err
+	}
+	if relative && manifest.Registry.Version < 4 {
+		return fmt.Errorf("%w. The original program requires absolute payload references", ErrMaintenance)
+	}
+	if !absolute {
+		return nil
+	}
+	original, err := filepath.EvalSymlinks(filepath.Join(manifest.OriginalDir, "downloads", "private"))
+	current, resolveErr := filepath.EvalSymlinks(filepath.Join(dir, "downloads", "private"))
+	if err != nil || resolveErr != nil || original != current {
+		return fmt.Errorf("%w. Mount the restored private downloads at the original path before reconciliation", ErrMaintenance)
+	}
+	return nil
+}
+
+// Compare every original column, allowing only empty routes to be filled
+// and verified payloads to move to the same digest under the new private root.
 func confirmUpgrade(ctx context.Context, backup, target, migrationID string, originalVersion int, snap maintenanceSnapshot) error {
 	if snap.registry.Version != registrySchemaVersion {
 		return ErrSchemaIncompatible
@@ -185,8 +217,12 @@ func confirmUpgrade(ctx context.Context, backup, target, migrationID string, ori
  FROM pragma_table_info(?, 'original') WHERE name!='route'`, table).Scan(&columns); err != nil {
 			return err
 		}
+		expected := columns
+		if table == "download_attempt" {
+			expected = strings.Replace(columns, `"payload_ref"`, `CASE WHEN payload_ref!='' THEN payload_sha256||'.payload' ELSE payload_ref END`, 1)
+		}
 		query := fmt.Sprintf(`SELECT (SELECT count(*) FROM original.%[1]s) != (SELECT count(*) FROM main.%[1]s)
- OR EXISTS(SELECT %[2]s FROM original.%[1]s EXCEPT SELECT %[2]s FROM main.%[1]s)`, table, columns)
+ OR EXISTS(SELECT %[3]s FROM original.%[1]s EXCEPT SELECT %[2]s FROM main.%[1]s)`, table, columns, expected)
 		if originalVersion >= 4 && table == "download_job" {
 			query += ` OR EXISTS(SELECT id,route FROM original.download_job WHERE route!=''
  EXCEPT SELECT id,route FROM main.download_job)`

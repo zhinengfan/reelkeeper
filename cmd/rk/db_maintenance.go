@@ -56,6 +56,9 @@ If interrupted, keep the unfinished copy and retry into a new directory.`,
 			sub.Long = `Keep writers stopped. Check the original instances, accounts and files,
 including work accepted after the backup. Use clear only if no action could
 be repeated. An accepted, unknown or unsupported result keeps dispatch paused.
+For restored absolute payload references, mount the restored private downloads
+at the original path first. Unbound v3 jobs require one verified legacy bt[]
+entry, its original environment and evidence that no request was sent.
 This command never requests, retries, changes or cancels external work.`
 			flags.StringVar(&review.Downloaders, "downloaders", "", "Original downloader tasks (clear, accepted or unknown)")
 			flags.StringVar(&review.Drives, "drives", "", "Cloud transfers and downloads (clear, accepted or unknown)")
@@ -78,6 +81,7 @@ This command never requests, retries, changes or cancels external work.`
 			case "restore":
 				r, err = m.Restore(ctx)
 			case "reconcile":
+				m.ResolveLegacyBT = resolveRestoredBT
 				r, err = m.Reconcile(ctx, review)
 			}
 			if err != nil {

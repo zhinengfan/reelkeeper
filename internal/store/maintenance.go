@@ -40,6 +40,8 @@ type Maintenance struct {
 	// Migrate updates the staged configuration and bindings under the same
 	// dispatch barrier as the schema upgrade. The source is never writable.
 	Migrate func(ctx context.Context, dir, migrationID string) error
+	// ResolveLegacyBT checks the sealed configuration without migrating a restored v3 copy.
+	ResolveLegacyBT func(*rules.Snapshot) (LegacyBTResolver, error)
 }
 
 type MaintenanceReview struct {
@@ -246,12 +248,18 @@ func (m Maintenance) Backup(ctx context.Context) (MaintenanceReport, error) {
 	if err := CheckDispatch(dir); err != nil {
 		return out, err
 	}
-	started := time.Now().UTC()
+	manifest := maintenanceManifest{
+		MaintenanceReport: MaintenanceReport{
+			Operation: "backup", ProgramVersion: m.ProgramVersion, CreatedAt: time.Now().UTC(),
+			Review: MaintenanceReview{"pending", "pending", "pending", "pending"},
+		},
+		MediaRoot: root.Lexical(), OriginalDir: dir,
+	}
 	before, err := maintenanceInputs(dir)
 	if err != nil {
 		return out, err
 	}
-	snap, err := inspectMaintenance(ctx, dir, root.Lexical(), dir, nil)
+	snap, err := manifest.inspect(ctx, dir)
 	if err != nil {
 		return out, err
 	}
@@ -277,16 +285,10 @@ func (m Maintenance) Backup(ctx context.Context) (MaintenanceReport, error) {
 	if err != nil || !maps.EqualFunc(before, after, unchangedSidecar) {
 		return out, errors.New("registry or configuration changed during backup. Stop writers and use a fresh target")
 	}
-	device, inode, _ := root.Identity()
-	manifest := maintenanceManifest{
-		MaintenanceReport: MaintenanceReport{
-			Operation: "backup", ProgramVersion: m.ProgramVersion, CreatedAt: started,
-			Registry: snap.registry, ConfigRevision: snap.revision, CredentialCount: len(keys),
-			Review: MaintenanceReview{"pending", "pending", "pending", "pending"},
-		},
-		MediaRoot: root.Lexical(), MediaDevice: device, MediaInode: inode,
-		OriginalDir: dir, Keys: keys, Files: files,
-	}
+	manifest.MediaDevice, manifest.MediaInode, _ = root.Identity()
+	manifest.Keys, manifest.CredentialCount = keys, len(keys)
+	manifest.Files = files
+	manifest.Registry, manifest.ConfigRevision = snap.registry, snap.revision
 	return manifest.seal(ctx, target)
 }
 
@@ -340,7 +342,7 @@ func (m Maintenance) stage(ctx context.Context, operation string) (MaintenanceRe
 				return out, err
 			}
 		}
-		snap, err := inspectMaintenance(ctx, target, manifest.MediaRoot, manifest.OriginalDir, manifest.Files)
+		snap, err := manifest.inspect(ctx, target)
 		if err != nil {
 			return out, err
 		}
@@ -453,7 +455,7 @@ func (manifest maintenanceManifest) verify(ctx context.Context, dir string) erro
 	if !maps.Equal(files, manifest.Files) {
 		return errMaintenanceCopy
 	}
-	snap, err := inspectMaintenance(ctx, dir, manifest.MediaRoot, manifest.OriginalDir, files)
+	snap, err := manifest.inspect(ctx, dir)
 	if err != nil {
 		return err
 	}
@@ -493,8 +495,18 @@ func (m Maintenance) Reconcile(ctx context.Context, review MaintenanceReview) (M
 	}
 	r := manifest.Registry
 	if r.Unknown > 0 || r.Unidentified > 0 || r.PendingDeliveries > 0 || r.PendingSelections > 0 ||
-		r.OpenIngests > 0 || r.SharedHashes > 0 || r.Unbound > 0 || len(r.Conflicts) > 0 {
+		r.OpenIngests > 0 || r.SharedHashes > 0 || len(r.Conflicts) > 0 {
 		return out, fmt.Errorf("%w. Resolve outstanding instance, job and file conflicts before dispatch", ErrMaintenance)
+	}
+	if r.Unbound > 0 {
+		if err := m.checkUnboundJobs(ctx, dir, manifest); err != nil {
+			return out, err
+		}
+	}
+	if manifest.Operation == "restore" && r.Attempts > 0 {
+		if err := manifest.checkRestoredPayloads(ctx, dir); err != nil {
+			return out, err
+		}
 	}
 	if manifest.Review == clearReview {
 		return manifest.MaintenanceReport, nil

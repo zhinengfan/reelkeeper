@@ -6,6 +6,7 @@ import (
 
 	"github.com/spf13/cobra"
 
+	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
@@ -13,14 +14,25 @@ func newPreflightCmd(global *globalOptions) *cobra.Command {
 	var mediaRoot string
 	cmd := &cobra.Command{
 		Use: "preflight", Args: cobra.NoArgs,
-		Short: "Check download history and conflicts without upgrading the registry",
+		Short: "Check download history, conflicts and legacy BT keys without changing files",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			report, err := store.InspectUpgrade(cmd.Context(), downloadDBPath(global), mediaRoot)
 			if err != nil {
 				return dbError(cmd, global, err)
 			}
+			base, err := rules.ReadSnapshot(resolveDataDir(global))
+			if err != nil {
+				return dbError(cmd, global, maintenanceError(err))
+			}
+			_, issues := legacySources(base)
 			if global.json {
-				return json.NewEncoder(cmd.OutOrStdout()).Encode(report)
+				return json.NewEncoder(cmd.OutOrStdout()).Encode(struct {
+					store.Preflight
+					LegacyBTIssues []string `json:"legacy_bt_issues,omitempty"`
+				}{report, issues})
+			}
+			for _, issue := range issues {
+				fmt.Fprintln(cmd.OutOrStdout(), issue)
 			}
 			fmt.Fprintf(cmd.OutOrStdout(), "Schema %d → %d. %d titles, %d jobs, %d unbound, %d conflicting episodes, %d cross-instance hashes.\n", report.Version, report.Target, report.Titles, report.Jobs, report.Unbound, len(report.Conflicts), report.SharedHashes)
 			fmt.Fprintf(cmd.OutOrStdout(), "Pending review: %d submissions, %d selections, %d ingests.\n", report.Unknown, report.PendingSelections, report.OpenIngests)

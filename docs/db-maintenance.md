@@ -16,7 +16,9 @@ rk db maintenance backup --config ./data --to ./backup \
 	--program-version v1.2.3 --media-root /srv/media --json
 ```
 
-单独记下输出的 `migration_id` 和 `backup_time`。把编号赋给下面的 `id`。核对作品、任务、尝试、文件绑定数量和 `external_work` 中的原实例。
+先看预检报告。预检会列出缺键和重复键，不登录服务，也不需要账号变量。发现冲突时预检仍可返回 0。若有 `legacy_bt_issues`，按 `bt[0]`、`bt[1]` 等位置核对原配置，处理冲突后再升级。
+
+单独记下备份输出的 `migration_id` 和 `backup_time`。把编号赋给下面的 `id`。核对作品、任务、尝试、文件绑定数量和 `external_work` 中的原实例。
 
 ```bash
 id='替换为本次迁移编号'
@@ -30,8 +32,8 @@ rk db maintenance verify --config ./backup --migration "$id" --json
 如果 `sources.yaml` 里仍有 `bt[]`，升级前逐项检查。
 
 1. 对照原部署核实每个 `key`、Prowlarr 和 qBittorrent 地址、下载目录及分类。检查原启动参数是否覆盖了路径或分类。离线命令无法推断临时覆盖值，也无法确认某个地址背后仍是原设备。
-2. 在升级进程中提供原环境变量。每项的 `apikey_env`、`username_env` 和 `password_env` 都要指向非空变量。省略变量名时依次使用 `PROWLARR_API_KEY`、`QB_USERNAME` 和 `QB_PASSWORD`。只在配置里写变量名，别把凭据值或 `${变量}` 写进旧条目。升级不会登录或请求服务。
-3. 核对在途任务。已有绑定保持原样。有尝试记录时，实例、目录和分类必须与记录一致。没有尝试记录时，只有原配置中恰好有一个可核实的旧实例才补绑定。多个候选或只有新版默认值时，命令会报告任务编号并停在维护模式。
+2. 升级或核对恢复库的未绑定任务时，提供原环境变量。每项的 `apikey_env`、`username_env` 和 `password_env` 都要指向非空变量。省略变量名时依次使用 `PROWLARR_API_KEY`、`QB_USERNAME` 和 `QB_PASSWORD`。只在配置里写变量名，别把凭据值或 `${变量}` 写进旧条目。
+3. 核对在途任务。已有绑定保持原样。有尝试记录时，实例、目录和分类必须与记录一致。没有尝试记录时，只有能确认尚未发送且原配置恰好有一个可核实的旧实例，升级才补绑定。多个候选或只有新版默认值时，保持停机。
 
 只有 `upgrade` 会把每项拆为一个索引器和一个下载器，分别写入 `indexers[]` 和 `downloaders[]`。两者沿用原 `key`，下载器驱动为 `qbittorrent`。全部旧项可用时，原顺序中的第一项继续接新单。
 
@@ -51,6 +53,8 @@ rk db maintenance restore --config ./backup --to ./restored \
 
 `upgrade` 在副本上迁至 v4。配置变更记录和数据库升级事件使用同一个 `migration_id`。核对新配置里的实例和 `default_downloader_id`。在 `--json` 报告中检查 `registry.unbound_jobs`。
 
+`upgrade` 核实私有文件的 SHA-256 后，把指向原 `downloads/private/` 的绝对 `payload_ref` 改为文件名 `<摘要>.payload`，已完成任务也会转换。文件缺失、摘要不符或引用指向别处时，迁移会停止。新程序从副本的私有目录读取文件。放行后再次备份时，把 `--config` 指向升级目录，`--program-version` 换成新程序版本，并为 `--to` 选择新目录。
+
 `restore` 保留原库格式和配置，退回时使用配套的原程序。两种操作都先暂停派发。中断后保留现场，从已验证的备份另选新目录重做。不要删掉 `.rk-maintenance` 或手动复制放行记录。
 
 ## 核对外部工作
@@ -61,6 +65,14 @@ rk db maintenance restore --config ./backup --to ./restored \
 rk db check --config ./restored
 rk db maintenance verify --config ./restored --migration "$id" --json
 ```
+
+**有绝对载荷路径时，先核实挂载。** 旧版只识别绝对路径。`restore` 不改路径，`verify` 只核实副本内容。在隔离环境中把恢复副本挂到原程序使用的路径。用挂载后的路径替换下面的 `./restored`，启动原程序时也使用该路径。不要覆盖原库或借用原库的私有文件。原路径无法解析到恢复副本的 `downloads/private/` 目录时，`reconcile` 会拒绝放行。
+
+恢复数据库 v3 时，旧表没有 `route` 列，核对后 `registry.unbound_jobs` 仍显示原计数。核对只记录放行结果，不改旧库历史。有未绑定任务时，先确认以下条件。
+
+- 原 `bt[]` 只有一个可核实的实例。其他在途任务的实例、保存目录和分类也与它一致。
+- 每笔未绑定任务都没有尝试记录，且 `attempt_no` 为 0。搜索失败也可能增加次数。次数非零且缺少尝试记录时，仍无法确认未发送。
+- 任务还在请求或搜索阶段，或因空间不足、同集冲突而等待恢复到这些阶段。同集冲突仍存在时，继续停机。
 
 逐项核对以下内容。特别检查备份时间之后的操作，旧库里可能完全没有这些记录。
 

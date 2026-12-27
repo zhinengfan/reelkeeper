@@ -6,12 +6,14 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"maps"
 	"os"
 	"path/filepath"
 	"strings"
 	"testing"
 
 	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
 )
 
 func legacyBindingSQL(t *testing.T, dir, statement string) {
@@ -183,5 +185,85 @@ func TestLegacyBindingVerifyRejectsReplacedRoute(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(m.Target, maintenanceDir, manifestName)); !errors.Is(err, os.ErrNotExist) {
 		t.Fatal("untrusted bindings were sealed")
+	}
+}
+
+func TestReconcileRestoredV3UnboundJobs(t *testing.T) {
+	ctx := context.Background()
+	const requested = `INSERT INTO download_job(media_type,tmdb_id,season,episode,target_quality,state,created_at,updated_at,authorization)
+ VALUES('tv',7,1,1,'1080p','requested',2,3,'manual');`
+	for _, tc := range []struct {
+		name, changes string
+		allow         bool
+	}{
+		{"requested", "", true},
+		{"searching", "UPDATE download_job SET state='searching' WHERE id=2", true},
+		{"waiting for capacity", "UPDATE download_job SET state='waiting',resume_state='requested',wait_reason='capacity',next_attempt_at=30 WHERE id=2", true},
+		{"waiting for search", "UPDATE download_job SET state='waiting',resume_state='searching',wait_reason='capacity_candidate',next_attempt_at=30 WHERE id=2", true},
+		{"nonzero generation", "UPDATE download_job SET attempt_no=1 WHERE id=2", false},
+		{"queued without attempt", "UPDATE download_job SET state='queued' WHERE id=2", false},
+		{"pending receipt", "UPDATE download_job SET state='waiting',resume_state='queued',wait_reason='add_unknown',next_attempt_at=30 WHERE id=2", false},
+		{"conflicting state", "UPDATE download_job SET state='waiting',resume_state='searching',wait_reason='external_conflict',next_attempt_at=30 WHERE id=2", false},
+		{"other active instance", `INSERT INTO download_job(media_type,tmdb_id,season,episode,target_quality,state,created_at,updated_at,authorization,attempt_no)
+ VALUES('tv',7,1,3,'1080p','queued',2,3,'manual',1);
+ INSERT INTO download_attempt(job_id,generation,downloader_kind,downloader_instance_id,submission_state,created_at,updated_at)
+ VALUES(3,1,'bt','retired','pending',1,2)`, false},
+		{"other uncertain job", `INSERT INTO download_attempt(job_id,generation,downloader_kind,downloader_instance_id,submission_state,created_at,updated_at)
+ VALUES(1,1,'bt','original','unknown',1,2)`, false},
+		{"mixed evidence", `INSERT INTO download_job(media_type,tmdb_id,season,episode,target_quality,state,created_at,updated_at,authorization)
+ VALUES('tv',7,1,3,'1080p','downloading',2,3,'manual')`, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			src := maintenanceFixture(t, 3)
+			const source = `bt:
+  - key: original
+    url: https://index.example
+    downloader:
+      kind: qbittorrent
+      url: https://downloads.example
+      save_path: /downloads
+      category: tv
+`
+			if err := os.WriteFile(filepath.Join(src.Dir, rules.SourcesFile), []byte(source), 0600); err != nil {
+				t.Fatal(err)
+			}
+			legacyBindingSQL(t, src.Dir, requested+tc.changes)
+			m := src.makeBackup(t)
+			if _, err := m.Restore(ctx); err != nil {
+				t.Fatal(err)
+			}
+			before := registryDigests(t, filepath.Join(m.Dir, "registry.db"))
+			m.Dir = m.Target
+			if _, err := m.Reconcile(ctx, clearReview); !errors.Is(err, ErrMaintenance) {
+				t.Fatal("released without a verified legacy mapping")
+			}
+			m.ResolveLegacyBT = func(s *rules.Snapshot) (LegacyBTResolver, error) {
+				if s.Dir != m.Dir || string(s.Files[rules.SourcesFile]) != source {
+					return nil, errors.New("wrong configuration")
+				}
+				return func(a *registry.DownloadAttempt) (string, error) {
+					if a != nil && a.DownloaderInstanceID != "original" {
+						return "", errors.New("wrong instance")
+					}
+					return "original", nil
+				}, nil
+			}
+			pending := clearReview
+			pending.Downloaders = "accepted"
+			if _, err := m.Reconcile(ctx, pending); !errors.Is(err, ErrMaintenance) {
+				t.Fatal("external acceptance ignored")
+			}
+			report, err := m.Reconcile(ctx, clearReview)
+			if tc.allow {
+				if err != nil || report.Registry.Unbound != 1 || report.Registry.Version != 3 || CheckDispatch(m.Dir) != nil {
+					t.Fatal("unsubmitted legacy job was not released with its original history", err)
+				}
+			} else if !errors.Is(err, ErrMaintenance) || !errors.Is(CheckDispatch(m.Dir), ErrMaintenance) {
+				t.Fatal("unproven legacy work released", err)
+			}
+			if !maps.Equal(before, registryDigests(t, filepath.Join(m.Dir, "registry.db"))) {
+				t.Fatal("reconciliation changed the restored database")
+			}
+		})
 	}
 }
