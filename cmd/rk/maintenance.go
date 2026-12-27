@@ -123,8 +123,8 @@ func (m *maintainer) run(ctx context.Context) (*pipeline.MaintainReport, error) 
 		}
 		checks = append(checks, row)
 	}
-	for _, history := range cooling {
-		history.recordCooling(report)
+	for _, h := range cooling {
+		recordCooling(report, 1, h.reason, h.retryAt, h.failed)
 	}
 	favorites, others, deferred := pickMaintainWindow(pending, m.opts.limit, seed)
 	report.Deferred = deferred
@@ -133,8 +133,9 @@ func (m *maintainer) run(ctx context.Context) (*pipeline.MaintainReport, error) 
 		if err := ctx.Err(); err != nil {
 			return nil, err
 		}
-		if m.sourceBlocker() != nil {
-			report.Cooling += len(selected) - i + report.Deferred
+		if blocker := m.sourceBlocker(); blocker != nil {
+			left := len(selected) - i + report.Deferred
+			recordCooling(report, left, blocker.Reason, blocker.RetryAt, true)
 			report.Deferred = 0
 			break
 		}
@@ -244,7 +245,7 @@ func (m *maintainer) candidates(ctx context.Context, report *pipeline.MaintainRe
 					due = append(due, c)
 					continue
 				}
-				h.recordCooling(report)
+				recordCooling(report, 1, h.reason, h.retryAt, h.failed)
 				continue
 			}
 			if len(c.missing) > 0 {

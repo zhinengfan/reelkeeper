@@ -340,7 +340,13 @@ func TestSearchBackoffSurvivesMetadataReview(t *testing.T) {
 	// Two unvisited seasons get the first two metadata checks.
 	seedAvailableWithEpisode(t, env, 62, "Complete A", 62, nil)
 	seedAvailableWithEpisode(t, env, 63, "Complete B", 63, nil)
-	for _, checked := range []int{2, 1} {
+	for _, checked := range []int{2, 1, 0} {
+		if checked == 0 {
+			// A new gap wakes the title, but the source is still rate limited.
+			if err := stack.store.UpsertEpisode(t.Context(), &registry.Episode{TMDBID: 61, Season: 1, Episode: 3}); err != nil {
+				t.Fatal(err)
+			}
+		}
 		m, held := run()
 		if m.MetadataChecked != checked || len(m.Rows) != checked || m.Failed != 0 || requests.Load() != 1 ||
 			slices.ContainsFunc(m.Rows, func(row pipeline.MaintainRow) bool { return row.Reason != "access_denied" }) {
