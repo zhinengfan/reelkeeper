@@ -6,7 +6,6 @@ import (
 	"encoding/hex"
 	"errors"
 	"path/filepath"
-	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 )
@@ -32,6 +31,34 @@ type DeliveryBinding struct {
 // restores pending, but does not consume the provider retry budget.
 const DeliveryNotSent = "not_sent"
 
+const HandoffDigestMismatch = "handoff_digest"
+
+// Close only a local copy. A remote send or an explicit file selection must
+// never be released as a side effect of rejecting an automatic handoff.
+func rejectHandoff(ctx context.Context, tx *sql.Tx, job registry.DownloadJob, attempt int64) error {
+	if job.State != registry.JobDownloading {
+		return ErrInvalidTransition
+	}
+	res, err := tx.ExecContext(ctx, `UPDATE download_delivery SET state='failed',version=version+1,updated_at=unixepoch()
+ WHERE attempt_id=?1 AND phase='fetch' AND state='submitted'
+ AND NOT EXISTS (SELECT 1 FROM download_delivery WHERE attempt_id=?1 AND phase='transfer')
+ AND EXISTS (SELECT 1 FROM download_attempt a JOIN download_job j ON j.id=a.job_id
+   WHERE a.id=?1 AND a.job_id=?2 AND a.generation=?3 AND a.downloader_kind='pan' AND a.submission_state='submitted'
+   AND (j.authorization='intent' OR (j.route!='' AND json_extract(j.route,'$.handoff') IS NULL)))`,
+		attempt, job.ID, job.AttemptNo)
+	if err != nil {
+		return err
+	}
+	if count, err := res.RowsAffected(); err != nil {
+		return err
+	} else if count != 1 {
+		return ErrInvalidTransition
+	}
+	_, err = tx.ExecContext(ctx, `UPDATE download_attempt SET submission_state='failed',external_state=?,updated_at=unixepoch() WHERE id=?`,
+		HandoffDigestMismatch, attempt)
+	return err
+}
+
 func deliveryDigest(value string) bool {
 	_, err := hex.DecodeString(value)
 	return len(value) == 64 && err == nil
@@ -49,17 +76,32 @@ func (s DownloadSubmission) validateDelivery(a registry.DownloadAttempt) error {
 	return nil
 }
 
+const priorTransfers = ` FROM download_attempt a
+ JOIN download_attempt p ON p.id<a.id AND p.downloader_kind=a.downloader_kind
+ AND p.downloader_instance_id=a.downloader_instance_id AND p.category=a.category AND p.external_id=a.external_id
+ JOIN download_delivery d ON d.attempt_id=p.id
+ WHERE a.id=? AND d.phase='transfer' AND d.state='confirmed'`
+
+// Several retries may have checked the same receipt. Only its first confirmed
+// attempt holds the selection that was actually sent to the provider.
+func (s *Store) DeliveryOrigin(ctx context.Context, step registry.DeliveryStep) (ref, sha string, err error) {
+	err = s.db.QueryRowContext(ctx, `SELECT p.payload_ref,p.payload_sha256`+priorTransfers+`
+ AND d.receipt_ref=? AND d.receipt_sha256=? ORDER BY p.id LIMIT 1`,
+		step.AttemptID, step.ReceiptRef, step.ReceiptSHA256).Scan(&ref, &sha)
+	if errors.Is(err, sql.ErrNoRows) {
+		err = ErrNotFound
+	}
+	return
+}
+
 func (b DeliveryBinding) insert(ctx context.Context, tx *sql.Tx, a registry.DownloadAttempt, at int64) error {
 	if b.Transfer {
 		state := registry.SubmissionPending
 		var ref, sha string
 		// A retry gets its own fetch. Recheck the original target before
 		// fetching a file version already transferred to the same account.
-		err := tx.QueryRowContext(ctx, `SELECT d.receipt_ref,d.receipt_sha256
- FROM download_attempt p JOIN download_delivery d ON d.attempt_id=p.id
- WHERE p.downloader_kind=? AND p.downloader_instance_id=? AND p.category=? AND p.external_id=?
- AND d.phase='transfer' AND d.state='confirmed'
- ORDER BY p.id DESC LIMIT 1`, a.DownloaderKind, a.DownloaderInstanceID, a.Category, a.ExternalID).Scan(&ref, &sha)
+		err := tx.QueryRowContext(ctx, `SELECT d.receipt_ref,d.receipt_sha256`+priorTransfers+`
+ ORDER BY p.id DESC LIMIT 1`, a.ID).Scan(&ref, &sha)
 		if err == nil {
 			if !deliveryDigest(sha) || ref != sha+".payload" {
 				return ErrInvalidTransition
@@ -94,7 +136,7 @@ func (s *Store) DeliveryStep(ctx context.Context, attempt int64, phase string) (
 // A lower floor can admit a previously undersized file. Changing preferences
 // cannot revive corrupt media or reset an exhausted phase of the same grant.
 func (s *Store) DeliveryExclusions(ctx context.Context, job registry.DownloadJob, minWidth, minHeight int) (map[string]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT a.external_id,
+	rows, err := s.db.QueryContext(ctx, `SELECT CASE WHEN e.error_class='handoff_digest' THEN a.payload_sha256 ELSE a.external_id END,
  CASE WHEN e.state='rejected' THEN 'delivery_policy' ELSE j.error_class END
  FROM download_job j JOIN download_attempt a ON a.job_id=j.id
  JOIN download_attempt_episode e ON e.attempt_id=a.id
@@ -123,7 +165,7 @@ func (s *Store) DeliveryExclusions(ctx context.Context, job registry.DownloadJob
 
 // A send marker commits before calling the provider. Receipt updates can finish
 // after revocation, but an ambiguous outcome cannot become pending again.
-func (s *Store) AdvanceDelivery(ctx context.Context, before registry.DeliveryStep, jobVersion int64, to, ref, sha string) (registry.DeliveryStep, error) {
+func (s *Store) AdvanceDelivery(ctx context.Context, before registry.DeliveryStep, jobVersion int64, to, ref, sha string, now int64) (registry.DeliveryStep, error) {
 	var out registry.DeliveryStep
 	outcome := to
 	check := outcome == DeliveryNotSent || outcome == registry.SubmissionUnknown && ref == ""
@@ -199,7 +241,6 @@ func (s *Store) AdvanceDelivery(ctx context.Context, before registry.DeliverySte
 		default:
 			return ErrInvalidTransition
 		}
-		now := time.Now().Unix()
 		if _, err = tx.ExecContext(ctx, `UPDATE download_delivery SET state=?, version=version+1,
 		checks=checks+?,receipt_ref=?,receipt_sha256=?,updated_at=? WHERE attempt_id=? AND phase=?`,
 			to, check, ref, sha, now, a.ID, current.Phase); err != nil {
@@ -216,13 +257,15 @@ func (s *Store) AdvanceDelivery(ctx context.Context, before registry.DeliverySte
 				a.SubmittedAt = nil
 			}
 		}
-		if _, err = tx.ExecContext(ctx, `UPDATE download_attempt SET submission_state=?,submit_count=?,
-			submitted_at=?,last_seen_at=?,updated_at=?,external_state=?
-			WHERE id=?`, to, a.SubmitCount, a.SubmittedAt, now, now, current.Phase+"_"+outcome, a.ID); err != nil {
-			return err
-		}
 		out, err = readDelivery(ctx, tx, a.ID, current.Phase)
 		if err != nil {
+			return err
+		}
+		// Closed jobs use the current phase's budget and clock. A fetch
+		// starts its own budget even if the transfer needed several checks.
+		if _, err = tx.ExecContext(ctx, `UPDATE download_attempt SET submission_state=?,submit_count=?,
+			submitted_at=?,last_seen_at=?,updated_at=?,external_state=?,rechecks=?
+			WHERE id=?`, to, a.SubmitCount, a.SubmittedAt, now, now, current.Phase+"_"+outcome, out.Checks, a.ID); err != nil {
 			return err
 		}
 		_, err = appendEventTx(ctx, tx, "download.delivery."+outcome, map[string]any{"job_id": a.JobID, "attempt_id": a.ID, "phase": current.Phase, "instance": a.DownloaderInstanceID})

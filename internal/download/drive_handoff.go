@@ -25,6 +25,7 @@ import (
 const maxDeliveryMetadata = 64 << 10
 
 var errDeliveryFile = errors.New("download: handoff file or completion evidence is missing, unsafe or changed")
+var errHandoffDigest = errors.New("download: handoff digest does not match the completed file")
 
 type completion struct {
 	DriveID string `json:"drive"`
@@ -161,7 +162,7 @@ func (s deliverySpec) copy(ctx context.Context, d Drive, dst io.Writer) (string,
 		return "", err
 	}
 	sum := hex.EncodeToString(h.Sum(nil))
-	if n != s.Bytes || s.SHA256 != "" && s.SHA256 != sum || !s.unchanged(src) {
+	if n != s.Bytes || !s.unchanged(src) {
 		return "", errDeliveryFile
 	}
 	reopened, err := root.OpenRegular(name)
@@ -171,6 +172,9 @@ func (s deliverySpec) copy(ctx context.Context, d Drive, dst io.Writer) (string,
 	defer reopened.Close()
 	if !s.unchanged(reopened) {
 		return "", errDeliveryFile
+	}
+	if s.SHA256 != "" && s.SHA256 != sum {
+		return "", errHandoffDigest
 	}
 	return sum, nil
 }

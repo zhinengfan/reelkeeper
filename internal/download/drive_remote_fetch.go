@@ -23,7 +23,7 @@ func (r *Runner) advanceCloudFetch(ctx context.Context, j registry.DownloadJob, 
 	if err != nil || transfer.State != registry.SubmissionConfirmed {
 		return r.waitDelivery(ctx, j, "transfer_unconfirmed", 1)
 	}
-	record, err := r.transferRecord(ctx, transfer, spec.Remote)
+	record, _, err := r.transferRecord(ctx, j, transfer, spec)
 	if err != nil {
 		return r.waitDelivery(ctx, j, "delivery_record", 1)
 	}
@@ -127,25 +127,31 @@ func (r *Runner) reconcileRemote(ctx context.Context, j registry.DownloadJob, a 
 		err = r.cfg.Store.RecordClosedProbe(ctx, a, r.now().Unix(), true)
 		return err == nil, err
 	}
-	if r.delivery.Client == nil {
-		return false, r.cfg.Store.RecordClosedProbe(ctx, a, r.now().Unix(), false)
-	}
 	if transfer.State != registry.SubmissionConfirmed {
-		err = r.inspectTransfer(ctx, j, spec.Remote, transfer)
+		step = transfer
+	}
+	if (step.State != registry.SubmissionSubmitted && step.State != registry.SubmissionUnknown) || !r.remoteCheckDue(step) {
+		return false, nil
+	}
+	if r.delivery.Client == nil {
+		err = drive.ErrOfficialUnsupported
+	} else if step.Phase == registry.DeliveryTransfer {
+		err = r.inspectTransfer(ctx, j, spec, transfer)
 	} else {
-		input, e := r.transferRecord(ctx, transfer, spec.Remote)
-		if e != nil {
-			return false, e
-		}
+		var input transferReceipt
+		input, _, err = r.transferRecord(ctx, j, transfer, spec)
 		dir := filepath.Dir(r.deliveryPath(j, a, spec))
 		var f drive.OfficialFetch
-		f, err = r.delivery.Client.InspectFetch(ctx, input.Target, dir)
+		if err == nil {
+			f, err = r.delivery.Client.InspectFetch(ctx, input.Target, dir)
+		}
 		if err == nil {
 			_, err = r.recordFetchedFile(ctx, j, step, dir, input.Target, f)
 		}
 	}
 	if err != nil {
-		return false, r.cfg.Store.RecordClosedProbe(ctx, a, r.now().Unix(), false)
+		_, err = r.recordRemote(ctx, j, step, registry.SubmissionUnknown, nil)
+		return false, err
 	}
 	return true, nil
 }

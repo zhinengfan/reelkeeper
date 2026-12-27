@@ -62,6 +62,19 @@ func (s deliverySpec) versionID(provider string) string {
 	return fmt.Sprintf("%x", sha256.Sum256([]byte(key)))
 }
 
+func (s deliverySpec) excludedHandoff(provider string, excluded map[string]string) bool {
+	if len(excluded) == 0 {
+		return false
+	}
+	if excluded[s.versionID(provider)] != "" {
+		return true
+	}
+	// A false declaration identifies only this manifest and file binding.
+	// A replacement may legitimately have the originally declared digest.
+	raw, _ := json.Marshal(s)
+	return excluded[fmt.Sprintf("%x", sha256.Sum256(raw))] != ""
+}
+
 type deliveryCandidate struct {
 	Next   string
 	Drive  Drive
@@ -118,7 +131,7 @@ func (r *Runner) searchDelivery(ctx context.Context, j registry.DownloadJob, aut
 		if spec.Bytes == 0 {
 			continue
 		}
-		if spec.Bytes > auth.config.MaxEpisodeBytes() || auth.quality.Rejection(spec.Quality) != "" || excluded[spec.versionID(d.Provider)] != "" {
+		if spec.Bytes > auth.config.MaxEpisodeBytes() || auth.quality.Rejection(spec.Quality) != "" || spec.excludedHandoff(d.Provider, excluded) {
 			if reason == "delivery_missing" {
 				reason = "delivery_policy"
 			}

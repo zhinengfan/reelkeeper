@@ -59,28 +59,33 @@ func TestDeliveryLostReceiptSurvivesCancellation(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.AdvanceDelivery(ctx, fetch, j.Version, registry.SubmissionSubmitted, "", ""); !errors.Is(err, store.ErrInvalidTransition) {
+	if _, err = s.AdvanceDelivery(ctx, fetch, j.Version, registry.SubmissionSubmitted, "", "", pair.Job.UpdatedAt); !errors.Is(err, store.ErrInvalidTransition) {
 		t.Fatalf("fetch before transfer %v", err)
 	}
-	sent, err := s.AdvanceDelivery(ctx, transfer, j.Version, registry.SubmissionSubmitted, "", "")
+	sent, err := s.AdvanceDelivery(ctx, transfer, j.Version, registry.SubmissionSubmitted, "", "", pair.Job.UpdatedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.AdvanceDelivery(ctx, transfer, j.Version, registry.SubmissionSubmitted, "", ""); !errors.Is(err, store.ErrVersionConflict) {
+	if _, err = s.AdvanceDelivery(ctx, transfer, j.Version, registry.SubmissionSubmitted, "", "", pair.Job.UpdatedAt); !errors.Is(err, store.ErrVersionConflict) {
 		t.Fatal("duplicate external action")
 	}
 	closed, err := s.TransitionJob(ctx, j.ID, j.Version, registry.JobCanceled, registry.JobTransition{})
 	if err != nil {
 		t.Fatal(err)
 	}
-	unknown, err := s.AdvanceDelivery(ctx, sent, j.Version, registry.SubmissionUnknown, "", "")
+	checkedAt := closed.UpdatedAt + 60
+	unknown, err := s.AdvanceDelivery(ctx, sent, j.Version, registry.SubmissionUnknown, "", "", checkedAt)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.AdvanceDelivery(ctx, unknown, j.Version, registry.SubmissionPending, "", ""); !errors.Is(err, store.ErrInvalidTransition) {
+	a, err := s.GetAttempt(ctx, pair.Attempt.ID)
+	if err != nil || a.Rechecks != 1 || unknown.Checks != a.Rechecks || a.LastSeenAt == nil || *a.LastSeenAt != checkedAt || unknown.UpdatedAt != checkedAt {
+		t.Fatal("closed recovery lost the phase check or its timestamp", err)
+	}
+	if _, err = s.AdvanceDelivery(ctx, unknown, j.Version, registry.SubmissionPending, "", "", checkedAt); !errors.Is(err, store.ErrInvalidTransition) {
 		t.Fatal("ambiguous transfer replayed")
 	}
-	if _, err = s.AdvanceDelivery(ctx, unknown, j.Version, store.DeliveryNotSent, "", ""); !errors.Is(err, store.ErrInvalidTransition) {
+	if _, err = s.AdvanceDelivery(ctx, unknown, j.Version, store.DeliveryNotSent, "", "", checkedAt); !errors.Is(err, store.ErrInvalidTransition) {
 		t.Fatal("an unknown delivery was treated as definitely unsent")
 	}
 	if _, err = s.CreateJob(ctx, tvJob(413, 1, 2, "2160p")); !errors.Is(err, store.ErrExists) {
@@ -89,7 +94,7 @@ func TestDeliveryLostReceiptSurvivesCancellation(t *testing.T) {
 	if err = s.ResolveSubmission(ctx, pair.Attempt.ID, closed.Version, "ended"); err != nil {
 		t.Fatal(err)
 	}
-	if _, err = s.AdvanceDelivery(ctx, unknown, j.Version, registry.SubmissionUnknown, "", ""); !errors.Is(err, store.ErrVersionConflict) {
+	if _, err = s.AdvanceDelivery(ctx, unknown, j.Version, registry.SubmissionUnknown, "", "", checkedAt); !errors.Is(err, store.ErrVersionConflict) {
 		t.Fatal("late callback overwrote resolution")
 	}
 	if _, err = s.CreateJob(ctx, tvJob(413, 1, 2, "2160p")); err != nil {
@@ -105,15 +110,15 @@ func TestDeliveryNotSentRestoresOnlyOneMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	for failures, outcome := range []string{registry.SubmissionPending, store.DeliveryNotSent} {
-		sent, err := s.AdvanceDelivery(ctx, step, pair.Job.Version, registry.SubmissionSubmitted, "", "")
+		sent, err := s.AdvanceDelivery(ctx, step, pair.Job.Version, registry.SubmissionSubmitted, "", "", pair.Job.UpdatedAt)
 		if err != nil {
 			t.Fatal(err)
 		}
-		step, err = s.AdvanceDelivery(ctx, sent, pair.Job.Version, outcome, "", "")
+		step, err = s.AdvanceDelivery(ctx, sent, pair.Job.Version, outcome, "", "", pair.Job.UpdatedAt)
 		if err != nil || step.State != registry.SubmissionPending || step.Checks != failures {
 			t.Fatalf("outcome=%s checks=%d err=%v", outcome, step.Checks, err)
 		}
-		if _, err := s.AdvanceDelivery(ctx, sent, pair.Job.Version, outcome, "", ""); !errors.Is(err, store.ErrVersionConflict) {
+		if _, err := s.AdvanceDelivery(ctx, sent, pair.Job.Version, outcome, "", "", pair.Job.UpdatedAt); !errors.Is(err, store.ErrVersionConflict) {
 			t.Fatal("duplicate rollback escaped the version check")
 		}
 		a, err := s.GetAttempt(ctx, pair.Attempt.ID)
@@ -136,12 +141,12 @@ func TestDeliveryExclusionsUseMeasuredDimensions(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			sent, err := s.AdvanceDelivery(ctx, fetch, j.Version, registry.SubmissionSubmitted, "", "")
+			sent, err := s.AdvanceDelivery(ctx, fetch, j.Version, registry.SubmissionSubmitted, "", "", pair.Job.UpdatedAt)
 			if err != nil {
 				t.Fatal(err)
 			}
 			digest := strings.Repeat("d", 64)
-			if _, err := s.AdvanceDelivery(ctx, sent, j.Version, registry.SubmissionConfirmed, digest+".payload", digest); err != nil {
+			if _, err := s.AdvanceDelivery(ctx, sent, j.Version, registry.SubmissionConfirmed, digest+".payload", digest, pair.Job.UpdatedAt); err != nil {
 				t.Fatal(err)
 			}
 			j, err = s.TransitionJob(ctx, j.ID, j.Version, registry.JobVerifying, registry.JobTransition{})
@@ -188,15 +193,15 @@ func TestDeliveryConfirmsEachStepOnce(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
-			sent, err := s.AdvanceDelivery(ctx, step, j.Version, registry.SubmissionSubmitted, "", "")
+			sent, err := s.AdvanceDelivery(ctx, step, j.Version, registry.SubmissionSubmitted, "", "", pair.Job.UpdatedAt)
 			if err != nil {
 				t.Fatal(err)
 			}
-			done, err := s.AdvanceDelivery(ctx, sent, j.Version, registry.SubmissionConfirmed, ack+".payload", ack)
+			done, err := s.AdvanceDelivery(ctx, sent, j.Version, registry.SubmissionConfirmed, ack+".payload", ack, pair.Job.UpdatedAt)
 			if err != nil {
 				t.Fatal(err)
 			}
-			if _, err = s.AdvanceDelivery(ctx, done, j.Version, registry.SubmissionSubmitted, "", ""); !errors.Is(err, store.ErrInvalidTransition) {
+			if _, err = s.AdvanceDelivery(ctx, done, j.Version, registry.SubmissionSubmitted, "", "", pair.Job.UpdatedAt); !errors.Is(err, store.ErrInvalidTransition) {
 				t.Fatal("confirmed step submitted twice")
 			}
 		}

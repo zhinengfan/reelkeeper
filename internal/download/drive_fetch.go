@@ -10,6 +10,7 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
+	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
 type stagedDelivery struct {
@@ -77,10 +78,11 @@ func (s deliverySpec) stage(ctx context.Context, d Drive, dst string) (stagedDel
 	if err == nil {
 		err = out.Sync()
 	}
-	if closeErr := out.Close(); err != nil || closeErr != nil {
-		return stagedDelivery{}, errDeliveryFile
+	closeErr := out.Close()
+	if err != nil {
+		return stagedDelivery{}, err
 	}
-	if os.Link(tmp, dst) != nil || os.Chmod(dst, 0644) != nil || libraryfile.SyncDir(dir) != nil {
+	if closeErr != nil || os.Link(tmp, dst) != nil || os.Chmod(dst, 0644) != nil || libraryfile.SyncDir(dir) != nil {
 		return stagedDelivery{}, errDeliveryFile
 	}
 	return stageEvidence(ctx, dst, s.Bytes, s.SHA256)
@@ -104,26 +106,30 @@ func (r *Runner) advanceDelivery(ctx context.Context, j registry.DownloadJob) (r
 	if r.prepareDelivery(dir) != nil {
 		return r.waitDelivery(ctx, j, "staging_filesystem", 1)
 	}
-	if j.State == registry.JobQueued {
-		if spec.Remote != nil {
-			if r.delivery.Client == nil {
-				return r.waitDelivery(ctx, j, "drive_unavailable", 1)
-			}
-			return r.advanceTransfer(ctx, j, a, spec, auth.config)
-		}
+	if j.State == registry.JobQueued && spec.Remote == nil {
 		out, err := r.transition(ctx, j, registry.JobDownloading, registry.JobTransition{})
 		return out, "handoff", err
 	}
-	step, err := r.cfg.Store.DeliveryStep(ctx, a.ID, registry.DeliveryFetch)
+	phase := registry.DeliveryFetch
+	if j.State == registry.JobQueued {
+		phase = registry.DeliveryTransfer
+	}
+	step, err := r.cfg.Store.DeliveryStep(ctx, a.ID, phase)
 	if err != nil {
 		return j, "delivery_receipt", err
 	}
-	if step.State == registry.SubmissionConfirmed {
+	if phase == registry.DeliveryFetch && step.State == registry.SubmissionConfirmed {
 		return r.acceptDelivery(ctx, j, a, spec, step)
 	}
 	if spec.Remote != nil {
+		if step.State == registry.SubmissionUnknown && !r.remoteCheckDue(step) {
+			return r.waitRemoteCheck(ctx, j, step, phase+"_unknown")
+		}
 		if r.delivery.Client == nil {
 			return r.waitDelivery(ctx, j, "drive_unavailable", 1)
+		}
+		if phase == registry.DeliveryTransfer {
+			return r.advanceTransfer(ctx, j, a, spec, auth.config, step)
 		}
 		return r.advanceCloudFetch(ctx, j, a, spec, auth.config, step, dir)
 	}
@@ -146,7 +152,10 @@ func (r *Runner) advanceDelivery(ctx context.Context, j registry.DownloadJob) (r
 		if ctx.Err() != nil {
 			return j, "handoff_interrupted", ctx.Err()
 		}
-		if _, err := r.cfg.Store.AdvanceDelivery(ctx, step, j.Version, registry.SubmissionPending, "", ""); err != nil {
+		if errors.Is(err, errHandoffDigest) && r.handoff == nil && a.DownloaderKind == rules.SourceKindPan {
+			return r.rejectFile(ctx, j, a, registry.DownloadAttemptEpisode{}, store.HandoffDigestMismatch, true)
+		}
+		if _, err := r.cfg.Store.AdvanceDelivery(ctx, step, j.Version, registry.SubmissionPending, "", "", r.now().Unix()); err != nil {
 			return j, "delivery_receipt", err
 		}
 		return r.waitDelivery(ctx, j, "handoff_changed", 1)
@@ -158,7 +167,7 @@ func (r *Runner) reserveDelivery(ctx context.Context, j registry.DownloadJob, a 
 	if out, reason, err := r.deliveryReady(ctx, j, a, spec, cfg); reason != "" || err != nil {
 		return step, out, reason, err
 	}
-	sent, err := r.cfg.Store.AdvanceDelivery(ctx, step, j.Version, registry.SubmissionSubmitted, "", "")
+	sent, err := r.cfg.Store.AdvanceDelivery(ctx, step, j.Version, registry.SubmissionSubmitted, "", "", r.now().Unix())
 	if err != nil {
 		return step, j, "delivery_reservation", err
 	}
@@ -174,7 +183,7 @@ func (r *Runner) reserveDelivery(ctx context.Context, j registry.DownloadJob, a 
 		}
 		reason = "maintenance"
 	}
-	_, resetErr := r.cfg.Store.AdvanceDelivery(context.WithoutCancel(ctx), sent, j.Version, registry.SubmissionPending, "", "")
+	_, resetErr := r.cfg.Store.AdvanceDelivery(context.WithoutCancel(ctx), sent, j.Version, registry.SubmissionPending, "", "", r.now().Unix())
 	return sent, out, reason, errors.Join(err, resetErr)
 }
 
@@ -210,7 +219,7 @@ func (r *Runner) confirmFetch(ctx context.Context, j registry.DownloadJob, a reg
 	if err != nil {
 		return j, "delivery_receipt", err
 	}
-	step, err = r.cfg.Store.AdvanceDelivery(ctx, step, j.Version, registry.SubmissionConfirmed, saved.Ref, saved.SHA256)
+	step, err = r.cfg.Store.AdvanceDelivery(ctx, step, j.Version, registry.SubmissionConfirmed, saved.Ref, saved.SHA256, r.now().Unix())
 	if err != nil {
 		return j, "delivery_receipt", err
 	}
@@ -263,6 +272,6 @@ func (r *Runner) reconcileDelivery(ctx context.Context, j registry.DownloadJob, 
 	if err != nil {
 		return false, err
 	}
-	_, err = r.cfg.Store.AdvanceDelivery(ctx, step, j.Version, registry.SubmissionFailed, "", "")
+	_, err = r.cfg.Store.AdvanceDelivery(ctx, step, j.Version, registry.SubmissionFailed, "", "", r.now().Unix())
 	return err == nil, err
 }

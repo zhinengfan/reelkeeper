@@ -169,9 +169,15 @@ func requireFreeBinding(ctx context.Context, tx *sql.Tx, job registry.DownloadJo
 // Reject the current binding and release it in the same transaction as the
 // transition back to search. A restart must never resume the rejected file.
 func rejectDownloadFile(ctx context.Context, tx *sql.Tx, job registry.DownloadJob, next registry.JobState, opts registry.JobTransition) error {
-	if (job.State != registry.JobVerifying && job.State != registry.JobQueued) ||
-		(next != registry.JobFailed && (next != registry.JobWaiting || opts.ResumeState != registry.JobSearching)) ||
+	if (next != registry.JobFailed && (next != registry.JobWaiting || opts.ResumeState != registry.JobSearching)) ||
 		opts.ErrorClass == "" || opts.AttemptNo != nil {
+		return fmt.Errorf("invalid rejection for job %d: %w", job.ID, ErrInvalidTransition)
+	}
+	if opts.ErrorClass == HandoffDigestMismatch {
+		if err := rejectHandoff(ctx, tx, job, opts.RejectedAttempt); err != nil {
+			return err
+		}
+	} else if job.State != registry.JobVerifying && job.State != registry.JobQueued {
 		return fmt.Errorf("invalid rejection for job %d: %w", job.ID, ErrInvalidTransition)
 	}
 	res, err := tx.ExecContext(ctx, `UPDATE download_attempt_episode SET state='rejected',error_class=?,measured_quality=?,measured_width=?,measured_height=?,updated_at=unixepoch()
