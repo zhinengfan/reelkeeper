@@ -414,3 +414,31 @@ func TestSnapshotRotationInterruption(t *testing.T) {
 		})
 	}
 }
+
+func TestFirstSnapshotDuringInventory(t *testing.T) {
+	dir := snapshotFixture(t)
+	path := filepath.Join(dir, "db-snapshots")
+	if err := os.Mkdir(path, 0700); err != nil {
+		t.Fatal(err)
+	}
+	lock, err := os.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer lock.Close()
+	if err := unix.Flock(int(lock.Fd()), unix.LOCK_SH); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() {
+		time.Sleep(25 * time.Millisecond)
+		done <- unix.Flock(int(lock.Fd()), unix.LOCK_UN)
+	}()
+	report, err := RegistrySnapshotIfDue(context.Background(), dir, time.Now())
+	if unlockErr := <-done; unlockErr != nil {
+		t.Fatal(unlockErr)
+	}
+	if err != nil || report.Created == nil || len(report.Snapshots) != 1 {
+		t.Fatal("inventory prevented first snapshot", err)
+	}
+}

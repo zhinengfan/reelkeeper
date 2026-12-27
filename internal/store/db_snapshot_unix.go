@@ -273,6 +273,32 @@ func (r *SnapshotReport) space(path string) error {
 	return nil
 }
 
+func (req snapshotRequest) lock(ctx context.Context, fd int) error {
+	mode := unix.LOCK_EX
+	if req.list {
+		mode = unix.LOCK_SH
+	}
+	// Give the scheduled copy a short window to outlast a status read.
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for {
+		if err := ctx.Err(); err != nil {
+			return err
+		}
+		err := unix.Flock(fd, mode|unix.LOCK_NB)
+		if err == nil {
+			return nil
+		}
+		if req.cutoff.IsZero() || !errors.Is(err, unix.EWOULDBLOCK) || !time.Now().Before(deadline) {
+			return fmt.Errorf("%w: %w", ErrSnapshotLock, err)
+		}
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+	}
+}
+
 func (r *SnapshotReport) run(ctx context.Context, dir string, request snapshotRequest) error {
 	var source string
 	if !request.list {
@@ -300,8 +326,8 @@ func (r *SnapshotReport) run(ctx context.Context, dir string, request snapshotRe
 	if stat.Mode&0777 != 0700 || int(stat.Uid) != os.Geteuid() {
 		return ErrSnapshotDirectory
 	}
-	if err = unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB); err != nil {
-		return fmt.Errorf("%w: %w", ErrSnapshotLock, err)
+	if err = request.lock(ctx, fd); err != nil {
+		return err
 	}
 	if err = r.scan(ctx, request, fd); err != nil {
 		if ctx.Err() != nil {

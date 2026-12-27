@@ -574,6 +574,14 @@ func TestLostRegistryStopsNewWrites(t *testing.T) {
 			} else if err := os.Mkdir(remnant, 0700); err != nil {
 				t.Fatal(err)
 			}
+			if name == "downloads" {
+				if err := CheckDispatch(dir); err != nil {
+					t.Fatal("empty download directory blocked first setup", err)
+				}
+				if err := os.Mkdir(filepath.Join(remnant, "private"), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if err := CheckDispatch(dir); !errors.Is(err, want) {
 				t.Errorf("dispatch without original registry: %v", err)
 			}

@@ -106,7 +106,7 @@ func newServeCmd(global *globalOptions) *cobra.Command {
 
 func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) error {
 	dir := resolveDataDir(global)
-	if err := store.CheckServe(ctx, dir); err != nil {
+	if err := store.CheckStartup(ctx, dir); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {

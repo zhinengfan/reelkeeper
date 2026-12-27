@@ -89,16 +89,16 @@ func CheckConfigWrite(ctx context.Context, dir string) error {
 	return checkVersionBeforeWrite(ctx, filepath.Join(dir, "registry.db"))
 }
 
-// CheckServe preserves playback during a registry outage. Known incompatible
-// versions must stop before opening the panel or recovering configuration.
-func CheckServe(ctx context.Context, dir string) error {
+// CheckStartup blocks known version mismatches. Individual commands still
+// diagnose missing columns and unreadable files, and playback can degrade.
+func CheckStartup(ctx context.Context, dir string) error {
 	if err := CheckDispatch(dir); err != nil {
 		return err
 	}
 	if err := checkVersionBeforeWrite(ctx, filepath.Join(dir, "registry.db")); errors.Is(err, errWrongVersion) {
 		return err
 	}
-	return ctx.Err()
+	return nil
 }
 
 func checkDispatchFile(path string, beforeOpen bool) error {
@@ -137,18 +137,23 @@ func checkNewRegistry(path string) error {
 	evidence := []string{path + "-wal", path + "-shm", path + "-journal"}
 	if filepath.Base(path) == "registry.db" {
 		dir := filepath.Dir(path)
-		for _, name := range []string{"db-snapshots", "downloads"} {
-			evidence = append(evidence, filepath.Join(dir, name))
-		}
+		evidence = append(evidence, filepath.Join(dir, "db-snapshots"), filepath.Join(dir, "downloads"))
 	}
 	for _, name := range evidence {
-		if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
-			// Another process may just have created the database and its WAL.
-			if db, err := os.Lstat(path); err == nil && db.Mode().IsRegular() && db.Size() > 0 {
-				return nil
-			}
-			return ErrRegistryLost
+		info, err := os.Lstat(name)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
 		}
+		if err == nil && info.IsDir() && info.Name() == "downloads" {
+			if files, err := os.ReadDir(name); err == nil && len(files) == 0 {
+				continue
+			}
+		}
+		// Another process may just have created the database and its WAL.
+		if db, err := os.Lstat(path); err == nil && db.Mode().IsRegular() && db.Size() > 0 {
+			return nil
+		}
+		return ErrRegistryLost
 	}
 	return nil
 }

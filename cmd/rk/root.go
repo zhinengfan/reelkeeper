@@ -127,7 +127,11 @@ func setCommandDefaults(cmd *cobra.Command, started *bool) {
 			*started = true
 			if !offlineCommand(cmd) && cmd.CommandPath() != "rk serve" {
 				global := globalFlags(cmd)
-				if err := store.CheckConfigWrite(cmd.Context(), resolveDataDir(global)); err != nil {
+				check := store.CheckStartup
+				if cmd.CommandPath() == "rk rules apply" || cmd.CommandPath() == "rk rules rollback" {
+					check = store.CheckConfigWrite
+				}
+				if err := check(cmd.Context(), resolveDataDir(global)); err != nil {
 					return dbError(cmd, global, err)
 				}
 			}
