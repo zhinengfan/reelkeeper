@@ -145,9 +145,7 @@ func TestCommitDownloadIngestTransactionBExactlyOnce(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if committed.State != registry.IngestCommitted {
-		t.Fatalf("committed=%+v", committed)
-	}
+	assertCommittedIngest(t, s, ctx, committed)
 	artifacts, err := s.ListArtifactsByPath(ctx, "/media/show.mkv")
 	if err != nil || len(artifacts) != 1 {
 		t.Fatalf("artifacts=%+v err=%v", artifacts, err)

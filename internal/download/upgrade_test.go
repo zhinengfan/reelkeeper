@@ -400,13 +400,13 @@ func TestUpgradeRechecksSaveIntentAfterPublication(t *testing.T) {
 func TestUpgradeResumesAfterRollbackBeforeJobTransition(t *testing.T) {
 	f := managedOriginal(t)
 	startManagedUpgrade(t, f)
-	runUpgradeTo(t, f, "published")
+	runUpgradeTo(t, f, "prepared")
 	next := upgradeIngest(t, f)
-	rollback, err := f.st.RollbackIngest(f.ctx, next.ID, next.Version, "withdrawn")
-	if err != nil {
+	if err := os.Link(f.finalPath, *next.RollbackArchivePath); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Remove(next.FinalPath); err != nil {
+	rollback, err := f.st.RollbackIngest(f.ctx, next.ID, next.Version, "withdrawn")
+	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := f.st.TransitionIngest(f.ctx, next.ID, rollback.Version, registry.IngestRolledBack, "withdrawn"); err != nil {

@@ -27,20 +27,17 @@ var knownIngestStates = map[IngestState]struct{}{
 	IngestRolledBack:  {},
 }
 
-// ingestTransitions is the legal ingest graph. A direct rollback from a
-// prepared/published/committed row is allowed because a single compensation
-// step may be the only safe action; rolling_back remains available when the
-// caller wants to persist the intent before touching files.
+// Only a preparation can be rolled back. Published files await registration
+// or inspection, and a committed row is retained as provenance.
 var ingestTransitions = map[IngestState][]IngestState{
 	IngestPrepared:    {IngestPublished, IngestRollingBack, IngestRolledBack},
-	IngestPublished:   {IngestCommitted, IngestRollingBack, IngestRolledBack},
-	IngestCommitted:   {IngestRollingBack, IngestRolledBack},
+	IngestPublished:   {IngestCommitted},
 	IngestRollingBack: {IngestRolledBack},
 }
 
 // Terminal reports a state with no outgoing edge.
 func (s IngestState) Terminal() bool {
-	return s == IngestRolledBack
+	return s == IngestRolledBack || s == IngestCommitted
 }
 
 // ValidIngestTransition reports whether from -> to is a legal ingest move.
