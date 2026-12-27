@@ -65,7 +65,11 @@ func TestRegistryColumns(t *testing.T) {
 		typ := reflect.TypeOf(model)
 		for i := 0; i < typ.NumField(); i++ {
 			field := typ.Field(i)
-			name := table + "." + field.Tag.Get("db")
+			column := field.Tag.Get("db")
+			if column == "-" {
+				continue
+			}
+			name := table + "." + column
 			ft := field.Type
 			if (ft.Kind() == reflect.Pointer) != nullable[name] {
 				t.Errorf("%s: nullable=%t but field is %s", name, nullable[name], ft)
