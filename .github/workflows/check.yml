@@ -32,6 +32,8 @@ jobs:
         with:
           go-version: '1.22.x'
       - run: bash scripts/check.sh
+      - name: Verify concurrent snapshot rotation at the storage limit
+        run: go test -mod=readonly -tags integration -count=1 -v ./internal/store -run '^TestSnapshotLargeRotation$'
   pansearch:
     if: >-
       github.event.label.name == 'ci:verify' &&

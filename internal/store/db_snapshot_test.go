@@ -107,8 +107,10 @@ func TestSnapshotCrashAndLock(t *testing.T) {
 	if err = unix.Flock(int(lock.Fd()), unix.LOCK_EX); err != nil {
 		t.Fatal(err)
 	}
-	if r, err := RegistrySnapshotIfDue(ctx, dir, first.Created.CreatedAt.Add(24*time.Hour)); !errors.Is(err, ErrSnapshotLock) || r.Created != nil {
-		t.Fatal("automatic creation bypassed a manual lock", r, err)
+	probeCtx, cancel := context.WithTimeout(ctx, 200*time.Millisecond)
+	defer cancel()
+	if r, err := RegistrySnapshotIfDue(probeCtx, dir, first.Created.CreatedAt.Add(24*time.Hour)); !errors.Is(err, ErrSnapshotLock) || r.Created != nil {
+		t.Fatal("expected a busy lock while a manual backup owns the directory", err)
 	}
 	tmp, err := os.CreateTemp(first.Directory, ".pending-")
 	if err != nil {

@@ -278,7 +278,6 @@ func (req snapshotRequest) lock(ctx context.Context, fd int) error {
 	if req.list {
 		mode = unix.LOCK_SH
 	}
-	// Give the scheduled copy a short window to outlast a status read.
 	deadline := time.Now().Add(500 * time.Millisecond)
 	for {
 		if err := ctx.Err(); err != nil {
@@ -289,6 +288,13 @@ func (req snapshotRequest) lock(ctx context.Context, fd int) error {
 			return nil
 		}
 		if req.cutoff.IsZero() || !errors.Is(err, unix.EWOULDBLOCK) || !time.Now().Before(deadline) {
+			return fmt.Errorf("%w: %w", ErrSnapshotLock, err)
+		}
+		// A shared lock can coexist with a status read, never with a backup.
+		if err := unix.Flock(fd, unix.LOCK_SH|unix.LOCK_NB); err != nil {
+			return fmt.Errorf("%w: %w", ErrSnapshotLock, err)
+		}
+		if err := unix.Flock(fd, unix.LOCK_UN); err != nil {
 			return fmt.Errorf("%w: %w", ErrSnapshotLock, err)
 		}
 		select {

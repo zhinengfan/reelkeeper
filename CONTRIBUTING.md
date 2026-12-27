@@ -42,6 +42,12 @@ go test -mod=readonly -tags ffmpeg -count=1 -run '^Test(FFmpegServeFavoriteFollo
 
 Linux 镜像检查还会在 amd64 和 arm64 容器中执行这两项测试。内置搜索的清单、许可和负载检查见[网盘搜索开发说明](docs/pansearch.md)。
 
+快照轮换的集成测试会占用较多临时空间。最大一组会同时保留一个 256 MiB 数据库和四份同等大小的副本。Linux CI 会单独执行这项检查。本机复测前请确认临时目录有足够空间。
+
+```bash
+go test -mod=readonly -tags integration -count=1 -v ./internal/store -run '^TestSnapshotLargeRotation$'
+```
+
 只在允许请求真实数据源时运行 `make verify`。它还需要 Python 3。脚本先执行本地检查，再用临时目录访问豆瓣和 Bangumi。设置了 `MIKAN_BASE` 时，脚本还会请求指定的 RSS 服务。
 
 需要在构建时注明版本时，先设置 `VERSION`。下面两种方式都使用当前 Git 提交。Docker 构建上下文不包含 `.git`。
