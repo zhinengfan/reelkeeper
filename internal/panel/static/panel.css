@@ -272,6 +272,8 @@ details p + label, .grid, .credentials, .credentials label + label, .instance, .
 .badge.pending { color: var(--warning); background: #fff4db; }
 .badge.off { color: var(--muted); background: #edf1f1; }
 .plans { padding-left: 22px; }
+#favorite-choice { border: 0; margin: 0; padding: 0; }
+#favorite-choice button { margin-top: 14px; }
 #favorites > strong, #takeover { display: block; margin: 14px 0; }
 dialog {
   padding: 28px 32px;

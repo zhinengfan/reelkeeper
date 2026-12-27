@@ -1,4 +1,4 @@
-import { $, driveDestination, element, groups, drivers } from "./editor.js";
+import { $, button, driveDestination, element, groups, drivers } from "./editor.js";
 
 const reasons = {
   new_service_id_required: "服务地址、类型或网盘身份已变。请添加新实例，保留旧实例以便核对。",
@@ -12,7 +12,7 @@ const reasons = {
   config_audit_failed: "设置已保存，但审计记录未完成。请检查审计目录。",
   credential_retirement_failed: "新设置已保存，但旧凭据未清除。请检查服务私有目录。",
   favorite_setup_pending: "收藏设置尚未生效，请检查登记库与账号授权后刷新。",
-  favorite_review_required: "收藏清单或账号需要重新核对。请刷新状态，重新预览接管范围。",
+  favorite_review_required: "收藏清单或账号需要重新核对。请刷新状态，重新预览。",
   favorite_identity_unverified: "无法确认收藏账号。请检查飞牛影视地址、签名凭据与同步开关。",
   sync_incomplete: "未完整读取飞牛影视的收藏和播放记录。已保存成功读取的部分，下轮继续同步。",
   favorite_incomplete: "收藏列表不完整。等同步成功后再试，原有记录会保留。",
@@ -220,6 +220,8 @@ function stageRows(box, report, preview) {
 export function waitingForApply(status, revision) {
   if (status.revision !== revision || status.reason || status.restart_required) return false;
   if (status.running_revision !== revision) return true;
+  if (status.stages?.sync?.interval_seconds > 0 &&
+      ["favorite_sync_required", "favorite_syncing", "favorite_baseline_pending"].includes(status.favorites?.reason)) return true;
   const snapshot = status.business_health?.snapshot;
   return !snapshot?.last_attempt_at &&
     (snapshot?.state === "missing" || snapshot?.inventory_error === "snapshot_locked");
@@ -376,7 +378,7 @@ const skipped = {
   episode_dates_missing: "缺少播出日期", episode_unaired: "尚未播出", local_present: "已有正片",
   active_job: "已有任务", manual_decision: "保留手动决定", withdrawal: "已撤下", exclusion: "已排除",
   favorite_season_not_allowed: "不在允许的季内", favorite_season_unknown: "季号未知",
-  favorite_unmatched: "未匹配作品", favorite_unregistered: "作品未登记", favorite_movie: "电影暂不支持自动保存",
+  favorite_special: "特别篇暂不支持自动保存", favorite_unmatched: "未匹配作品", favorite_unregistered: "作品未登记", favorite_movie: "电影暂不支持自动保存",
   route_permission: "规则未授权", channel_not_allowed: "渠道未获授权",
   capacity: "空间不足", capacity_unknown: "无法读取媒体目录剩余空间",
   downloader_required: "缺少可用下载器", download_config_invalid: "下载设置无效",
@@ -407,7 +409,70 @@ function favoriteEstimate(box, estimate) {
   box.append(lines);
 }
 
-export function favoriteSummary(box, favorites) {
+function favoriteTitle(row) {
+  const year = row.year ? "（" + row.year + "）" : "";
+  return (row.title && row.title !== "Untitled" ? row.title : "未命名作品") + year + (row.tmdb_id ? " · TMDB " + row.tmdb_id : "");
+}
+
+function favoritePicker(favorites, onMatch) {
+  const pending = favorites.pending;
+  const targets = favorites.targets || [];
+  const source = element("select", "");
+  for (const item of pending) {
+    source.append(element("option", "", favoriteTitle(item) + " · " + item.id.slice(0, 8)));
+  }
+  const target = element("select", "", element("option", "", "请选择同一部剧集"));
+  for (const row of targets) target.append(element("option", "", favoriteTitle(row)));
+  const selected = () => pending[source.selectedIndex];
+  const choice = () => targets[target.selectedIndex - 1];
+  const help = hint("");
+  help.setAttribute("aria-live", "polite");
+  const confirm = button("预览匹配", () => {
+    if (selected().can_match && choice()) onMatch({ id: selected().id, tmdb_id: choice().tmdb_id });
+  });
+  const label = element("label", "", "对应的已登记剧集", target);
+  const update = () => {
+    const row = selected();
+    const scope = row.authorized ? "已授权跟随" : "尚未授权跟随";
+    const advice = row.media_type === "movie" ? skipped.favorite_movie : row.can_match ? (targets.length ? "飞牛未提供作品编号，请手动核对。" : "请先登记对应剧集，再刷新状态。") :
+      row.reason === "favorite_unregistered" ? "飞牛已提供作品编号。请先登记该作品，再同步收藏。" :
+      (skipped[row.reason] || "当前无法手动匹配。");
+    help.textContent = scope + "。" + advice;
+    label.hidden = confirm.hidden = !row.can_match || !targets.length;
+    target.selectedIndex = 0;
+    confirm.disabled = true;
+  };
+  source.onchange = update;
+  target.onchange = () => { confirm.disabled = !choice(); };
+  update();
+  const fields = element("fieldset", "", element("label", "", "飞牛收藏", source), help, label, confirm);
+  fields.id = "favorite-choice";
+  return element("details", "", element("summary", "", "核对未匹配的收藏", element("span", "", pending.length + " 条")), fields);
+}
+
+export function matchReview(favorites, selection) {
+  const match = favorites?.match;
+  const item = favorites?.pending?.find(row => row.id === selection.id);
+  const target = favorites?.targets?.find(row => row.tmdb_id === selection.tmdb_id);
+  if (!item?.can_match || !target || !match?.confirm || match.id !== selection.id ||
+      match.tmdb_id !== selection.tmdb_id || match.authorized !== item.authorized) return;
+  const body = element("div", "",
+    element("p", "", "飞牛收藏 · " + favoriteTitle(item) + " · " + item.id.slice(0, 8)),
+    element("p", "", "对应剧集 · " + favoriteTitle(target)));
+  if (match.action === "none") {
+    const effect = match.reason === "favorite_takeover_required" ? "原有收藏仍需单独接管。" :
+      match.reason ? (skipped[match.reason] || reason(match.reason)) : "保留现有设置。";
+    body.append(element("p", "note", "仅记录匹配，不改变保存计划。" + effect));
+  } else {
+    if (!match.authorized || !match.seasons?.length || !["create", "update"].includes(match.action)) return;
+    const operation = match.action === "create" ? "建立" : "更新";
+    body.append(element("p", "note", "将" + operation + "跟随计划，保存第 " + match.seasons.join("、") + " 季已播出的缺集。"));
+  }
+  body.append(hint("确认时会重新读取收藏并核对账号。作品或账号已变时，请刷新后重试。"));
+  return body;
+}
+
+export function favoriteSummary(box, favorites, onMatch) {
   const f = favorites;
   if (!f) {
     box.append(hint("尚无收藏记录。开启跟随后，请等首次完整同步再查看。"));
@@ -419,7 +484,11 @@ export function favoriteSummary(box, favorites) {
   if (!f.reason || f.count || f.takeover) {
     box.append(element("p", "", "共 " + f.count + " 条收藏，" + f.ignored + " 条原有收藏尚未接管。"));
   }
-  if (f.unmatched) box.append(element("p", "note", f.unmatched + " 条未匹配到已登记作品。请先让 Agent 核对作品，再确认保存范围。"));
+  if (onMatch && f.pending?.length && !f.reason) {
+    box.append(favoritePicker(f, onMatch));
+  } else if (f.unmatched) {
+    box.append(element("p", "note", f.unmatched + " 条收藏尚未匹配，不会自动保存。"));
+  }
   if (!f.takeover) return;
   const list = element("ul", "plans");
   for (const plan of f.plans || []) {

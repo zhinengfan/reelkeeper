@@ -101,7 +101,7 @@ import { officialURL } from "./drive.js";
 import { waitingForApply } from "./report.js";
 import { createHash, webcrypto } from "node:crypto";
 import { panSouNames, sourceFilter, validDriveFolder } from "./editor.js";
-import { previewReport } from "./report.js";
+import { matchReview, previewReport } from "./report.js";
 
 const saved = { revision: "new", running_revision: "new" };
 const check = snapshot => waitingForApply({ ...saved, business_health: { snapshot } }, "new");
@@ -112,6 +112,12 @@ assert.equal(check({ state: "unavailable", inventory_error: "verification_failed
 assert.equal(check({ state: "ok" }), false);
 assert.equal(waitingForApply({ ...saved, running_revision: "old" }, "new"), true);
 assert.equal(waitingForApply(saved, "earlier"), false);
+for (const reason of ["favorite_sync_required", "favorite_syncing", "favorite_baseline_pending"]) {
+  const reading = { ...saved, favorites: { reason }, stages: { sync: { interval_seconds: 60 } } };
+  assert.equal(waitingForApply(reading, "new"), true);
+  reading.stages.sync.interval_seconds = 0;
+  assert.equal(waitingForApply(reading, "new"), false);
+}
 
 const rows = ["plugin:one", "tg:two", "tg:three", "tg:four"].map((id, i) => ({ id, selectable: i !== 3 }));
 const filter = term => sourceFilter(term, rows, new Set(["tg:three"]));
@@ -162,6 +168,24 @@ assert.ok(!validDriveFolder("aliyun", "0"));
 globalThis.document = { createElement() {
   return { textContent: "", append(...items) { for (const item of items) this.textContent += item.textContent ?? item; } };
 } };
+const selection = { id: "0123456789ab", tmdb_id: 52 };
+function reviewMatch(match) {
+  return matchReview({
+    pending: [{ id: selection.id, title: "Harbor", can_match: true, authorized: !!match.authorized }],
+    targets: [{ tmdb_id: 52, title: "Port", year: 2024 }],
+    match: { ...selection, confirm: "private-proof", authorized: false, ...match }
+  }, selection)?.textContent;
+}
+const ignored = reviewMatch({ action: "none", reason: "favorite_takeover_required" });
+assert.match(ignored, /Harbor.*Port.*2024.*TMDB 52.*单独接管/);
+assert.doesNotMatch(ignored, /private-proof|0123456789ab/);
+assert.match(reviewMatch({ action: "none", authorized: true, reason: "manual_decision" }), /保留手动决定/);
+assert.match(reviewMatch({ action: "update", seasons: [2, 4], authorized: true }), /更新跟随计划.*2、4/);
+assert.match(reviewMatch({ action: "create", seasons: [2], authorized: true }), /建立跟随计划.*2/);
+for (const change of [{ confirm: "" }, { id: "stale" }, { tmdb_id: 53 }, { action: "create" }]) {
+  assert.equal(reviewMatch({ action: "none", ...change }), undefined);
+}
+
 function loginPreview(follow_change) {
   const box = document.createElement("div");
   const draft = { library: { sync: true, token: "fixture-login" } };

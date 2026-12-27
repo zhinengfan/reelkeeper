@@ -1,5 +1,5 @@
 import { $, button, editor, element, FieldError, groups } from "./editor.js";
-import { changes, enabledStages, favoriteSummary, previewReport, reason, runtime, showChecks, waitingForApply } from "./report.js";
+import { changes, enabledStages, favoriteSummary, matchReview, previewReport, reason, runtime, showChecks, waitingForApply } from "./report.js";
 import { driveDialog } from "./drive.js";
 
 const workspace = $("#workspace");
@@ -211,7 +211,8 @@ function updatePending() {
     $("#pending").append(element("p", "hint", "预览时将连接飞牛影视，核对账号并读取收藏列表。"));
   }
   if ($("#takeover")) $("#takeover").disabled = !!keys.length;
-  if ($("#takeover-hint")) $("#takeover-hint").hidden = !keys.length;
+  if ($("#favorite-choice")) $("#favorite-choice").disabled = !!keys.length;
+  if ($("#favorites-hint")) $("#favorites-hint").hidden = !keys.length;
 }
 
 function go(index) {
@@ -260,14 +261,17 @@ function mount(data, index) {
   }
   layout();
   const favorites = $("#favorites");
-  favorites.append(element("h2", "", "原有收藏"));
-  favoriteSummary(favorites, data.favorites);
+  favorites.append(element("h2", "", "收藏跟随"));
+  favoriteSummary(favorites, data.favorites, matchFavorite);
   if (data.favorites?.takeover) {
     const action = button("预览接管原有收藏", takeover);
     action.id = "takeover";
-    const help = element("p", "hint", "请先应用或撤销本页更改，接管原有收藏需单独确认。");
-    help.id = "takeover-hint";
-    favorites.append(action, help);
+    favorites.append(action);
+  }
+  if ($("#favorite-choice") || $("#takeover")) {
+    const help = element("p", "hint", "请先应用或撤销本页更改，再单独确认收藏匹配或接管。");
+    help.id = "favorites-hint";
+    favorites.append(help);
   }
   const changed = () => {
     $("#test-paths").checked = false;
@@ -280,7 +284,7 @@ function mount(data, index) {
     if (binding) drive.open(binding);
   });
   $("#editor").onchange = event => {
-    if (!["selected", "test-paths"].includes(event.target.id) &&
+    if (!event.target.closest("#favorites") && !["selected", "test-paths"].includes(event.target.id) &&
         event.target.matches("select, [type=checkbox], [type=radio]")) changed();
   };
   $("#editor").oninput = event => {
@@ -383,6 +387,19 @@ function checkNow() {
   });
 }
 
+function matchFavorite(match) {
+  if (dirty()) return;
+  const input = change({ match });
+  return perform("preview", "正在核对收藏与保存范围…", async () => {
+    const report = await request("preview", input);
+    if (report.reason) return notice(reason(report.reason));
+    const body = matchReview(report.favorites, match);
+    if (!body) return notice(reason("favorite_review_required"));
+    input.draft.match.confirm = report.favorites.match.confirm;
+    dialog("核对收藏匹配", body, "确认匹配", () => apply(input), "我已核对这是同一部剧集");
+  });
+}
+
 function takeover() {
   if (dirty()) return;
   const input = change({ takeover: status.favorites.takeover });
@@ -402,6 +419,7 @@ function apply(input) {
     const report = await request("apply", input);
     if (!report.applied) return notice(reason(report.reason));
     const saved = input.draft.check_now ? "已请求后台检查，请稍后刷新状态查看结果。" :
+      input.draft.match ? "已确认收藏与剧集的对应关系。" :
       input.draft.takeover ? "已接管原有收藏。" : "更改已保存。";
     disconnect();
     try {
