@@ -189,9 +189,8 @@ func (a *setupApplication) prepare(base *rules.Snapshot, d setup.Draft) (*setup.
 		}
 		stages.applyPolicy(policy.DownloadConfig())
 		if stages.Download.Interval > 0 {
-			if _, err := downloadDestination(plan.Sources, a.saves.opts.autoMediaRoot); err != nil {
-				stages.blockDownload(err)
-			}
+			targets, err := downloadDestinations(plan.Sources, a.saves.opts.autoMediaRoot, plan.Vault, a.saves.opts.downloadOverrides(), autoSourceTimeout)
+			stages.applyTargets(targets.boundOnly(), err)
 		}
 		return nil
 	})

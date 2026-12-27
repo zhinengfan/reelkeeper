@@ -40,7 +40,13 @@ func (s *saveStatus) applyPolicy(policy rules.DownloadRules) {
 	}
 }
 
-func (s *saveStatus) blockDownload(err error) {
+func (s *saveStatus) applyTargets(boundOnly bool, err error) {
+	if err == nil {
+		if boundOnly && s.Plan.Interval > 0 {
+			s.Plan.block("downloader_required")
+		}
+		return
+	}
 	reason := "download_config_invalid"
 	if errors.Is(err, errNoBTSource) {
 		reason = "downloader_required"
@@ -380,12 +386,12 @@ func (c *saveController) build(ctx context.Context) *saveCycle {
 	if state.Download.Interval == 0 {
 		return cycle
 	}
-	runner, _, err := buildDownloadRunner(downloadWiringDeps{
+	runner, wiring, err := buildDownloadRunner(downloadWiringDeps{
 		Policy: policy, Store: st, DataDir: dir, SourcesPath: path, MediaRoot: opts.autoMediaRoot, Health: cycle.health,
 		SavePath: opts.downloadSavePath, Category: opts.downloadCategory,
 	})
+	cycle.status.applyTargets(wiring.BoundOnly, err)
 	if err != nil {
-		cycle.status.blockDownload(err)
 		log.Printf("rk serve: save execution unavailable (%s)", cycle.status.Download.Reason)
 		return cycle
 	}

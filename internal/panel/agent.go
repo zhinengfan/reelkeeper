@@ -116,7 +116,7 @@ func (w AgentWhy) Sanitized() AgentWhy {
 		"intent_stale", "intent_changed", "intent_not_active_on", "route_permission", "authorization", "channel_not_allowed",
 		"favorite_season_not_allowed", "favorite_unmatched", "favorite_sync_required", "favorite_syncing",
 		"favorite_disabled", "favorite_baseline_pending", "favorite_identity_unverified", "favorite_incomplete",
-		"favorite_removal_unconfirmed", "favorite_unavailable", "manual_delivery_required",
+		"favorite_removal_unconfirmed", "favorite_unavailable", "manual_delivery_required", "downloader_required",
 		"local_present", "local_changed", "local_conflict", "local_unmanaged", "local_missing", "local_quality_unknown",
 		"target_met", "target_quality_unknown", "repair_disabled", "repair_grace", "upgrade_path_conflict",
 		"capacity", "capacity_candidate", "quality_unspecified", "quality_policy_changed", "quality_unknown",

@@ -94,6 +94,8 @@ func planExplanation(report decision.Report, grant registry.SaveDecision) panel.
 		}
 	}
 	switch why.Reason {
+	case "downloader_required":
+		why.NextStep = "check_downloader"
 	case "route_permission", "channel_not_allowed", "intent_stale", "intent_changed", "favorite_unmatched", "favorite_season_not_allowed":
 		why.NextStep = "review_plan"
 	case "local_present", "target_met":

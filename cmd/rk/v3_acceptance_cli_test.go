@@ -6,12 +6,15 @@ import (
 	"fmt"
 	"path/filepath"
 	"reflect"
+	"slices"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/download"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
+	"github.com/zhinengfan/reelkeeper/internal/setup"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
@@ -332,5 +335,61 @@ func TestV3AcceptanceEndTorrentNeedsIdlePack(t *testing.T) {
 	}
 	if err := f.stack.store.CheckTorrentInstance(f.ctx, "b", rel.hash); err != nil {
 		t.Fatal(err)
+	}
+}
+
+func TestV3AcceptanceUnavailableDefault(t *testing.T) {
+	rel := v3Torrent("1080p", 2)
+	f := newV3Run(t, false, rel)
+	f.rules(t, v3Rules("bt", "1080p"))
+	devices, rest, _ := strings.Cut(f.sources, "drives:\n")
+	_, indexes, _ := strings.Cut(rest, "indexers:\n")
+	f.sources = devices + "indexers:\n" + indexes
+	f.open(t, "a")
+	f.follow(t, 2)
+	f.plan(t, 2)
+	f.until(t, map[int]registry.JobState{2: registry.JobDownloading})
+	f.a.finish(t, rel, 0)
+
+	t.Setenv("WIRING_B_PASS", "")
+	first, second, _ := strings.Cut(f.sources, "  - {id: b,")
+	f.sources = first + "  - {id: b," + strings.Replace(second, "WIRING_QB_PASS", "WIRING_B_PASS", 1)
+	f.open(t, "b")
+	ctrl := newSaveController(&globalOptions{config: f.dir}, &serveOptions{autoMediaRoot: f.media, autoInterval: time.Hour, downloadInterval: time.Minute})
+	cycle := ctrl.build(f.ctx)
+	defer cycle.stack.Close()
+	if cycle.ops == nil || cycle.status.Download.Interval == 0 || cycle.status.Plan.Reason != "downloader_required" {
+		t.Fatalf("old device unavailable or new orders enabled: %+v", cycle.status)
+	}
+	app, err := newSetupApplication(ctrl)
+	if err != nil {
+		t.Fatal(err)
+	}
+	snapshot, err := rules.ReadSnapshot(f.dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, preview, err := app.prepare(snapshot, setup.Draft{Schedule: &setup.Schedule{Enabled: true, TimeZone: "UTC"}})
+	if err != nil || preview.Plan != cycle.status.Plan || preview.Download != cycle.status.Download {
+		t.Fatalf("preview and running scheduler disagree: %+v, %v", preview, err)
+	}
+	f.sync(t)
+	f.episode(t, 3, strPtr("20240101"))
+	report := f.plan(t)
+	if !slices.ContainsFunc(report.Skipped, func(skip download.PlanSkip) bool {
+		return skip.Episode == 3 && skip.Reason == "downloader_required"
+	}) {
+		t.Fatalf("new BT work not blocked: %v", report.Skipped)
+	}
+	f.until(t, map[int]registry.JobState{2: registry.JobCompleted})
+	f.library(t, map[string]string{"Harbor Lights S02E02.1080p.mp4": rel.contents[0]}, 1)
+	if f.a.counts()["torrents/add"] != 1 || len(f.b.counts()) != 0 {
+		t.Fatal("missing credentials redirected a task or contacted the wrong downloader")
+	}
+	t.Setenv("WIRING_B_PASS", wiringQBPass)
+	f.open(t, "b")
+	f.sync(t)
+	if job := f.plan(t, 3).Created[0]; download.BoundBTInstanceID(job) != "b" {
+		t.Fatal("new tasks did not return to the configured default")
 	}
 }

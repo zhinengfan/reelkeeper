@@ -25,7 +25,7 @@ type Runner struct {
 }
 
 func New(cfg Config) (*Runner, error) {
-	if cfg.Policy == nil || cfg.Store == nil || cfg.Adapter == nil && len(cfg.Drives) == 0 {
+	if cfg.Policy == nil || cfg.Store == nil || cfg.Adapter == nil && len(cfg.Drives) == 0 && len(cfg.Instances) == 0 {
 		return nil, errors.New("download: policy, store and a delivery channel are required")
 	}
 	for name, path := range map[string]string{

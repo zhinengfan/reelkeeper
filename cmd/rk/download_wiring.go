@@ -45,6 +45,7 @@ type downloadWiringDeps struct {
 // downloadWiringResult describes what was built. It contains no credentials:
 // only the env var *names* are ever reported when one is missing.
 type downloadWiringResult struct {
+	BoundOnly  bool
 	InstanceID string
 	Kind       string
 	SavePath   string
@@ -52,19 +53,72 @@ type downloadWiringResult struct {
 	Summary    string
 }
 
-func downloadDestination(sources *config.Sources, mediaRoot string) (string, error) {
+type downloadTargets struct {
+	mediaRoot string
+	instances map[string]download.Instance
+	target    download.Instance
+	indexers  []config.Indexer
+	drives    []download.Drive
+	warnings  []string
+}
+
+func (t downloadTargets) boundOnly() bool {
+	return t.target.Driver == nil && len(t.drives) == 0 && len(t.instances) > 0
+}
+
+func downloadDestinations(sources *config.Sources, mediaRoot string, vault config.Credentials, overrides setup.DownloadOverrides, timeout time.Duration) (downloadTargets, error) {
+	var out downloadTargets
 	if len(sources.BT) == 0 && len(sources.Downloaders) == 0 &&
 		!slices.ContainsFunc(sources.Drives, func(d config.Drive) bool { return !d.Disabled }) {
-		return "", errNoBTSource
+		return out, errNoBTSource
 	}
 	mediaRoot = strings.TrimSpace(mediaRoot)
 	if mediaRoot == "" {
 		mediaRoot = strings.TrimSpace(sources.FNTv.MediaRoot)
 	}
 	if !filepath.IsAbs(mediaRoot) {
-		return "", errors.New("download wiring: media root must be an absolute path (--media-root or fntv.media_root)")
+		return out, errors.New("download wiring: media root must be an absolute path (--media-root or fntv.media_root)")
 	}
-	return filepath.Clean(mediaRoot), nil
+	out.mediaRoot = filepath.Clean(mediaRoot)
+	catalog := sources.Services
+	if len(sources.BT) > 0 {
+		if len(catalog.Downloaders) > 0 || len(catalog.Indexers) > 0 {
+			return out, errors.New("download wiring: migrate bt[] before adding separate downloaders and indexers")
+		}
+		var err error
+		catalog, err = legacyBT(sources.BT, vault, timeout, overrides.SavePath, overrides.Category)
+		catalog.Drives = sources.Drives
+		if err != nil {
+			return out, err
+		}
+	}
+	if err := catalog.Validate(); err != nil {
+		return out, err
+	}
+	out.indexers = catalog.Indexers
+	out.drives, out.warnings = configuredDrives(catalog, vault)
+	out.instances = make(map[string]download.Instance)
+	var defaultErr error
+	for _, d := range catalog.Downloaders {
+		d = overrides.Resolve(d)
+		driver, err := buildDriver(d, vault, timeout)
+		if err != nil {
+			if d.ID == catalog.DefaultDownloaderID {
+				defaultErr = fmt.Errorf("downloader %s: %w", d.ID, err)
+			}
+			out.warnings = append(out.warnings, fmt.Sprintf("downloader %s unavailable", d.ID))
+			continue
+		}
+		out.instances[d.ID] = download.Instance{Driver: driver, SavePath: d.SavePath, Category: d.Category, Identity: d.Identity()}
+	}
+	if len(out.instances) == 0 && len(out.drives) == 0 {
+		if defaultErr != nil {
+			return out, defaultErr
+		}
+		return out, errNoBTSource
+	}
+	out.target = out.instances[catalog.DefaultDownloaderID]
+	return out, nil
 }
 
 func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWiringResult, error) {
@@ -77,11 +131,6 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 	if err != nil {
 		return nil, result, invalidArgument("download wiring: %s: %w", sourcesPath, err)
 	}
-	mediaRoot, err := downloadDestination(sources, deps.MediaRoot)
-	if err != nil {
-		return nil, result, err
-	}
-
 	timeout := deps.Timeout
 	if timeout <= 0 {
 		timeout = autoSourceTimeout
@@ -95,24 +144,14 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 	lockDir := filepath.Join(dataDir, "downloads", "locks")
 
 	vault := config.Credentials{DataDir: dataDir}
-	catalog := sources.Services
-	legacy := len(sources.BT) > 0
-	if legacy {
-		if len(catalog.Downloaders) > 0 || len(catalog.Indexers) > 0 {
-			return nil, result, errors.New("download wiring: migrate bt[] before adding separate downloaders and indexers")
-		}
-		catalog, err = legacyBT(sources.BT, vault, timeout, deps.SavePath, deps.Category)
-		catalog.Drives = sources.Drives
-		if err != nil {
-			return nil, result, err
-		}
-	}
-	if err := catalog.Validate(); err != nil {
+	overrides := setup.DownloadOverrides{SavePath: deps.SavePath, Category: deps.Category}
+	targets, err := downloadDestinations(sources, deps.MediaRoot, vault, overrides, timeout)
+	if err != nil {
 		return nil, result, err
 	}
-	drives, warnings := configuredDrives(catalog, vault)
+	target, drives, warnings := targets.target, targets.drives, targets.warnings
 	var indexes download.Indexers
-	for _, i := range catalog.Indexers {
+	for _, i := range targets.indexers {
 		if i.Disabled {
 			continue
 		}
@@ -122,24 +161,6 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 			continue
 		}
 		indexes = append(indexes, download.ReleaseIndex{ID: i.ID, Client: client})
-	}
-	instances := map[string]download.Instance{}
-	overrides := setup.DownloadOverrides{SavePath: deps.SavePath, Category: deps.Category}
-	for _, d := range catalog.Downloaders {
-		d = overrides.Resolve(d)
-		driver, err := buildDriver(d, vault, timeout)
-		if err != nil {
-			if d.ID == catalog.DefaultDownloaderID && len(drives) == 0 {
-				return nil, result, fmt.Errorf("downloader %s: %w", d.ID, err)
-			}
-			warnings = append(warnings, fmt.Sprintf("downloader %s unavailable", d.ID))
-			continue
-		}
-		instances[d.ID] = download.Instance{Driver: driver, SavePath: d.SavePath, Category: d.Category, Identity: d.Identity()}
-	}
-	target, ok := instances[catalog.DefaultDownloaderID]
-	if !ok && len(drives) == 0 {
-		return nil, result, errNoBTSource
 	}
 	loc := time.Local
 	if sources.Automation.TimeZone != "" {
@@ -152,9 +173,9 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 		ScanNotifier: scanAfterSave(dataDir, sources),
 		Location:     loc, RefreshDates: seasonDates(deps.Store, tmdb.Config{APIKey: tmdbKey(dataDir, sources, "")}),
 		Policy: deps.Policy, Store: deps.Store, Adapter: target.Driver, Drives: drives,
-		MediaRoot: mediaRoot, PrivateDir: privateDir, StagingDir: stagingDir, LockDir: lockDir,
-		SavePath: target.SavePath, Category: target.Category, Instances: instances,
-		LegacyDefault: legacy && len(catalog.Downloaders) == 1, FFprobePath: "ffprobe", FFMpegPath: "ffmpeg", Logger: rklog.Default(),
+		MediaRoot: targets.mediaRoot, PrivateDir: privateDir, StagingDir: stagingDir, LockDir: lockDir,
+		SavePath: target.SavePath, Category: target.Category, Instances: targets.instances,
+		LegacyDefault: len(sources.BT) > 0 && len(targets.instances) == 1, FFprobePath: "ffprobe", FFMpegPath: "ffmpeg", Logger: rklog.Default(),
 	}
 	for _, d := range drives {
 		if d.Official && d.Client != nil {
@@ -172,10 +193,14 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 	}
 	if target.Driver != nil {
 		result = downloadWiringResult{InstanceID: target.Driver.InstanceID(), Kind: target.Driver.Kind(), SavePath: target.SavePath, Category: target.Category}
-		result.Summary = fmt.Sprintf("BT executor ready: instance=%s category=%s downloaders=%d indexers=%d", result.InstanceID, result.Category, len(instances), len(indexes))
+		result.Summary = fmt.Sprintf("BT executor ready: instance=%s category=%s downloaders=%d indexers=%d", result.InstanceID, result.Category, len(targets.instances), len(indexes))
 		if !target.Driver.Capabilities().Submit {
 			result.Summary = fmt.Sprintf("BT requires manual file handoff for %s", result.InstanceID)
 		}
+	} else if targets.boundOnly() {
+		result.BoundOnly = true
+		result.Kind = rules.SourceKindBT
+		result.Summary = "BT can only continue jobs bound to an available downloader"
 	} else {
 		result.Kind = rules.SourceKindPan
 	}
