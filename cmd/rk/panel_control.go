@@ -107,6 +107,7 @@ func newAgentChangeCmd(global *globalOptions, name, short string) *cobra.Command
 		Use: name, Short: short,
 		Long: short + ". Changes require --request-id and --base-revision.\n" +
 			"Select a downloader or submit one action. Use --stdin for a single JSON draft instead of action flags.\n" +
+			"Check wakes enabled sync, planning and download stages. It may contact configured services.\n" +
 			"Preview also supports status and why. Use why with --tmdb, --season and --episode.\n" +
 			"Why reads the recorded blocker, original target and check times without contacting a downloader.",
 		Example: example,
@@ -141,7 +142,7 @@ func newAgentChangeCmd(global *globalOptions, name, short string) *cobra.Command
 	flags.StringVar(&change.BaseRevision, "base-revision", "", "Expected revision from rk agent status")
 	flags.StringVar(&change.RequestID, "request-id", "", "Unique change ID. Reuse only for the same change")
 	flags.StringVar(&draft.DefaultDownloaderID, "downloader", "", "Approved ID from rk agent status")
-	flags.StringVar(&action, "action", "", "submit, pause, retry or preference. Preview also accepts status and why")
+	flags.StringVar(&action, "action", "", "check, submit, pause, retry or preference. Preview also accepts status and why")
 	flags.Int64Var(&draft.TMDBID, "tmdb", 0, "TMDB ID for a submission or query")
 	flags.IntVar(&draft.Season, "season", 0, "Season for a submission or query")
 	flags.IntVar(&draft.Episode, "episode", 0, "Episode number. Omit to submit the season")

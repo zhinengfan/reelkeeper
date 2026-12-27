@@ -57,10 +57,13 @@ rk agent status --json
 
 草稿是一个 JSON 对象，最多 4096 字节。文件放在 Agent 自己的工作目录，写入文件不会触发执行。也可以用 `--downloader office` 替换 `--stdin` 和输入重定向。默认下载器的切换只影响新任务。
 
+想让服务现在检查一次时，把草稿内容改为 `{"action":"check"}`，获取最新修订号并使用新的请求号。预览返回 `check_ready`，确认后返回 `check_queued`。后台会合并同时到达的请求。稍后从 `rk agent status --json` 查看各阶段结果。若没有可运行的阶段，会返回 `schedule_disabled`。
+
 切换时，先看预览中的 `previous_downloader`。其中 `instance_id` 是原下载器，`count` 是仍依赖它的任务总数，`job_ids` 按任务号列出前 100 个。暂停和回执待核对的任务也在内。应用时会再查一次，重复同一请求号会返回首次保存的结果。只要还有任务，就让原下载器保持可用。
 
 | 用户要求 | 单个草稿示例 | 限制 |
 | --- | --- | --- |
+| 立即检查 | `{"action":"check"}` | 只唤醒已启用的同步、规划和下载阶段。可能访问已授权服务并执行保存任务。关闭的阶段保持关闭 |
 | 解释进度 | `{"action":"why","tmdb":123,"season":2,"episode":3}` | 只可预览 |
 | 补一集 | `{"action":"submit","tmdb":123,"season":2,"episode":3}` | 需匹配已授权计划或允许手动指定。省略 `episode` 会检查整季 |
 | 暂停 | `{"action":"pause","job_id":7,"if_version":2}` | 只限尚未提交的排队或搜索任务 |

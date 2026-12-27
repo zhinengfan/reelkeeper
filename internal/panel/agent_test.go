@@ -47,6 +47,7 @@ func TestAgentActions(t *testing.T) {
 		want  panel.AgentDraft
 	}{
 		{`{"action":"status"}`, panel.AgentDraft{Action: panel.ActionStatus}},
+		{`{"action":"check"}`, panel.AgentDraft{Action: panel.ActionCheck}},
 		{`{"action":"why","tmdb":123,"season":2,"episode":3}`, panel.AgentDraft{Action: panel.ActionWhy, TMDBID: 123, Season: 2, Episode: 3}},
 		{`{"action":"submit","tmdb":123,"season":2}`, panel.AgentDraft{Action: panel.ActionSubmit, TMDBID: 123, Season: 2}},
 		{`{"action":"submit","tmdb":123,"season":2,"episode":3,"inbox_id":"file_4"}`, panel.AgentDraft{Action: panel.ActionSubmit, TMDBID: 123, Season: 2, Episode: 3, InboxID: "file_4"}},
@@ -109,6 +110,8 @@ func TestAgentRejectsMixedActions(t *testing.T) {
 		`{"action":"retry","job_id":1,"if_version":3,"tmdb":123}`,
 		`{"action":"preference","preferred":"1080p","if_version":1}`,
 		`{"action":"preference","preferred":"UNSAFE_ENV"}`,
+		`{"action":"check","job_id":5}`,
+		`{"action":"check","default_downloader_id":"other"}`,
 		`{"action":"preference","preferred":"1080p\n"}`,
 		`{"action":"retry","job_id":1.5,"if_version":1}`,
 		`{"default_downloader_id":"office","preferred":"4k"}`,

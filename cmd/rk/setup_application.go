@@ -277,6 +277,17 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 	if (op == "test") != (d.Test != nil) {
 		return nil, panel.ErrInvalid
 	}
+	if d.CheckNow {
+		if !reflect.DeepEqual(d, setup.Draft{CheckNow: true}) {
+			return nil, panel.ErrInvalid
+		}
+		report.Applied = rec != nil
+		report.Reason, err = a.requestCheck(ctx, base, rec, report)
+		if report.Reason != "" || err != nil {
+			report.Applied = false
+		}
+		return report, err
+	}
 	if d.Takeover != "" {
 		if !reflect.DeepEqual(d, setup.Draft{Takeover: d.Takeover}) {
 			return nil, panel.ErrInvalid
@@ -415,4 +426,37 @@ func (a *setupApplication) bindFollow(ctx context.Context, p *setup.Plan, base *
 		return p.BindFollow(base, snap.Account, *d.Saving)
 	}
 	return nil
+}
+
+func (a *setupApplication) requestCheck(ctx context.Context, base *rules.Snapshot, rec *setup.Receipt, response any) (string, error) {
+	if rec != nil {
+		lock, err := rules.LockDirContext(ctx, a.dir)
+		if err != nil {
+			return "", err
+		}
+		defer lock.Unlock()
+		now, err := rules.ReadSnapshot(a.dir)
+		if err != nil || now.Revision() != base.Revision() {
+			return "", panel.ErrConflict
+		}
+	}
+	status := a.statusReport(base)
+	if status.Reason != "" {
+		return status.Reason, nil
+	}
+	if status.RunningRevision != status.Revision {
+		return "", panel.ErrConflict
+	}
+	s := status.Stages
+	if s.Sync.Interval <= 0 && s.Plan.Interval <= 0 && s.Download.Interval <= 0 {
+		return "schedule_disabled", nil
+	}
+	if rec == nil {
+		return "", nil
+	}
+	if err := rec.Start(); err != nil {
+		return "", err
+	}
+	a.saves.checkNow()
+	return "", rec.Finish(response)
 }

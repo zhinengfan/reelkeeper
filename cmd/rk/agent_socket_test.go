@@ -148,6 +148,7 @@ func buildAgentCLI(t *testing.T) string {
 
 func TestRestrictedAgentSocket(t *testing.T) {
 	bin := buildAgentCLI(t)
+	t.Run("check", func(t *testing.T) { agentCheck(t, bin) })
 	t.Run("switch", func(t *testing.T) { agentSwitch(t, bin) })
 	t.Run("zero", func(t *testing.T) { agentZeroInterval(t, bin) })
 	t.Run("drive", func(t *testing.T) { agentDrivePreview(t, bin) })
@@ -474,5 +475,41 @@ func agentSwitch(t *testing.T, bin string) {
 	}
 	if r := cli.call(t, nil, "", "preview", "--action", "why", "--tmdb", "53", "--season", "2", "--episode", "2"); r.JobID != current.JobID || r.State != "downloading" {
 		t.Fatal("why did not report the new download")
+	}
+}
+
+func agentCheck(t *testing.T, bin string) {
+	env := newRoundSyncEnv(t, "")
+	setTestAuthX(t)
+	t.Setenv("FNTV_TOKEN", "tok-048")
+	env.feiniu.emptyFeeds = true
+	c := newSaveController(&globalOptions{config: env.dir}, &serveOptions{autoInterval: time.Hour})
+	a, err := newSetupApplication(c)
+	if err != nil {
+		t.Fatal(err)
+	}
+	runAgentScheduler(t, a)
+	cli, _ := startAgentSocket(t, bin, a)
+	waitForRoundSync(t, "startup check", 5*time.Second, func() bool { return c.snapshot().Sync.Last != 0 })
+	start := env.feiniu.count()
+	if start == 0 {
+		t.Fatal("missing initial sync")
+	}
+	rev := c.runningRevision()
+	const draft = `{"action":"check"}`
+	peek := cli.change(t, nil, "preview", rev, "check-one", draft)
+	if peek.State != "check_ready" || env.feiniu.count() != start {
+		t.Fatal("check preview contacted the library", peek.State)
+	}
+	queued := cli.change(t, nil, "apply", rev, "check-one", draft)
+	if queued.State != "check_queued" {
+		t.Fatal("no check scheduled", queued.State, queued.Reason)
+	}
+	waitForRoundSync(t, "one extra sync", 5*time.Second, func() bool {
+		return env.feiniu.count() >= 2*start && !c.snapshot().Sync.Running
+	})
+	replay := cli.change(t, nil, "apply", rev, "check-one", draft)
+	if replay.State != queued.State || c.snapshot().Download.Last != 0 || env.feiniu.count() != 2*start || len(c.check) != 0 {
+		t.Fatal("replayed a check or woke a disabled stage")
 	}
 }

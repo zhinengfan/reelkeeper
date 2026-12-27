@@ -98,6 +98,16 @@ func (a *setupApplication) agent(ctx context.Context, c panel.Change[panel.Agent
 		return r, panel.ErrDenied
 	}
 	switch d.Action {
+	case panel.ActionCheck:
+		r.State = "check_ready"
+		if apply {
+			r.State = "check_queued"
+		}
+		r.Reason, err = a.requestCheck(ctx, base, rec, r)
+		if r.Reason != "" || err != nil {
+			r.State = ""
+		}
+		return r, err
 	case "", panel.ActionPreference:
 		return a.agentSetting(ctx, base, r, d, rec)
 	case panel.ActionSubmit, panel.ActionPause, panel.ActionRetry:

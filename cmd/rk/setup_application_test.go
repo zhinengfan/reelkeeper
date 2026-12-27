@@ -277,3 +277,42 @@ func TestAdminPreviewUsesDraftScheduleAndGrants(t *testing.T) {
 		})
 	}
 }
+
+func TestSetupImmediateCheck(t *testing.T) {
+	ctx := context.Background()
+	a := fixtureSetup(t)
+	disabled := changeSetup(t, a, "no-schedule", setup.Draft{CheckNow: true})
+	raw, err := a.AdminApply(ctx, disabled)
+	if err != nil || raw.(setupReport).Applied || raw.(setupReport).Reason != "schedule_disabled" {
+		t.Fatal("unexpected response for a disabled schedule", err)
+	}
+	ask := agentChange(t, a, "no-schedule", panel.AgentDraft{Action: panel.ActionCheck})
+	reply, err := a.AgentApply(ctx, ask)
+	if err != nil || reply.State != "" || reply.Reason != "schedule_disabled" || len(a.saves.check) != 0 {
+		t.Fatalf("disabled stage woke via agent: state=%q reason=%q err=%v", reply.State, reply.Reason, err)
+	}
+	mixed := changeSetup(t, a, "mixed", setup.Draft{CheckNow: true, DefaultDownloaderID: "other"})
+	if _, err := a.AdminApply(ctx, mixed); !errors.Is(err, panel.ErrInvalid) {
+		t.Fatal("accepted configuration with check request", err)
+	}
+	a.saves.status.Download.every(time.Hour, 0)
+	check := changeSetup(t, a, "wake", setup.Draft{CheckNow: true})
+	before, err := a.AdminPreview(ctx, check)
+	if err != nil || before.(setupReport).Applied || before.(setupReport).Reason != "" || len(a.saves.check) != 0 {
+		t.Fatal("preview woke the scheduler", err)
+	}
+	done := applySetup(t, a, check)
+	if done.Revision != check.BaseRevision || len(a.saves.check) != 1 {
+		t.Fatal("check did not wake scheduler or changed configuration")
+	}
+	<-a.saves.check
+	applySetup(t, a, check)
+	if len(a.saves.check) != 0 {
+		t.Fatal("replayed an acknowledged request")
+	}
+	check.RequestID = "outdated"
+	a.saves.revision = "stale"
+	if _, err := a.AdminApply(ctx, check); !errors.Is(err, panel.ErrConflict) || len(a.saves.check) != 0 {
+		t.Fatal("scheduled against an outdated configuration", err)
+	}
+}

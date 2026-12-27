@@ -31,6 +31,7 @@ type Draft struct {
 	Test                *TestScope                `json:"test,omitempty"`
 	ConfirmRoutes       bool                      `json:"confirm_routes,omitempty"`
 	Takeover            string                    `json:"takeover,omitempty"`
+	CheckNow            bool                      `json:"check_now,omitempty"`
 }
 
 type TestScope struct {

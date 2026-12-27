@@ -108,6 +108,7 @@ const reasons = {
   library_authorization_required: "请检查飞牛影视地址、登录令牌和两项签名凭据。",
   metadata_key_unavailable: "无法查询作品资料，请检查 API 密钥和网络。",
   disabled: "已关闭",
+  schedule_disabled: "当前没有可运行的定时任务。请先检查保存规则、周期和部署设置。",
   sync_user_state_disabled: "未开启飞牛影视同步。",
   auto_interval_zero: "启动参数把自动检查间隔设为零。请在部署中调整。",
   download_interval_zero: "启动参数把下载间隔设为零。请在部署中调整。",
@@ -141,6 +142,10 @@ const checks = {
   drive: "网盘转存与下载", execution: "自动接单"
 };
 const stages = { sync: "同步收藏", plan: "制定计划", download: "推进下载" };
+
+export function enabledStages(report) {
+  return Object.keys(stages).filter(key => report.stages?.[key]?.interval_seconds > 0).map(key => stages[key]);
+}
 const badge = (label, state) => element("span", "badge " + state, label);
 const hint = text => element("p", "hint", text);
 const when = unix => new Date(unix * 1000).toLocaleString("zh-CN", {

@@ -16,6 +16,7 @@ import (
 type AgentAction string
 
 const (
+	ActionCheck      AgentAction = "check"
 	ActionStatus     AgentAction = "status"
 	ActionWhy        AgentAction = "why"
 	ActionSubmit     AgentAction = "submit"
@@ -224,7 +225,7 @@ func ValidAgentChange(change Change[AgentDraft], apply bool) bool {
 			return false
 		}
 		want.DefaultDownloaderID = d.DefaultDownloaderID
-	case ActionStatus:
+	case ActionStatus, ActionCheck:
 	case ActionWhy, ActionSubmit:
 		if d.TMDBID <= 0 || d.Season <= 0 || d.Episode < 0 || d.Action == ActionWhy && d.Episode == 0 {
 			return false

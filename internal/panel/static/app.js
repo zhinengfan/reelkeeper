@@ -1,5 +1,5 @@
 import { $, button, editor, element, FieldError, groups } from "./editor.js";
-import { changes, favoriteSummary, previewReport, reason, runtime, showChecks, waitingForApply } from "./report.js";
+import { changes, enabledStages, favoriteSummary, previewReport, reason, runtime, showChecks, waitingForApply } from "./report.js";
 import { driveDialog } from "./drive.js";
 
 const workspace = $("#workspace");
@@ -204,6 +204,7 @@ function updatePending() {
   const keys = Object.keys(draft);
   $("#reset").disabled = $("#preview").disabled = !keys.length;
   $("#pending").textContent = keys.length ? "待应用 · " + keys.map(key => groups[key]).join("、") : "没有待应用的更改。可以直接测试已保存的设置。";
+  if ($("#check-now")) $("#check-now").disabled = !!keys.length;
   if ($("#takeover")) $("#takeover").disabled = !!keys.length;
   if ($("#takeover-hint")) $("#takeover-hint").hidden = !keys.length;
 }
@@ -247,6 +248,11 @@ function mount(data, index) {
   $("#test").onclick = () => checkDraft(true);
   $("#preview").onclick = () => checkDraft(false);
   runtime(data);
+  if (!data.reason && data.revision === data.running_revision && enabledStages(data).length) {
+    const action = button("立即检查", checkNow);
+    action.id = "check-now";
+    $("#running").append(action);
+  }
   layout();
   const favorites = $("#favorites");
   favorites.append(element("h2", "", "原有收藏"));
@@ -353,6 +359,19 @@ function checkDraft(test) {
   });
 }
 
+function checkNow() {
+  if (dirty()) return;
+  const input = change({ check_now: true });
+  return perform("preview", "正在确认已启用的任务…", async () => {
+    const report = await request("preview", input);
+    if (report.reason) return notice(reason(report.reason));
+    const body = element("div", "", element("p", "", "追加一轮检查，按已保存的设置执行以下操作。"),
+      element("p", "note", enabledStages(report).join("、")),
+      element("p", "hint", "可能访问已授权的服务并执行保存任务。已关闭的阶段不会运行。"));
+    dialog("立即检查", body, "确认检查", () => apply(input));
+  });
+}
+
 function takeover() {
   if (dirty()) return;
   const input = change({ takeover: status.favorites.takeover });
@@ -371,7 +390,8 @@ function apply(input) {
   return perform("apply", "正在应用并读取状态…", async () => {
     const report = await request("apply", input);
     if (!report.applied) return notice(reason(report.reason));
-    const saved = input.draft.takeover ? "已接管原有收藏。" : "更改已保存。";
+    const saved = input.draft.check_now ? "已请求后台检查，请稍后刷新状态查看结果。" :
+      input.draft.takeover ? "已接管原有收藏。" : "更改已保存。";
     disconnect();
     try {
       await load(3, report.revision);
