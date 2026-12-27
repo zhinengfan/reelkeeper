@@ -312,6 +312,53 @@ func TestMaintainF8RateLimitWithoutRepeatedFailures(t *testing.T) {
 	}
 }
 
+func TestSearchBackoffSurvivesMetadataReview(t *testing.T) {
+	env := newFullSeasonEnv(t, "one", "two")
+	t.Setenv("TMDB_API_KEY", "")
+	var requests atomic.Int32
+	stack := withMaintenanceFault(t, env, func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		w.Header().Set("Retry-After", "7200")
+		w.WriteHeader(http.StatusTooManyRequests)
+	})
+	seedAvailableWithEpisode(t, env, 61, "Search", 61, []int{2})
+	now := time.Now()
+	stack.maintenance.now = func() time.Time { return now }
+	controller := healthController(t, env.dir)
+	run := func() (*pipeline.MaintainReport, health.Stage) {
+		t.Helper()
+		report := env.runRound(t, stack)
+		controller.recordMaintenance(report, nil)
+		return report.Maintain, sharedHealthStage(t, controller, "maintenance", "degraded")
+	}
+	first, failed := run()
+	now = now.Add(time.Hour)
+	if first.Failed != 1 || failed.Reason != "maintenance_failed" || failed.ConsecutiveFailures != 1 || failed.NextRetryAt <= now.Unix() {
+		t.Fatalf("expected one search failure with a long backoff: %+v", failed)
+	}
+
+	// Two unvisited seasons get the first two metadata checks.
+	seedAvailableWithEpisode(t, env, 62, "Complete A", 62, nil)
+	seedAvailableWithEpisode(t, env, 63, "Complete B", 63, nil)
+	for _, checked := range []int{2, 1, 0} {
+		if checked == 0 {
+			// A new gap wakes the title, but the source is still rate limited.
+			if err := stack.store.UpsertEpisode(t.Context(), &registry.Episode{TMDBID: 61, Season: 1, Episode: 3}); err != nil {
+				t.Fatal(err)
+			}
+		}
+		m, held := run()
+		if m.MetadataChecked != checked || len(m.Rows) != checked || m.Failed != 0 || requests.Load() != 1 ||
+			slices.ContainsFunc(m.Rows, func(row pipeline.MaintainRow) bool { return row.Reason != "access_denied" }) {
+			t.Fatalf("expected %d blocked metadata checks and no new search: %+v requests=%d", checked, m, requests.Load())
+		}
+		if m.Reasons["rate_limited"] != 1 || held.Complete || held.RecoveredAt != 0 || held.ConsecutiveFailures != 1 ||
+			held.LastAttemptAt != failed.LastAttemptAt || held.NextRetryAt != failed.NextRetryAt || held.Reason != failed.Reason {
+			t.Errorf("metadata checks=%d: unresolved search lost during backoff: reasons=%v stage=%+v", checked, m.Reasons, held)
+		}
+	}
+}
+
 func TestMaintainF8NetworkCauses(t *testing.T) {
 	for _, reason := range []string{"eof", "timeout", "access_denied"} {
 		t.Run(reason, func(t *testing.T) {

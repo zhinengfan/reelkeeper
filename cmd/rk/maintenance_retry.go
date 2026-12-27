@@ -99,12 +99,12 @@ func earlierRetry(first, next *time.Time) *time.Time {
 	return first
 }
 
-func (h seasonHistory) recordCooling(report *pipeline.MaintainReport) {
-	report.Cooling++
-	report.Reasons[h.reason]++
-	if h.failed || h.reason == "verification" {
+func recordCooling(report *pipeline.MaintainReport, count int, reason string, retryAt *time.Time, failed bool) {
+	report.Cooling += count
+	report.Reasons[reason] += count
+	if failed || reason == "verification" {
 		report.CoolingFailure = true
-		report.CoolingRetryAt = earlierRetry(report.CoolingRetryAt, h.retryAt)
+		report.CoolingRetryAt = earlierRetry(report.CoolingRetryAt, retryAt)
 	}
 }
 
