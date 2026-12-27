@@ -230,6 +230,104 @@ func TestEmptyRegistryRequiresInitialization(t *testing.T) {
 	}
 }
 
+func TestRegistryHeaderWithPrivatePayload(t *testing.T) {
+	dir := t.TempDir()
+	legacyBindingSQL(t, dir, "PRAGMA page_size=4096; PRAGMA user_version=0")
+	payload := filepath.Join(dir, "downloads", "private", "old.payload")
+	if err := os.MkdirAll(filepath.Dir(payload), 0700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(payload, []byte("saved"), 0600); err != nil {
+		t.Fatal(err)
+	}
+	requireLostRegistry(t, dir)
+	if data, err := os.ReadFile(payload); err != nil || string(data) != "saved" {
+		t.Fatal("private payload changed", err)
+	}
+}
+
+func requireLostRegistry(t *testing.T, dir string) {
+	t.Helper()
+	ctx := context.Background()
+	path := filepath.Join(dir, "registry.db")
+	before := registryDigests(t, path)
+	if err := CheckDispatch(dir); !errors.Is(err, ErrRegistryLost) {
+		t.Errorf("dispatch allowed an empty registry with earlier data: %v", err)
+	}
+	if err := CheckStartup(ctx, dir); !errors.Is(err, ErrRegistryLost) {
+		t.Errorf("startup allowed an empty registry with earlier data: %v", err)
+	}
+	if err := CheckConfigWrite(ctx, dir); !errors.Is(err, ErrRegistryLost) {
+		t.Errorf("configuration write allowed with earlier data: %v", err)
+	}
+	if !maps.Equal(before, registryDigests(t, path)) {
+		t.Fatal("preflight changed the registry")
+	}
+	requireWriteRefusal(t, path, ErrRegistryLost)
+}
+
+func TestRegistryHeaderWithEmptyDirectories(t *testing.T) {
+	dir := t.TempDir()
+	legacyBindingSQL(t, dir, "PRAGMA user_version=0")
+	for _, name := range []string{"downloads", "db-snapshots"} {
+		if err := os.Mkdir(filepath.Join(dir, name), 0700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := CheckStartup(context.Background(), dir); err != nil {
+		t.Fatal(err)
+	}
+	st, err := Open(filepath.Join(dir, "registry.db"))
+	if err != nil {
+		t.Fatal("empty directories blocked first setup", err)
+	}
+	defer st.Close()
+	if err := CheckSchema(context.Background(), st.db); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestRegistryFirstWALCommit(t *testing.T) {
+	ctx := context.Background()
+	dir := t.TempDir()
+	path := filepath.Join(dir, "registry.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.Exec("PRAGMA page_size=4096; PRAGMA journal_mode=WAL; PRAGMA cache_size=5; PRAGMA cache_spill=5"); err != nil {
+		t.Fatal(err)
+	}
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	// Spill uncommitted pages to disk while the main file has only a header.
+	const write = `CREATE TABLE first(data);
+INSERT INTO first VALUES(zeroblob(65536));
+PRAGMA user_version=%d`
+	if _, err := tx.Exec(fmt.Sprintf(write, registrySchemaVersion)); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path + "-wal"); err != nil || info.Size() == 0 {
+		t.Fatal("expected an uncommitted WAL", err)
+	}
+	if ready, err := RegistryInitialized(ctx, path); ready || err != nil {
+		t.Fatal("uncommitted first schema", ready, err)
+	}
+	if err := CheckConfigWrite(ctx, dir); err != nil {
+		t.Fatal("first WAL mistaken for a lost registry", err)
+	}
+	if err := tx.Commit(); err != nil {
+		t.Fatal(err)
+	}
+	if ready, err := RegistryInitialized(ctx, path); !ready || err != nil {
+		t.Fatal("committed schema in WAL was not recognized", err)
+	}
+}
+
 func TestConcurrentRegistryInitialization(t *testing.T) {
 	ctx := context.Background()
 	path := filepath.Join(t.TempDir(), "registry.db")
@@ -354,10 +452,7 @@ func TestNewRegistryChecksRuntimeHistory(t *testing.T) {
 				case "empty SQLite database":
 					legacyBindingSQL(t, dir, "PRAGMA user_version=0")
 				}
-				if !errors.Is(CheckStartup(ctx, dir), ErrRegistryLost) || !errors.Is(CheckConfigWrite(ctx, dir), ErrRegistryLost) {
-					t.Fatal("old health history allowed a new registry", state)
-				}
-				requireWriteRefusal(t, path, ErrRegistryLost)
+				requireLostRegistry(t, dir)
 			}
 			if raw, err := os.ReadFile(history); err != nil || string(raw) != tc.history {
 				t.Fatal("lost the evidence from the original volume")

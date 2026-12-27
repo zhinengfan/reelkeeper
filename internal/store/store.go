@@ -80,12 +80,9 @@ func openWriter(ctx context.Context, path string, create bool) (*Store, error) {
 // Even a PRAGMA user_version on a writable connection can create WAL sidecars
 // or checkpoint an outstanding commit on close.
 func checkVersionBeforeWrite(ctx context.Context, path string) error {
-	ready, err := RegistryInitialized(ctx, path)
+	_, err := RegistryInitialized(ctx, path)
 	if err == os.ErrNotExist {
 		return nil
-	}
-	if err == nil && !ready && filepath.Base(path) == "registry.db" {
-		return checkRegistryHistory(filepath.Dir(path))
 	}
 	return err
 }
@@ -107,6 +104,9 @@ func RegistryInitialized(ctx context.Context, path string) (bool, error) {
 	db := sql.OpenDB(readOnlyRegistry{path: absolute, versionOnly: true})
 	defer db.Close()
 	version, err := writableVersion(ctx, db)
+	if err == nil && version == 0 {
+		err = checkRegistryHistory(path, true)
+	}
 	return version != 0, err
 }
 

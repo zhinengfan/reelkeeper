@@ -85,6 +85,32 @@ func TestRegistrySnapshotsWAL(t *testing.T) {
 	}
 }
 
+func TestRegistryHeaderWithPreviousSnapshot(t *testing.T) {
+	ctx := context.Background()
+	original := t.TempDir()
+	legacyBindingSQL(t, original, "CREATE TABLE source(id); INSERT INTO source VALUES(1),(2),(3),(4)")
+	saved, err := RegistrySnapshots(ctx, original, false)
+	if err != nil || saved.Created == nil {
+		t.Fatal("create original snapshot", err)
+	}
+	dir := t.TempDir()
+	if err := os.Rename(saved.Directory, filepath.Join(dir, "db-snapshots")); err != nil {
+		t.Fatal(err)
+	}
+	legacyBindingSQL(t, dir, "PRAGMA page_size=4096; PRAGMA user_version=0")
+	if r, err := RegistrySnapshotIfDue(ctx, dir, saved.Created.CreatedAt); !errors.Is(err, ErrRegistryLost) || r.Created != nil {
+		t.Error("a recent snapshot hid the empty registry", err)
+	}
+	if r, err := RegistrySnapshots(ctx, dir, false); !errors.Is(err, ErrRegistryLost) || r.Created != nil {
+		t.Error("manual snapshot failed to detect registry loss", err)
+	}
+	requireLostRegistry(t, dir)
+	list, err := RegistrySnapshots(ctx, dir, true)
+	if err != nil || len(list.Snapshots) != 1 || filepath.Base(list.Snapshots[0].Path) != filepath.Base(saved.Created.Path) {
+		t.Fatal("original snapshot no longer available for recovery", err)
+	}
+}
+
 func TestSnapshotCrashAndLock(t *testing.T) {
 	ctx := context.Background()
 	if dir := os.Getenv("RK_TEST_SNAPSHOT_CHILD"); dir != "" {

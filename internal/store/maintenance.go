@@ -78,10 +78,15 @@ type maintenanceManifest struct {
 // created before the database. Only an explicit review links the sealed
 // manifest to the approval name, so interruption never implies approval.
 func CheckDispatch(dataDir string) error {
-	return checkDispatch(context.Background(), dataDir)
+	err := CheckStartup(context.Background(), dataDir)
+	if errors.Is(err, errWrongVersion) {
+		// Offline maintenance also checks the barrier on legacy registries.
+		return nil
+	}
+	return err
 }
 
-func checkDispatch(ctx context.Context, dataDir string) error {
+func checkDispatchBarrier(ctx context.Context, dataDir string) error {
 	if strings.TrimSpace(dataDir) == "" {
 		return ErrMaintenance
 	}
@@ -90,7 +95,7 @@ func checkDispatch(ctx context.Context, dataDir string) error {
 
 // CheckConfigWrite covers commands that can update files without opening a writer.
 func CheckConfigWrite(ctx context.Context, dir string) error {
-	if err := checkDispatch(ctx, dir); err != nil {
+	if err := checkDispatchBarrier(ctx, dir); err != nil {
 		return err
 	}
 	return checkVersionBeforeWrite(ctx, filepath.Join(dir, "registry.db"))
@@ -99,7 +104,7 @@ func CheckConfigWrite(ctx context.Context, dir string) error {
 // CheckStartup blocks lost registries and version mismatches. Commands still
 // diagnose missing columns and unreadable files, and playback can degrade.
 func CheckStartup(ctx context.Context, dir string) error {
-	if err := checkDispatch(ctx, dir); err != nil {
+	if err := checkDispatchBarrier(ctx, dir); err != nil {
 		return err
 	}
 	err := checkVersionBeforeWrite(ctx, filepath.Join(dir, "registry.db"))
@@ -142,23 +147,15 @@ func checkDispatchFile(ctx context.Context, path string, beforeOpen bool) error 
 }
 
 func checkNewRegistry(ctx context.Context, path string) error {
-	evidence := []string{path + "-wal", path + "-shm", path + "-journal"}
-	if filepath.Base(path) == "registry.db" {
-		dir := filepath.Dir(path)
-		if err := checkRegistryHistory(dir); err != nil {
-			return err
-		}
-		evidence = append(evidence, filepath.Join(dir, "db-snapshots"), filepath.Join(dir, "downloads"))
+	if err := checkRegistryHistory(path, false); err != nil {
+		return err
 	}
-	for _, name := range evidence {
-		info, err := os.Lstat(name)
+	// Once SQLite has a first page, its sidecars can belong to an active
+	// initialization. The read-only version probe sees committed WAL pages.
+	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
+		info, err := os.Lstat(path + suffix)
 		if errors.Is(err, os.ErrNotExist) {
 			continue
-		}
-		if err == nil && info.IsDir() && info.Name() == "downloads" {
-			if files, err := os.ReadDir(name); err == nil && len(files) == 0 {
-				continue
-			}
 		}
 		db, statErr := os.Lstat(path)
 		if statErr != nil || !db.Mode().IsRegular() {
@@ -167,7 +164,7 @@ func checkNewRegistry(ctx context.Context, path string) error {
 		if db.Size() > 0 {
 			return nil
 		}
-		if name != path+"-journal" || err != nil || !info.Mode().IsRegular() {
+		if suffix != "-journal" || err != nil || !info.Mode().IsRegular() {
 			return ErrRegistryLost
 		}
 		return waitForFirstPage(ctx, path, db)
@@ -175,9 +172,27 @@ func checkNewRegistry(ctx context.Context, path string) error {
 	return nil
 }
 
-// Disabled timers and a failed first snapshot can predate the registry.
-// Successful rounds and verified copies require a registry to have existed.
-func checkRegistryHistory(dir string) error {
+func checkRegistryHistory(path string, hasHeader bool) error {
+	if filepath.Base(path) != "registry.db" {
+		return nil
+	}
+	dir := filepath.Dir(path)
+	for _, name := range []string{"db-snapshots", "downloads"} {
+		root := filepath.Join(dir, name)
+		info, err := os.Lstat(root)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		// A failed backup of a header-only database can leave an empty
+		// snapshot directory. A missing or zero-byte file cannot.
+		if err != nil || !info.IsDir() || name == "db-snapshots" && !hasHeader {
+			return ErrRegistryLost
+		}
+		if files, err := os.ReadDir(root); err != nil || len(files) != 0 {
+			return ErrRegistryLost
+		}
+	}
+	// Disabled timers and a failed first snapshot can predate the registry.
 	raw, err := readPrivateRecord(filepath.Join(dir, "runtime-health", "current.json"), 1<<20)
 	if errors.Is(err, os.ErrNotExist) {
 		return nil

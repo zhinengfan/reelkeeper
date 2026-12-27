@@ -313,6 +313,11 @@ func (r *SnapshotReport) run(ctx context.Context, dir string, request snapshotRe
 		if err != nil {
 			return fmt.Errorf("%w: %w", ErrSnapshotRegistry, err)
 		}
+		// Reject a known empty registry before trusting an old snapshot.
+		// Other read failures must still allow recovery of interrupted rotations.
+		if ready, err := RegistryInitialized(ctx, source); errors.Is(err, ErrRegistryLost) || err == nil && !ready {
+			return errors.Join(ErrSnapshotRegistry, err)
+		}
 		if err := os.Mkdir(r.Directory, 0700); err != nil && !os.IsExist(err) {
 			return err
 		}
