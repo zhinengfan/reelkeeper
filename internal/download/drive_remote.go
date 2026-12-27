@@ -41,8 +41,11 @@ func (v remoteDelivery) valid(s deliverySpec, d Drive) bool {
 
 func (r *Runner) loadShare(ctx context.Context, ref string) (Share, error) {
 	var share Share
-	if r.readPrivate(ctx, ref+".payload", ref, &share) != nil || share.URL == "" || (share.Provider != "baidu" && share.Provider != "quark") {
+	if r.readPrivate(ctx, ref+".payload", ref, &share) != nil || share.URL == "" || share.Provider == "" {
 		return Share{}, errDeliveryRecord
+	}
+	if !drive.SupportsShareTransfer(share.Provider) {
+		return Share{}, drive.ErrOfficialUnsupported
 	}
 	return share, nil
 }

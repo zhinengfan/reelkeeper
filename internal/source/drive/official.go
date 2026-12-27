@@ -125,8 +125,12 @@ type OfficialFetch struct {
 	Size                 int64
 }
 
+func SupportsShareTransfer(provider string) bool {
+	return provider == "baidu" || provider == "quark"
+}
+
 func NewOfficial(cfg OfficialConfig) (*Official, error) {
-	if cfg.Provider != "baidu" && cfg.Provider != "quark" {
+	if !SupportsShareTransfer(cfg.Provider) {
 		return nil, ErrOfficialUnsupported
 	}
 	if strings.TrimSpace(cfg.InstanceID) == "" || !filepath.IsAbs(cfg.Executable) || !filepath.IsAbs(cfg.SkillDir) {

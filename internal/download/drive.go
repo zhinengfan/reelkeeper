@@ -7,6 +7,7 @@ import (
 	"slices"
 
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
+	"github.com/zhinengfan/reelkeeper/internal/source/drive"
 )
 
 type Drive struct {
@@ -32,7 +33,7 @@ func validateDrives(cfg *Config) error {
 		roots = append(roots, inst.SavePath)
 	}
 	for _, d := range cfg.Drives {
-		supported := d.Provider == "baidu" || d.Provider == "quark" || d.Provider == "aliyun" && !d.Official
+		supported := drive.SupportsShareTransfer(d.Provider) || d.Provider == "aliyun" && !d.Official
 		if !supported || d.ID == "" || used[d.ID] || d.Identity == "" {
 			return errors.New("download: invalid drive instance")
 		}

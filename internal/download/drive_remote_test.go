@@ -355,3 +355,23 @@ func TestRemoteDriveStopsBeforeSideEffects(t *testing.T) {
 		})
 	}
 }
+
+func TestDirectoryOnlyShareRequiresHandoff(t *testing.T) {
+	f, c, share := remoteFixture(t, "quark")
+	share.Provider = "aliyun"
+	r := f.runner(t)
+	ref, err := KeepShare(f.ctx, r.cfg.Payloads, share)
+	if err != nil {
+		t.Fatal(err)
+	}
+	req := ManualRequest{TMDBID: 101, Season: 1, Episodes: []int{1}, Source: "pan", ShareRef: strings.TrimPrefix(ref, "share:")}
+	for _, dry := range []bool{true, false} {
+		req.DryRun = dry
+		if _, err := r.PlanEpisodes(f.ctx, f.now, req); !errors.Is(err, drive.ErrOfficialUnsupported) {
+			t.Fatal("expected a directory handoff, not a corrupt record", err)
+		}
+	}
+	if len(f.jobs(t)) != 0 || c.listed+c.search+c.sent+c.fetches != 0 {
+		t.Fatal("directory handoff caused remote activity")
+	}
+}

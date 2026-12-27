@@ -22,6 +22,11 @@ import (
 
 func searchPeer(t *testing.T, bin string, count int, hits []panwire.Hit) string {
 	t.Helper()
+	return searchPagePeer(t, bin, count, func(int) (string, []panwire.Hit) { return panwire.OK, hits })
+}
+
+func searchPagePeer(t *testing.T, bin string, count int, page func(int) (string, []panwire.Hit)) string {
+	t.Helper()
 	commit, rows := panwire.Catalog()
 	var ids []string
 	for _, r := range rows {
@@ -35,11 +40,12 @@ func searchPeer(t *testing.T, bin string, count int, hits []panwire.Hit) string 
 	var tool strings.Builder
 	tool.WriteString("#!/bin/sh\nIFS= read -r input || :\ncase \"$input\" in\n")
 	for start := 0; start < count; start += panwire.MaxSources {
+		status, hits := page(start)
 		group := ids[start:min(count, start+panwire.MaxSources)]
 		raw, _ := json.Marshal(group)
 		res := panwire.Response{Protocol: panwire.Protocol(), Commit: commit}
 		for _, id := range group {
-			res.Sources = append(res.Sources, panwire.Outcome{ID: id, Status: panwire.OK, Hits: hits})
+			res.Sources = append(res.Sources, panwire.Outcome{ID: id, Status: status, Hits: hits})
 		}
 		response, _ := json.Marshal(res)
 		fmt.Fprintf(&tool, "*'\"sources\":%s'*) echo '%s' ;;\n", raw, response)
@@ -145,4 +151,101 @@ func TestBundledPagesCLI(t *testing.T) {
 			t.Fatal("healthy final page did not fall back to BT once", j.State)
 		}
 	})
+}
+
+func failedPanPage(t *testing.T, bin, dir string, args []string, jsonMode bool) []byte {
+	t.Helper()
+	flags := []string{"--config", dir}
+	if jsonMode {
+		flags = append(flags, "--json")
+	}
+	cmd := exec.Command(bin, append(flags, args...)...)
+	data, err := cmd.Output()
+	exit, ok := err.(*exec.ExitError)
+	if !ok || exit.ExitCode() != 1 {
+		t.Fatalf("expected failed page, got %v", err)
+	}
+	for _, out := range []string{string(data), string(exit.Stderr)} {
+		if containsSecret(out) || strings.Contains(out, "private-") || strings.Contains(out, "drive.example") {
+			t.Fatal("private share in failure report")
+		}
+	}
+	return data
+}
+
+func TestPanFetchFailedPageCLI(t *testing.T) {
+	bin := buildAgentCLI(t)
+	for _, failure := range []string{"timeout", "filtered"} {
+		for _, dry := range []bool{false, true} {
+			t.Run(fmt.Sprintf("%s/dry=%t", failure, dry), func(t *testing.T) {
+				dir := t.TempDir()
+				sources := searchPagePeer(t, bin, 6, func(start int) (string, []panwire.Hit) {
+					if start == 0 {
+						if failure == "timeout" {
+							return panwire.Timeout, nil
+						}
+						return panwire.OK, []panwire.Hit{{Type: "quark", URL: "https://drive.example/s/private-rejected", Note: "Harbor Lights 竖屏短剧", Password: "private-code"}}
+					}
+					return panwire.OK, []panwire.Hit{{Type: "aliyun", URL: "https://drive.example/s/private-result", Note: "Harbor Lights 1080p", Password: "private-code"}}
+				})
+				writeCLIFile(t, filepath.Join(dir, "sources.yaml"), sources)
+				args := []string{"episode", "fetch", "--source", "pan", "--title", "Harbor Lights"}
+				if dry {
+					args = append(args, "--dry-run")
+				}
+				var first panFetchResult
+				if err := json.Unmarshal(failedPanPage(t, bin, dir, args, true), &first); err != nil {
+					t.Fatal("missing failure progress", err)
+				}
+				cursor := first.Search.NextCursor
+				if cursor == "" || !first.Search.Partial || first.Search.Remaining != 2 || first.Recorded != 0 || len(first.Links) != 0 || len(first.Search.Sources) != 4 {
+					t.Fatal("first page lost progress or reported a write")
+				}
+				if !strings.Contains(string(failedPanPage(t, bin, dir, args, false)), "next_cursor="+cursor) {
+					t.Fatal("terminal output lost continuation")
+				}
+				if _, err := os.Stat(filepath.Join(dir, "registry.db")); !os.IsNotExist(err) {
+					t.Fatal("failed search created a registry")
+				}
+				var last panFetchResult
+				searchCLI(t, bin, dir, &last, append(args, "--cursor", cursor)...)
+				if last.Search.NextCursor != "" || last.Search.Remaining != 0 || last.Search.Partial != (failure == "timeout") || len(last.Search.Sources) != 2 || len(last.Links) != 1 || last.Links[0].Provider != "aliyun" {
+					t.Fatal("did not resume at the two healthy sources")
+				}
+				if dry {
+					if last.Recorded != 0 || last.Links[0].SourceID != 0 || last.NextStep != "" {
+						t.Fatal("preview suggested a stored share")
+					}
+					if _, err := os.Stat(filepath.Join(dir, "registry.db")); !os.IsNotExist(err) {
+						t.Fatal("preview created a registry")
+					}
+				} else if last.Recorded != 1 || last.Links[0].SourceID <= 0 || strings.Contains(last.NextStep, "--share-id") || !strings.Contains(last.NextStep, "--file") {
+					t.Fatal("expected one recorded share with directory handoff instructions")
+				} else if n, unique := countPanSources(t, filepath.Join(dir, "registry.db")); n != 1 || unique != 1 {
+					t.Fatal("continuation did not register exactly one unique source")
+				}
+			})
+		}
+	}
+}
+
+func TestPanFetchMixedDeliveryCLI(t *testing.T) {
+	bin := buildAgentCLI(t)
+	dir := t.TempDir()
+	writeCLIFile(t, filepath.Join(dir, "sources.yaml"), searchPeer(t, bin, 1, []panwire.Hit{
+		{Type: "quark", URL: "https://drive.example/s/private-q", Note: "Harbor Lights 1080p"},
+		{Type: "baidu", URL: "https://drive.example/s/private-b", Note: "Harbor Lights 1080p"},
+		{Type: "aliyun", URL: "https://drive.example/s/private-a", Note: "Harbor Lights 1080p"},
+	}))
+	cmd := exec.Command(bin, "--config", dir, "episode", "fetch", "--source", "pan", "--title", "Harbor Lights")
+	data, err := cmd.Output()
+	text := string(data)
+	if err != nil || containsSecret(text) || strings.Contains(text, "private-") || strings.Contains(text, "drive.example") {
+		t.Fatal("expected a mixed search receipt without links", err)
+	}
+	for _, want := range []string{"provider=baidu", "provider=quark", "provider=aliyun", "--file", "--share-id", "registered=3"} {
+		if strings.Count(text, want) != 1 {
+			t.Errorf("expected one %s in search receipt", want)
+		}
+	}
 }

@@ -22,6 +22,7 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	selector "github.com/zhinengfan/reelkeeper/internal/select"
 	"github.com/zhinengfan/reelkeeper/internal/source/cms"
+	"github.com/zhinengfan/reelkeeper/internal/source/drive"
 	"github.com/zhinengfan/reelkeeper/internal/source/pan"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
@@ -132,7 +133,7 @@ func newEpisodeFetchCmd(global *globalOptions) *cobra.Command {
 	cmd.Flags().StringVar(&opts.source, "source", "cms", "Source type: cms, bt or pan")
 	cmd.Flags().StringVar(&opts.handoffID, "instance", "", "Downloader or drive for --file, or an authorized drive for --share-id")
 	cmd.Flags().StringVar(&opts.panCursor, "cursor", "", "Continue a bundled share search from search.next_cursor")
-	cmd.Flags().Int64Var(&opts.shareID, "share-id", 0, "Use one saved pan search result for the specified episodes")
+	cmd.Flags().Int64Var(&opts.shareID, "share-id", 0, "Use a saved Baidu or Quark share for the specified episodes")
 	cmd.Flags().StringVar(&opts.handoffFile, "file", "", "Completed video relative to --instance, one episode only")
 	cmd.Flags().StringVar(&opts.torrentFile, "torrent", "", "Local .torrent file for this manual BT request, no indexer required")
 	cmd.Flags().BoolVar(&opts.acceptUnknownSeeders, "accept-unknown-seeders", false, "Accept unknown seeder count for this local torrent only")
@@ -193,10 +194,14 @@ func runEpisodeFetch(ctx context.Context, cmd *cobra.Command, global *globalOpti
 			if result != nil {
 				printEpisodeWarnings(result.Warnings)
 			}
+			asJSON := global != nil && global.json
 			if err != nil {
+				if result != nil && result.Search.NextCursor != "" {
+					return errors.Join(err, printPanProgress(result.Search, asJSON))
+				}
 				return err
 			}
-			return printPanFetchResult(result, global != nil && global.json)
+			return printPanFetchResult(result, asJSON)
 		}
 		if opts.site != "" || opts.downloadSavePath != "" || opts.downloadCategory != "" {
 			return invalidArgument("drive deliveries use configured roots and search permissions")
@@ -706,7 +711,10 @@ func candidateMark(selected, added, filtered bool) string {
 	}
 }
 
-const panDeliveryHint = "Use a private source_id as --share-id with --source pan --tmdb-id ID --season N --episodes N to request delivery."
+const (
+	panDeliveryHint = "For Baidu and Quark, use source_id as --share-id with --source pan --instance ID --tmdb-id ID --season N --episodes N."
+	panHandoffHint  = "For Aliyun or other directory handoffs, supply a completed video with --source pan --instance ID --file RELATIVE --tmdb-id ID --season N --episodes N."
+)
 
 type panFetchLink struct {
 	URL      string `json:"-"`
@@ -888,6 +896,7 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 	if err != nil {
 		return result, err
 	}
+	var transfer, handoff string
 	for _, row := range accepted {
 		link := &result.Links[positions[row.Index]]
 		kind := "pan"
@@ -913,8 +922,13 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 		}
 		link.SourceID = id
 		result.Recorded++
-		result.NextStep = panDeliveryHint
+		if drive.SupportsShareTransfer(link.Provider) {
+			transfer = panDeliveryHint
+		} else {
+			handoff = panHandoffHint
+		}
 	}
+	result.NextStep = strings.TrimSpace(transfer + " " + handoff)
 	return result, nil
 }
 
@@ -1029,6 +1043,16 @@ func panResultBetter(candidate, current pan.Result) bool {
 	return current.Password == "" && candidate.Password != ""
 }
 
+func printPanProgress(search searchSummary, asJSON bool) error {
+	if asJSON {
+		return encodeJSON(os.Stdout, struct {
+			Search searchSummary `json:"search"`
+		}{search})
+	}
+	_, err := fmt.Fprintln(os.Stdout, search.detail())
+	return err
+}
+
 func printPanFetchResult(result *panFetchResult, asJSON bool) error {
 	if asJSON {
 		encoder := json.NewEncoder(os.Stdout)
@@ -1054,8 +1078,12 @@ func printPanFetchResult(result *panFetchResult, asJSON bool) error {
 		if quality == "" {
 			quality = "?"
 		}
-		fmt.Printf("  %s%s  [p=%-3d %-5s] source_id=%d  %s\n",
-			candidateMark(false, false, link.Filtered), scoredScore(link.Score), link.Priority, quality, link.SourceID, scoredReasons(link.ScoreReasons))
+		provider := link.Provider
+		if !drive.SupportsShareTransfer(provider) && provider != "aliyun" {
+			provider = "other"
+		}
+		fmt.Printf("  %s%s  [p=%-3d %-5s] provider=%s source_id=%d  %s\n",
+			candidateMark(false, false, link.Filtered), scoredScore(link.Score), link.Priority, quality, provider, link.SourceID, scoredReasons(link.ScoreReasons))
 		if link.Filtered && link.FilterReason != "" {
 			fmt.Printf("            rejected: %s\n", link.FilterReason)
 		}

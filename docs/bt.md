@@ -67,7 +67,12 @@ rk download run --once
 rk episode fetch --source pan --title '示例剧' --json
 ```
 
-核对结果中的 `source_id` 后，使用 `rk episode fetch --source pan --tmdb-id 123 --season 1 --episodes 12 --share-id 7 --instance personal`，把 `7` 和 `personal` 换成实际编号和对应的授权实例。分享地址和提取码保留在服务私有目录。只选择符合目标作品、季集和保存要求的文件。自动搜索时仍需有有效的保存授权。
+先核对结果中的 `provider` 和 `source_id`。需要查询下一批时，按[续查说明](pansearch.md#手动续查)使用 `search.next_cursor`。
+
+- 百度和夸克已授权对应工具时，可以使用 `rk episode fetch --source pan --tmdb-id 123 --season 1 --episodes 12 --share-id 7 --instance personal`，把 `7` 和 `personal` 换成实际编号和对应的授权实例。
+- 阿里网盘使用[目录交件](#目录交件)。先用已有工具取得完整文件，再用 `--instance` 和 `--file` 指定它。阿里网盘的搜索编号不能用于 `--share-id`。
+
+分享地址和提取码保留在服务私有目录。只选择符合目标作品、季集和保存要求的文件。自动搜索时仍需有有效的保存授权。
 
 **工具授权是可选项。** 默认镜像不随附下表的工具。管理员需要在 `rk serve` 所在的环境安装兼容的工具，并让服务用户可执行。工具目录可只读挂载。当前适配器会检查以下版本和能力。
 
