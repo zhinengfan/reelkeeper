@@ -38,12 +38,13 @@ func selectionReason(err error) string {
 }
 
 type transfer struct {
-	runner   *Runner
-	driver   FileSelector
-	row      registry.DownloadTorrent
-	handle   ExternalHandle
-	bindings []store.TorrentBinding
-	manifest map[string]int64
+	runner    *Runner
+	driver    FileSelector
+	row       registry.DownloadTorrent
+	handle    ExternalHandle
+	bindings  []store.TorrentBinding
+	manifest  map[string]int64
+	requested map[string]bool
 }
 
 func (r *Runner) loadTransfer(ctx context.Context, hash string) (*transfer, error) {

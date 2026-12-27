@@ -177,12 +177,13 @@ func requireCompletedTorrent(ctx context.Context, tx *sql.Tx, j registry.Downloa
 }
 
 func (s *Store) RecordClosedProbe(ctx context.Context, a registry.DownloadAttempt, at int64, complete bool) error {
-	result, err := s.db.ExecContext(ctx, `UPDATE download_attempt SET last_seen_at=?,updated_at=?,rechecks=rechecks+1,
- submission_state=CASE WHEN ? THEN 'confirmed' ELSE submission_state END,
- failure_class=CASE WHEN ? AND failure_class='action_open' THEN NULL ELSE failure_class END
- WHERE id=? AND rechecks=? AND submission_state=? AND EXISTS (
+	result, err := s.db.ExecContext(ctx, `UPDATE download_attempt SET last_seen_at=?1,updated_at=?1,
+ rechecks=CASE WHEN ?2 AND failure_class='selection_pending' AND submission_state IN ('submitted','unknown') THEN 0 ELSE rechecks+1 END,
+ submission_state=CASE WHEN ?2 THEN 'confirmed' ELSE submission_state END,
+ failure_class=CASE WHEN ?2 AND failure_class='action_open' THEN NULL ELSE failure_class END
+ WHERE id=?3 AND rechecks=?4 AND submission_state=?5 AND submission_state!='failed' AND failure_class IS ?6 AND EXISTS (
  SELECT 1 FROM download_job j WHERE j.id=download_attempt.job_id AND j.state IN ('failed','canceled'))`,
-		at, at, complete, complete, a.ID, a.Rechecks, a.SubmissionState)
+		at, complete, a.ID, a.Rechecks, a.SubmissionState, a.FailureClass)
 	if err != nil {
 		return err
 	}

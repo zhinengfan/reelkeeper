@@ -288,6 +288,63 @@ func (r *Runner) recoverSelections(ctx context.Context) []string {
 	return failures
 }
 
+// A rejected control leaves a proven add. Keep it available for retry,
+// without releasing a canceled submitter's pending withdrawal.
+func (t *transfer) confirmStoppedAdd(ctx context.Context, state ExternalState) error {
+	id := t.unconfirmedAdd()
+	if id == 0 {
+		return nil
+	}
+	s := t.runner.cfg.Store
+	a, err := s.GetAttempt(ctx, id)
+	if err != nil {
+		return err
+	}
+	if a.Tags == nil || !slices.Contains(state.Tags, *a.Tags) || !t.runner.matchesAttemptTarget(a) {
+		return unowned
+	}
+	now := t.runner.now().Unix()
+	job, err := s.GetJob(ctx, a.JobID)
+	if err != nil {
+		return err
+	}
+	if !job.State.ClosesCoordinate() {
+		_, err = s.ConfirmDownloadSubmission(ctx, id, registry.TorrentOwnershipManaged, &state.State, &state.SavePath, &state.Category, now)
+		return err
+	}
+	// Settle the late add before counting the first failed withdrawal.
+	if err := s.RecordClosedProbe(ctx, a, now, true); err != nil {
+		return err
+	}
+	a, err = s.GetAttempt(ctx, id)
+	if err != nil {
+		return err
+	}
+	return s.RecordClosedProbe(ctx, a, now, false)
+}
+
+// A second cancellation must not give the same pack a fresh retry budget.
+func (t *transfer) pendingWithdrawal(ctx context.Context) (registry.DownloadAttempt, error) {
+	r := t.runner
+	var pending registry.DownloadAttempt
+	for _, b := range t.bindings {
+		if !b.SelectionPending || !b.JobState.ClosesCoordinate() {
+			continue
+		}
+		a, err := r.cfg.Store.GetAttempt(ctx, b.AttemptID)
+		if err != nil {
+			return pending, err
+		}
+		if a.Rechecks >= r.policyConfig().MaxAttempts || r.receiptDue(a).After(r.now()) {
+			return pending, ErrSelectionPending
+		}
+		if pending.ID == 0 || a.Rechecks > pending.Rechecks {
+			pending = a
+		}
+	}
+	return pending, nil
+}
+
 func (r *Runner) reconcileClosed(ctx context.Context, report *RecoveryReport) {
 	ids, err := r.cfg.Store.UnresolvedSubmissions(ctx, true)
 	if err != nil {
@@ -319,6 +376,11 @@ func (r *Runner) closedProbe(ctx context.Context, id int64, now time.Time, maxAt
 	if err != nil || a.Rechecks >= maxAttempts || a.LastSeenAt != nil && time.Unix(*a.LastSeenAt, 0).Add(r.backoff(a.Rechecks)).After(now) {
 		return registry.DownloadJob{}, a, false, err
 	}
+	// A sibling may have confirmed the add since UnresolvedSubmissions ran.
+	if a.SubmissionState != registry.SubmissionSubmitted && a.SubmissionState != registry.SubmissionUnknown &&
+		(a.FailureClass == nil || *a.FailureClass != "action_open") {
+		return registry.DownloadJob{}, a, false, nil
+	}
 	job, err := r.cfg.Store.GetJob(ctx, a.JobID)
 	return job, a, err == nil, err
 }
@@ -348,7 +410,10 @@ func (r *Runner) reconcileAttempt(ctx context.Context, job registry.DownloadJob,
 		report.Errors = append(report.Errors, err.Error())
 		return false
 	}
-	if current.SubmissionState != a.SubmissionState || current.Rechecks != a.Rechecks {
+	// Cancellation can change the pending action without advancing rechecks.
+	if current.SubmissionState != a.SubmissionState || current.Rechecks != a.Rechecks ||
+		(current.FailureClass == nil) != (a.FailureClass == nil) ||
+		current.FailureClass != nil && *current.FailureClass != *a.FailureClass {
 		return false
 	}
 	state, owned, err := bound.inspectQueuedOwnership(ctx, current)
@@ -357,8 +422,8 @@ func (r *Runner) reconcileAttempt(ctx context.Context, job registry.DownloadJob,
 	}
 	// A matching receipt lets file selection recovery proceed, even if
 	// the original stopped add hasn't downloaded anything yet.
-	reconciled := owned && (state.Complete || a.FailureClass != nil && *a.FailureClass == "selection_pending")
-	if err := r.cfg.Store.RecordClosedProbe(ctx, a, now.Unix(), reconciled); err != nil {
+	reconciled := owned && (state.Complete || current.FailureClass != nil && *current.FailureClass == "selection_pending")
+	if err := r.cfg.Store.RecordClosedProbe(ctx, current, now.Unix(), reconciled); err != nil {
 		report.Errors = append(report.Errors, err.Error())
 	} else if reconciled {
 		report.Reconciled++

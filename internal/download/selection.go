@@ -9,6 +9,7 @@ import (
 
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/source/bt"
+	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
 func torrentStopped(state string) bool {
@@ -50,7 +51,31 @@ func (t *transfer) inspect(ctx context.Context) (ExternalState, error) {
 	if !t.owns(state) {
 		return state, unowned
 	}
-	return state, nil
+	// A canceled owner and its queued siblings need the same evidence
+	// for a pending command, even when the add is already visible.
+	switch t.row.SelectionState {
+	case "starting":
+		if !torrentRunning(state.State) {
+			return state, unconfirmed
+		}
+	case "selecting", "stopping":
+		if !torrentStopped(state.State) {
+			return state, unconfirmed
+		}
+	default:
+		return state, nil
+	}
+	_, err = t.readFiles(ctx)
+	return state, err
+}
+
+var commandRejected = errors.New("selection command not sent")
+
+func (t *transfer) restoreSelection(ctx context.Context, phase string, files []ExternalFile) error {
+	if err := t.remember(context.WithoutCancel(ctx), phase, files); err != nil {
+		return err
+	}
+	return commandRejected
 }
 
 // A missing reply can follow a successful write. Check the actual state
@@ -74,17 +99,14 @@ func (t *transfer) setRunning(ctx context.Context, start bool, files []ExternalF
 		requestErr = t.driver.Stop(ctx, t.handle)
 	}
 	if errors.Is(requestErr, bt.ErrCommandNotSent) {
+		if start {
+			return ExternalState{}, t.restoreSelection(ctx, previous, files)
+		}
 		return ExternalState{}, errors.Join(requestErr, t.remember(context.WithoutCancel(ctx), previous, files))
 	}
 	state, err := t.inspect(ctx)
 	if err != nil {
-		return state, err
-	}
-	if start && !torrentRunning(state.State) || !start && !torrentStopped(state.State) {
-		return state, errors.Join(unconfirmed, requestErr)
-	}
-	if _, err := t.readFiles(ctx); err != nil {
-		return state, err
+		return state, errors.Join(err, requestErr)
 	}
 	return state, t.remember(ctx, confirmed, files)
 }
@@ -101,15 +123,30 @@ func (t *transfer) setPriority(ctx context.Context, files []ExternalFile, wanted
 	if len(ids) == 0 {
 		return nil
 	}
-	if err := t.remember(ctx, t.row.SelectionState, next); err != nil {
+	previous := t.row.SelectionState
+	phase := previous
+	if phase == "staged" {
+		phase = "selecting"
+	}
+	if err := t.remember(ctx, phase, next); err != nil {
 		return err
 	}
 	if err := t.runner.cfg.Store.CheckDispatch(); err != nil {
 		return err
 	}
 	writeErr := t.driver.SetFilePriority(ctx, t.handle, ids, priority)
-	if _, err := t.readFiles(ctx); err != nil {
-		return errors.Join(unconfirmed, err, writeErr)
+	if errors.Is(writeErr, bt.ErrCommandNotSent) {
+		return t.restoreSelection(ctx, previous, files)
+	}
+	_, readErr := t.readFiles(ctx)
+	// Only an acknowledged but ignored selection may use the stopped-add fallback.
+	if readErr == nil || writeErr == nil && errors.Is(readErr, changedSelection) {
+		if err := t.remember(ctx, previous, next); err != nil {
+			return err
+		}
+	}
+	if readErr != nil {
+		return errors.Join(unconfirmed, readErr, writeErr)
 	}
 	copy(files, next)
 	return nil
@@ -143,13 +180,15 @@ func (t *transfer) reconcile(ctx context.Context, state ExternalState, launch bo
 		if err := t.remember(ctx, "running", files); err != nil {
 			return state, err
 		}
-	case "stopping", "adjusting", "staged", "stopped":
+	case "stopping", "adjusting", "staged", "selecting", "stopped":
 		if !stopped {
 			return state, unconfirmed
 		}
 		phase := t.row.SelectionState
 		if phase == "stopping" {
 			phase = "adjusting"
+		} else if phase == "selecting" {
+			phase = "staged"
 		}
 		if err := t.remember(ctx, phase, files); err != nil {
 			return state, err
@@ -157,11 +196,12 @@ func (t *transfer) reconcile(ctx context.Context, state ExternalState, launch bo
 	default:
 		return state, unconfirmed
 	}
-	firstStart := launch && t.stoppedBeforeFirstStart(state)
+	firstStart := launch && t.row.SelectionState == "staged"
 	wanted, err := t.wanted(ctx, files, firstStart)
 	if err != nil {
 		return state, err
 	}
+	t.requested = wanted
 	adding := false
 	for _, f := range files {
 		if wanted[f.Name] && f.Priority == 0 {
@@ -260,6 +300,7 @@ func (t *transfer) stoppedBeforeFirstStart(state ExternalState) bool {
 }
 
 func (r *Runner) confirmSelected(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, state ExternalState) (registry.DownloadJob, string, error) {
+	observed := state
 	t, err := r.loadTransfer(ctx, *attempt.ExternalID)
 	if err == nil {
 		state, err = t.reconcile(ctx, state, true)
@@ -272,6 +313,26 @@ func (r *Runner) confirmSelected(ctx context.Context, job registry.DownloadJob, 
 		}
 	}
 	reason := selectionReason(err)
+	if errors.Is(err, store.ErrVersionConflict) || errors.Is(err, store.ErrMaintenance) {
+		return job, reason, err
+	}
+	if t != nil && (t.row.SelectionState == "starting" || t.row.SelectionState == "selecting") {
+		if id := t.unconfirmedAdd(); id != 0 {
+			owner, loadErr := r.cfg.Store.GetAttempt(ctx, id)
+			if loadErr != nil {
+				return job, "attempt", loadErr
+			}
+			return r.awaitReceipt(ctx, job, owner, string(unconfirmed))
+		}
+		return t.waitForSelection(ctx, job, string(unconfirmed))
+	}
+	if errors.Is(err, commandRejected) {
+		ctx = context.WithoutCancel(ctx)
+		if err := t.confirmStoppedAdd(ctx, observed); err != nil {
+			return job, "confirm", err
+		}
+		return t.waitForSelection(ctx, job, reason)
+	}
 	if errors.Is(err, unowned) {
 		if t != nil && !t.submitted() {
 			return r.rejectFile(ctx, job, attempt, registry.DownloadAttemptEpisode{}, reason, true)
@@ -291,6 +352,38 @@ func (r *Runner) confirmSelected(ctx context.Context, job registry.DownloadJob, 
 	}
 	out, waitErr := r.wait(ctx, job, reason, "file selection could not be confirmed", r.now().Add(r.policyConfig().PollInterval))
 	return out, reason, waitErr
+}
+
+// All queued files in this command share the delay. Review and retry remain per episode.
+func (t *transfer) waitForSelection(ctx context.Context, primary registry.DownloadJob, reason string) (registry.DownloadJob, string, error) {
+	r := t.runner
+	for _, b := range t.bindings {
+		if !b.Current || b.LedgerState != registry.AttemptEpisodePlanned || b.JobID == primary.ID || b.JobState != registry.JobQueued && b.JobState != registry.JobWaiting {
+			continue
+		}
+		job, err := r.cfg.Store.GetJob(ctx, b.JobID)
+		if err != nil {
+			return primary, "job", err
+		}
+		if job.Paused() || job.NextAttemptAt != nil && *job.NextAttemptAt > r.now().Unix() {
+			continue
+		}
+		if t.requested != nil && !t.requested[b.Name] || t.requested == nil && job.StepFailures == 0 {
+			continue
+		}
+		if job.State == registry.JobWaiting && job.ResumeState != nil && *job.ResumeState == string(registry.JobQueued) {
+			job, _, err = r.resumeWaiting(ctx, job)
+			if err != nil {
+				return primary, "queued", err
+			}
+		}
+		if job.State == registry.JobQueued {
+			if _, _, err := r.waitForStep(ctx, job, reason, registry.SubmissionReview); err != nil {
+				return primary, reason, err
+			}
+		}
+	}
+	return r.waitForStep(ctx, primary, reason, registry.SubmissionReview)
 }
 
 // One successful readback applies to all currently bound files. A restart
@@ -385,22 +478,41 @@ func (r *Runner) releaseSelection(ctx context.Context, hash string) error {
 		return ErrSelectionPending
 	}
 	if t.submitted() {
-		state, err := t.inspect(ctx)
-		if err != nil {
+		if err := t.withdraw(ctx); err != nil {
 			return err
-		}
-		if _, err = t.reconcile(ctx, state, false); err != nil {
-			if !t.stoppedBeforeFirstStart(state) || !(errors.Is(err, changedSelection) || errors.Is(err, invalidSelection)) {
-				return err
-			}
-			for _, b := range t.bindings {
-				if b.Current && !b.JobState.ClosesCoordinate() && b.LedgerState != registry.AttemptEpisodeRejected {
-					return err
-				}
-			}
 		}
 	}
 	return r.cfg.Store.FinishSelection(ctx, t.row)
+}
+
+func (t *transfer) withdraw(ctx context.Context) error {
+	r := t.runner
+	pending, err := t.pendingWithdrawal(ctx)
+	if err != nil {
+		return err
+	}
+	state, err := t.inspect(ctx)
+	if err == nil {
+		_, err = t.reconcile(ctx, state, false)
+	}
+	if err == nil || errors.Is(err, store.ErrVersionConflict) || errors.Is(err, store.ErrMaintenance) {
+		return err
+	}
+	if pending.ID != 0 && (pending.Rechecks > 0 || errors.Is(err, commandRejected) || errors.Is(err, unconfirmed)) {
+		if err := r.cfg.Store.RecordClosedProbe(context.WithoutCancel(ctx), pending, r.now().Unix(), false); err != nil {
+			return err
+		}
+		return ErrSelectionPending
+	}
+	if !t.stoppedBeforeFirstStart(state) || !(errors.Is(err, changedSelection) || errors.Is(err, invalidSelection)) {
+		return err
+	}
+	for _, b := range t.bindings {
+		if b.Current && !b.JobState.ClosesCoordinate() && b.LedgerState != registry.AttemptEpisodeRejected {
+			return err
+		}
+	}
+	return nil
 }
 
 var ErrSelectionPending = errors.New("local demand withdrawn, external file selection not confirmed")
@@ -428,7 +540,11 @@ func (r *Runner) retrySelection(ctx context.Context, hash string) error {
 		return err
 	}
 	defer unlock()
-	return r.releaseSelection(ctx, hash)
+	err = r.releaseSelection(ctx, hash)
+	if errors.Is(err, ErrSelectionPending) {
+		return nil
+	}
+	return err
 }
 
 func (r *Runner) rejectFile(ctx context.Context, job registry.DownloadJob, a registry.DownloadAttempt, ledger registry.DownloadAttemptEpisode, reason string, retry bool) (registry.DownloadJob, string, error) {

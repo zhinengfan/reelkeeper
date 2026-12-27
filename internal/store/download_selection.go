@@ -60,6 +60,7 @@ type TorrentBinding struct {
 	LedgerState               string
 	SubmissionState           string
 	Current, Submitted        bool
+	SelectionPending          bool
 	Tag, Name, Quality        string
 	Bytes                     int64
 	Index                     *int
@@ -68,7 +69,7 @@ type TorrentBinding struct {
 
 func (s *Store) TorrentBindings(ctx context.Context, t registry.DownloadTorrent) ([]TorrentBinding, error) {
 	rows, err := s.db.QueryContext(ctx, `SELECT j.id,a.id,j.tmdb_id,e.season,e.episode,j.state,e.state,a.submission_state,
- a.generation=j.attempt_no,a.submitted_at IS NOT NULL,COALESCE(a.tags,''),COALESCE(e.source_rel_path,''),COALESCE(e.bytes,0),e.source_file_index,
+ a.generation=j.attempt_no,a.submitted_at IS NOT NULL,a.failure_class IS 'selection_pending',COALESCE(a.tags,''),COALESCE(e.source_rel_path,''),COALESCE(e.bytes,0),e.source_file_index,
  COALESCE(a.payload_ref,''),COALESCE(a.payload_sha256,''),j.route, j.authorization, COALESCE(json_extract(a.candidate_snapshot, '$.quality'),'')
  FROM download_attempt a
  JOIN download_job j ON j.id=a.job_id
@@ -82,7 +83,7 @@ func (s *Store) TorrentBindings(ctx context.Context, t registry.DownloadTorrent)
 	var out []TorrentBinding
 	for rows.Next() {
 		var b TorrentBinding
-		if err := rows.Scan(&b.JobID, &b.AttemptID, &b.TMDBID, &b.Season, &b.Episode, &b.JobState, &b.LedgerState, &b.SubmissionState, &b.Current, &b.Submitted, &b.Tag, &b.Name, &b.Bytes, &b.Index, &b.PayloadRef, &b.PayloadSHA256, &b.Route, &b.Authorization, &b.Quality); err != nil {
+		if err := rows.Scan(&b.JobID, &b.AttemptID, &b.TMDBID, &b.Season, &b.Episode, &b.JobState, &b.LedgerState, &b.SubmissionState, &b.Current, &b.Submitted, &b.SelectionPending, &b.Tag, &b.Name, &b.Bytes, &b.Index, &b.PayloadRef, &b.PayloadSHA256, &b.Route, &b.Authorization, &b.Quality); err != nil {
 			return nil, err
 		}
 		out = append(out, b)
@@ -97,7 +98,7 @@ func (s *Store) SetTorrentSelection(ctx context.Context, t registry.DownloadTorr
 		return err
 	}
 	switch phase {
-	case "staged", "starting", "running", "stopping", "adjusting", "stopped":
+	case "staged", "selecting", "starting", "running", "stopping", "adjusting", "stopped":
 	default:
 		return fmt.Errorf("unknown selection phase %q", phase)
 	}
@@ -120,7 +121,9 @@ func (s *Store) SetTorrentSelection(ctx context.Context, t registry.DownloadTorr
 }
 
 func markSelectionPending(ctx context.Context, tx *sql.Tx, job registry.DownloadJob) error {
-	_, err := tx.ExecContext(ctx, `UPDATE download_attempt AS a SET failure_class='selection_pending'
+	// A withdrawal gets its own checks only after the add has settled.
+	_, err := tx.ExecContext(ctx, `UPDATE download_attempt AS a SET failure_class='selection_pending',
+ rechecks=CASE WHEN a.submission_state='confirmed' AND a.failure_class IS NOT 'selection_pending' THEN 0 ELSE a.rechecks END
  WHERE a.job_id=? AND a.generation=? AND a.submission_state!='failed' AND EXISTS (
  SELECT 1 FROM download_torrent t WHERE t.downloader_kind=a.downloader_kind AND t.downloader_instance_id=a.downloader_instance_id
  AND t.infohash=a.external_id AND t.selection_state!='')`, job.ID, job.AttemptNo)

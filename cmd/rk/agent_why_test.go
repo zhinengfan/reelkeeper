@@ -155,6 +155,13 @@ func TestRestrictedAgentWhyPauseAndClosedProbe(t *testing.T) {
 	if _, err := st.TransitionJob(ctx, job.ID, job.Version, registry.JobCanceled, registry.JobTransition{}); err != nil {
 		t.Fatal(err)
 	}
+	if err := st.RecordClosedProbe(ctx, a, 1700001000, false); !errors.Is(err, store.ErrVersionConflict) {
+		t.Fatalf("probe from before cancellation returned %v, want version conflict", err)
+	}
+	a, err = st.GetAttempt(ctx, a.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
 	if err := st.RecordClosedProbe(ctx, a, 1700001000, false); err != nil {
 		t.Fatal(err)
 	}
