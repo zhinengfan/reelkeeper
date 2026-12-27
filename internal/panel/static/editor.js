@@ -381,7 +381,17 @@ function instance(status, kind, original, onChange, authorize) {
   return box;
 }
 
-function searchEditor(status) {
+export function sourceFilter(text, sources, blocked) {
+  const ids = [...new Set(split(text.toLowerCase()))];
+  const batch = ids.length > 1;
+  const matches = sources.filter(({ id }) => batch ? ids.includes(id) : id.includes(ids[0] || ""));
+  const missing = batch ? ids.length - matches.length : 0;
+  const excluded = matches.filter(s => !s.selectable || blocked.has(s.id)).length;
+  return { matches, missing, excluded, batch, complete: batch && !missing && !excluded };
+}
+
+function searchEditor(status, onChange) {
+  const features = { search: "资源搜索", magnet: "磁链线索", direct: "已有分享", titles: "仅标题" };
   const policies = {
     anonymous: "匿名", guest_session: "访客会话", login: "需要登录", challenge: "需要验证",
     duplicate: "重复来源", protected_links: "链接受保护"
@@ -399,31 +409,42 @@ function searchEditor(status) {
     const toggle = input("", "checkbox");
     toggle.checked = selectable && current.has(id);
     toggle.disabled = !selectable;
-    const details = [feature, policies[policy] || policy, methods.toUpperCase()].filter(Boolean);
+    const details = [features[feature] || feature, policies[policy] || policy, methods.toUpperCase()].filter(Boolean);
     const state = element("span", "hint");
     const row = element("label", "source", toggle, element("span", "", element("strong", "", id),
       element("small", "", details.join(" · "))), state);
     list.append(row);
-    return { id, toggle, state, row };
+    return { id, toggle, state, row, selectable };
   });
   if (!rows.length) list.append(element("p", "hint", "暂无可用清单，请检查内置搜索组件。"));
   function filter() {
-    const terms = [...new Set(split($("#filter").value.toLowerCase()))];
+    const { matches, missing, excluded, batch, complete } = sourceFilter($("#filter").value, rows, blocked);
     const chosen = $("#selected").checked;
     let count = 0;
     let visible = 0;
     let newPermission = false;
-    for (const { id, toggle, row, state } of rows) {
-      const match = terms.length > 1 ? terms.includes(id.toLowerCase()) : id.toLowerCase().includes(terms[0] || "");
-      row.hidden = !match || chosen && !toggle.checked;
+    for (const entry of rows) {
+      const { id, toggle, row, state } = entry;
+      row.hidden = !matches.includes(entry) || chosen && !toggle.checked;
       if (!row.hidden) visible++;
       if (toggle.checked) count++;
       if (toggle.checked && !current.has(id)) newPermission = true;
       state.textContent = toggle.disabled ? "不可选" : toggle.checked ? "已选" : blocked.has(id) || allowed.has(id) ? "停用" : "";
     }
-    const missing = !chosen && terms.length > 1 ? terms.length - visible : 0;
     $("#selection").textContent = "显示 " + visible + " 项 · 已选 " + count + " 项" +
-      (missing > 0 ? " · " + missing + " 项未找到" : "");
+      (batch && missing ? " · " + missing + " 项未找到" : "") +
+      (batch && excluded ? " · " + excluded + " 项受限或已停用" : "");
+    $("#source-batch").hidden = chosen || !complete;
+    for (const [selector, value] of [["#choose-sources", true], ["#clear-sources", false]]) {
+      const action = $(selector);
+      action.disabled = chosen || !complete || matches.every(({ toggle }) => toggle.checked === value);
+      action.onclick = () => {
+        for (const { toggle } of matches) toggle.checked = value;
+        approval.checked = false;
+        filter();
+        onChange();
+      };
+    }
     $("#search summary span").textContent = enabled.checked ? "已选 " + count + " 项" : "搜索已关闭";
     $("#approval").hidden = !newPermission && !(enabled.checked && !status.draft.builtin_search && count);
   }
@@ -503,7 +524,7 @@ function managedField(control, title) {
 export function editor(status, onChange, authorize) {
   const saved = status.draft;
   const managed = status.managed || [];
-  const readSearch = searchEditor(status);
+  const readSearch = searchEditor(status, onChange);
   const media = field($("#media"), "media_root");
   const playback = field($("#playback"), "serve_url");
   for (const control of [media, playback]) {

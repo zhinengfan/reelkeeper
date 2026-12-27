@@ -68,7 +68,7 @@ func TestEmbeddedWizard(t *testing.T) {
 	}
 }
 
-func TestWizardOfficialTargets(t *testing.T) {
+func TestWizardInputs(t *testing.T) {
 	node, err := exec.LookPath("node")
 	if err != nil {
 		t.Skip("Node.js is required to exercise the embedded browser modules")
@@ -98,7 +98,17 @@ func TestWizardOfficialTargets(t *testing.T) {
 	cmd.Stdin = strings.NewReader(`
 import assert from "node:assert/strict";
 import { officialURL } from "./drive.js";
-import { validDriveFolder } from "./editor.js";
+import { sourceFilter, validDriveFolder } from "./editor.js";
+
+const rows = ["plugin:one", "tg:two", "tg:three", "tg:four"].map((id, i) => ({ id, selectable: i !== 3 }));
+const filter = term => sourceFilter(term, rows, new Set(["tg:three"]));
+const accepted = filter("TG:TWO，plugin:one tg:two");
+assert.ok(accepted.complete);
+assert.deepEqual(accepted.matches, rows.slice(0, 2));
+assert.equal(filter("tg:").matches.length, 3);
+for (const term of ["", "tg:", "*", "tg:two,tg:two", "tg:two,unknown", "tg:two,tg:three", "tg:two,tg:four"]) {
+  assert.ok(!filter(term).complete);
+}
 
 for (const [provider, domain] of [["baidu", "baidu.com"], ["quark", "quark.cn"]]) {
   for (const url of ["https://" + domain, "https://login." + domain + ":443/authorize"]) {
@@ -120,6 +130,6 @@ for (const id of ["", "/a", "-1", "a".repeat(257)]) assert.ok(!validDriveFolder(
 assert.ok(!validDriveFolder("aliyun", "0"));
 `)
 	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("wizard target checks: %v\n%s", err, out)
+		t.Fatalf("wizard input checks: %v\n%s", err, out)
 	}
 }

@@ -160,11 +160,15 @@
             <label class="check"><input type="checkbox" name="builtin_search">启用内置搜索</label>
             <p>只搜索你有权访问的来源。搜索无需登录网盘，也不会自动转存。</p>
             <label>筛选来源或粘贴 ID
-              <input type="search" id="filter" autocomplete="off" placeholder="多个 ID 用逗号或空格隔开">
+              <input type="search" id="filter" autocomplete="off" placeholder="粘贴完整 ID，用逗号或空格隔开">
             </label>
             <div class="row">
               <label class="check"><input type="checkbox" id="selected">只看已选</label>
               <span class="hint" id="selection" role="status"></span>
+            </div>
+            <div id="source-batch" class="row" hidden>
+              <button type="button" id="choose-sources">勾选清单</button>
+              <button type="button" id="clear-sources" class="link">取消勾选清单</button>
             </div>
             <div id="source-list"></div>
             <label id="approval" class="check note" hidden>
