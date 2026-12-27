@@ -25,6 +25,10 @@ func (r *Runner) advanceSearching(ctx context.Context, job registry.DownloadJob,
 		return r.authorizationFailure(ctx, job, err)
 	}
 	resume, err := r.resumableAttempt(ctx, job)
+	if errors.Is(err, ErrSelectionPending) {
+		out, waitErr := r.wait(ctx, job, "selection_pending", "previous file release is not confirmed", r.now().Add(authorization.config.PollInterval))
+		return out, "selection_pending", waitErr
+	}
 	if err != nil {
 		return job, "attempts", err
 	}
@@ -128,6 +132,9 @@ func (r *Runner) resumableAttempt(ctx context.Context, job registry.DownloadJob)
 		if err != nil || len(ingests) != 0 && ingests[0].State == registry.IngestRolledBack {
 			return false, err
 		}
+	}
+	if ledger.State == registry.AttemptEpisodeRejected && !a.IsDelivery() && !settledBTFile(a) {
+		return false, ErrSelectionPending
 	}
 	return ledger.State != registry.AttemptEpisodeRejected, nil
 }

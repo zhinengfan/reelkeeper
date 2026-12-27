@@ -173,7 +173,7 @@ func (r *Runner) forJob(ctx context.Context, job registry.DownloadJob) (*Runner,
 			if !slices.Contains(route.Kinds, a.Channel()) {
 				return nil, errTarget
 			}
-			rejected, err := r.rejectedDelivery(ctx, job, a)
+			rejected, err := r.reselectable(ctx, job, a)
 			if err != nil {
 				return nil, err
 			}
@@ -196,6 +196,27 @@ func (r *Runner) forJob(ctx context.Context, job registry.DownloadJob) (*Runner,
 		}
 	}
 	return originalRoute()
+}
+
+func (r *Runner) reselectable(ctx context.Context, job registry.DownloadJob, a registry.DownloadAttempt) (bool, error) {
+	if a.IsDelivery() {
+		return r.rejectedDelivery(ctx, job, a)
+	}
+	if job.State != registry.JobSearching && job.State != registry.JobRequested && (job.State != registry.JobWaiting || job.ResumeState == nil || *job.ResumeState != string(registry.JobSearching)) {
+		return false, nil
+	}
+	if !settledBTFile(a) {
+		return false, nil
+	}
+	ledger, err := r.ledgerFor(ctx, a.ID, job)
+	return ledger.State == registry.AttemptEpisodeRejected, err
+}
+
+// Only a finished file or a candidate rejected before sending may yield its route.
+// For a shared torrent, the downloader must also have confirmed deselection.
+func settledBTFile(a registry.DownloadAttempt) bool {
+	return a.DownloaderKind == rules.SourceKindBT && a.FailureClass == nil &&
+		(a.SubmissionState == registry.SubmissionConfirmed || a.SubmissionState == registry.SubmissionPending && a.SubmittedAt == nil)
 }
 
 func (r *Runner) availableKinds(kinds []string) []string {
