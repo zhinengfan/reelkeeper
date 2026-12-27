@@ -416,7 +416,7 @@ func executeDownloadCancel(cmd *cobra.Command, rt *downloadRuntime, global *glob
 		return encodeJSON(cmd.OutOrStdout(), result)
 	}
 	if pending {
-		fmt.Fprintln(cmd.ErrOrStderr(), "warn: Canceled locally. Check file selection in qBittorrent and review rk download why")
+		fmt.Fprintln(cmd.ErrOrStderr(), "warn: Canceled locally. Check file selection on the original downloader and review rk download why")
 	}
 	fmt.Fprintf(cmd.OutOrStdout(), "download cancel: job=%d state=%s version=%d (torrent and files retained)\n",
 		result.ID, result.State, result.Version)

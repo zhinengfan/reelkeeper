@@ -25,6 +25,8 @@ rk db snapshot --json
 
 ### 查看业务和快照状态
 
+用 `rk source check --site bt` 测试已配置的索引器和下载器。也可以把 `bt` 换成单个服务 ID。检查会向索引器发送测试查询、向下载器读取状态，不会添加任务。用 `rk status --verbose` 或 `rk status --json` 的 `sources.bt` 查看各实例上次检查结果和时间。索引器和下载器的编号相同时，按 `role` 区分两者。
+
 运行 `rk status --json`，查看 `business_health`。即使关闭面板，也能从本地读取这些记录。`/health` 返回 HTTP 200 只表示进程存活。
 
 - `setup_required` 表示首次启动，登记库尚未建立。完成配置后，登记库就绪时会自动备份。已有数据库、快照、配置或检查历史的目录仍会报告登记库异常。

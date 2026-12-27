@@ -749,3 +749,26 @@ func TestStatusCompactKeepsFailures(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusPairsProbesByRoleAfterBTSplit(t *testing.T) {
+	probes := map[string][]statusProbe{
+		"pair":        {{At: 13, Role: "bt-indexer", OK: true}, {At: 12, Role: "bt-downloader"}, {At: 11, Role: "bt-indexer"}},
+		"qbittorrent": {{At: 15, Role: "bt-downloader", OK: true}},
+	}
+	services := &config.Sources{Services: config.Services{
+		Indexers:    []config.Indexer{{ID: "pair", Driver: "prowlarr"}},
+		Downloaders: []config.Downloader{{ID: "pair", Driver: "qbittorrent"}, {ID: "other", Driver: "qbittorrent"}},
+	}}
+	rows := buildStatusBTSources(services, probes)
+	if len(rows) != 3 || rows[0].LastProbe != "ok" || rows[1].LastProbe != "failed" || rows[2].LastProbe != "unprobed" {
+		t.Fatal("merged probes for different BT roles or instances")
+	}
+	legacy := &config.Sources{BT: []config.BTSource{{Key: "home"}}}
+	if rows := buildStatusBTSources(legacy, probes); len(rows) != 2 || rows[1].LastProbe != "ok" {
+		t.Fatal("lost the single legacy downloader probe")
+	}
+	legacy.BT = append(legacy.BT, config.BTSource{Key: "work"})
+	if rows := buildStatusBTSources(legacy, probes); len(rows) != 4 || rows[1].LastProbe != "unprobed" || rows[3].LastProbe != "unprobed" {
+		t.Fatal("attributed a legacy product-level probe to multiple devices")
+	}
+}

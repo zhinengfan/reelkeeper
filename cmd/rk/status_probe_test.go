@@ -119,3 +119,56 @@ func TestStatusSaysUnknownWithoutAProbe(t *testing.T) {
 		}
 	}
 }
+
+func TestStatusShowsSeparateBTServices(t *testing.T) {
+	clearFNTvEnv(t)
+	t.Setenv("TEST_INDEX_KEY", "test-key")
+	t.Setenv("TEST_DOWNLOAD_USER", "")
+	t.Setenv("TEST_DOWNLOAD_PASS", "")
+	env := newSourceTestEnv(t, http.StatusOK)
+	dir := t.TempDir()
+	sources := fmt.Sprintf(`indexers:
+  - {id: search, driver: prowlarr, url: %s, apikey_env: TEST_INDEX_KEY}
+  - {id: off, driver: torznab, url: %s/private-feed, disabled: true}
+downloaders:
+  - {id: home, driver: qbittorrent, url: %s, username_env: TEST_DOWNLOAD_USER, password_env: TEST_DOWNLOAD_PASS, category: tv, save_path: /downloads}
+  - {id: spare, driver: transmission, url: %s/rpc, category: alt, save_path: /other}
+default_downloader_id: home
+`, env.prowlarr.URL, env.prowlarr.URL, env.qb.URL, env.qb.URL)
+	if err := os.WriteFile(filepath.Join(dir, "sources.yaml"), []byte(sources), 0600); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runRoot(t, "source", "check", "--site", "search", "--config", dir, "--json"); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := runRoot(t, "source", "check", "--site", "home", "--config", dir, "--json"); err == nil {
+		t.Fatal("expected unavailable downloader credentials")
+	}
+	env.prowlarr.Close()
+	env.qb.Close()
+	out, _, err := runRoot(t, "status", "--config", dir, "--json")
+	var report statusReport
+	if err != nil || json.Unmarshal([]byte(out), &report) != nil {
+		t.Fatal("could not read local status", err)
+	}
+	bt := report.Sources.BT
+	if len(bt) != 4 {
+		t.Fatalf("got %d services, want two indexers and two downloaders", len(bt))
+	}
+	for i, want := range []struct{ key, role, kind, state string }{
+		{"search", "indexer", "prowlarr", "ok"},
+		{"off", "indexer", "torznab", "disabled"},
+		{"home", "downloader", "qbittorrent", "failed"},
+		{"spare", "downloader", "transmission", "unprobed"},
+	} {
+		got := bt[i]
+		probed := want.state == "ok" || want.state == "failed"
+		if got.Key != want.key || got.Role != want.role || got.Kind != want.kind || got.LastProbe != want.state ||
+			(got.LastProbeAt != nil) != probed || (got.LastProbeDetail != "") != probed {
+			t.Errorf("service %d: key=%q role=%q kind=%q state=%q", i, got.Key, got.Role, got.Kind, got.LastProbe)
+		}
+	}
+	if bt[1].URL != env.prowlarr.URL || bt[3].URL != env.qb.URL {
+		t.Error("service URLs must show origins only")
+	}
+}

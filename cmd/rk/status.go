@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"net/url"
 	"os"
 	"path/filepath"
 	"sort"
@@ -34,12 +35,7 @@ const defaultStatusTimeout = 2 * time.Second
 // statusRecentEventLimit is how many lifecycle events the overview shows.
 const statusRecentEventLimit = 5
 
-// statusDeadEventScanLimit bounds the historical lookup used for "last probe".
-// Probe results are persisted as source.probe events and older
-// deployments only have source.dead events, so both topics are scanned newest
-// first. Scanning the whole stream would make status slow on a long-lived
-// deployment.
-const statusDeadEventScanLimit = 500
+const statusProbeScanLimit = 500
 
 var statusStateOrder = registry.LifecycleStates()
 
@@ -185,7 +181,7 @@ func newStatusCmd() *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "status",
 		Short: "Show library counts, pending decisions and service health",
-		Long: `Read the local registry and check FNTV /health. No CMS, TMDB or Prowlarr requests.
+		Long: `Read the local registry and check FNTV /health. Source checks are read from local history.
 Use --verbose for source details and recent events. Use --json for the full report,
 including business_health with stage results, stale probes and snapshot capacity.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -273,12 +269,12 @@ FROM artifact`).Scan(&a.Total, &a.STRM, &a.MP4, &w.Titles, &w.Episodes); err != 
 	}
 	report.RecentEvents = recent
 
-	deadProbes, err := readStatusProbes(ctx, db, statusDeadEventScanLimit)
+	probes, err := readStatusProbes(ctx, db, statusProbeScanLimit)
 	if err != nil {
 		return nil, fmt.Errorf("status: read source probes: %w", err)
 	}
-	report.BusinessHealth = collectBusinessHealth(ctx, db, filepath.Dir(opts.dbPath), time.Unix(report.GeneratedAt, 0), deadProbes)
-	endpointObs, err := readStatusEndpointObservations(ctx, db, statusDeadEventScanLimit)
+	report.BusinessHealth = collectBusinessHealth(ctx, db, filepath.Dir(opts.dbPath), time.Unix(report.GeneratedAt, 0), probes)
+	endpointObs, err := readStatusEndpointObservations(ctx, db, statusProbeScanLimit)
 	if err != nil {
 		return nil, fmt.Errorf("status: read endpoint observations: %w", err)
 	}
@@ -298,8 +294,8 @@ FROM artifact`).Scan(&a.Total, &a.STRM, &a.MP4, &w.Titles, &w.Episodes); err != 
 			fmt.Sprintf("sources.yaml unavailable, source health unknown: %v", loadErr))
 	} else {
 		report.Sources.Loaded = true
-		report.Sources.CMS = buildStatusCMSHealth(sources, deadProbes, endpointObs)
-		report.Sources.BT = buildStatusBTSources(sources, deadProbes)
+		report.Sources.CMS = buildStatusCMSHealth(sources, probes, endpointObs)
+		report.Sources.BT = buildStatusBTSources(sources, probes)
 	}
 
 	report.MediaRoot = writeSetting{Source: "unset", Reason: "set fntv.media_root to an absolute path in sources.yaml"}
@@ -495,8 +491,7 @@ WHERE topic = ? ORDER BY id DESC LIMIT ?`, events.TopicSourceProbe, scanLimit)
 }
 
 // pickStatusProbe returns the newest probe for a site that matches one of the
-// accepted roles. An event without a role (the older source.dead format) matches
-// every role, which is how the previous behaviour is preserved.
+// accepted roles.
 func pickStatusProbe(probes map[string][]statusProbe, site string, roles ...string) (statusProbe, bool) {
 	for _, probe := range probes[site] {
 		for _, role := range roles {
@@ -746,40 +741,54 @@ func statusProbeLabel(ok bool) string {
 }
 
 func buildStatusBTSources(sources *config.Sources, probes map[string][]statusProbe) []statusBTHealth {
-	out := make([]statusBTHealth, 0, 2*len(sources.BT))
+	out := make([]statusBTHealth, 0, 2*len(sources.BT)+len(sources.Indexers)+len(sources.Downloaders))
+	add := func(site statusBTHealth, oldKey string) {
+		if site.LastProbe == "disabled" {
+			out = append(out, site)
+			return
+		}
+		site.LastProbe = "unprobed"
+		role := "bt-" + site.Role
+		probe, ok := pickStatusProbe(probes, site.Key, role, site.Role)
+		if !ok && oldKey != "" {
+			probe, ok = pickStatusProbe(probes, oldKey, role)
+		}
+		if ok {
+			site.LastProbe = statusProbeLabel(probe.OK)
+			site.LastProbeAt = &probe.At
+			site.LastProbeDetail = probe.Detail
+		}
+		out = append(out, site)
+	}
+	for _, index := range sources.Indexers {
+		site := statusBTHealth{Key: index.ID, Role: "indexer", Kind: index.Driver, URL: serviceOrigin(index.URL)}
+		if index.Disabled {
+			site.LastProbe = "disabled"
+		}
+		add(site, "")
+	}
+	for _, d := range sources.Downloaders {
+		add(statusBTHealth{Key: d.ID, Role: "downloader", Kind: d.Driver, URL: serviceOrigin(d.URL)}, "")
+	}
+	// Older probes used a product name for every downloader. Only one legacy
+	// entry can be matched without guessing which instance answered.
+	oldKey := ""
+	if len(sources.BT) == 1 && len(sources.Downloaders) == 0 {
+		oldKey = "qbittorrent"
+	}
 	for _, site := range sources.BT {
-		add := func(role, kind, url, probeSite string, roles ...string) {
-			health := statusBTHealth{
-				Key:       site.Key,
-				Role:      role,
-				Kind:      kind,
-				URL:       rklog.Redact(url),
-				LastProbe: "unprobed",
-			}
-			if probe, ok := pickStatusProbe(probes, probeSite, roles...); ok {
-				at := probe.At
-				health.LastProbe = statusProbeLabel(probe.OK)
-				health.LastProbeAt = &at
-				health.LastProbeDetail = probe.Detail
-			}
-			out = append(out, health)
-		}
-		add("indexer", "", site.URL, site.Key, "bt-indexer", "indexer")
-		// `rk source check` labels the qBittorrent probe with the downloader's
-		// product name rather than the bt[].key, so both keys are accepted.
-		add("downloader", site.Downloader.Kind, site.Downloader.URL, site.Key, "bt-downloader", "downloader")
-		if _, ok := pickStatusProbe(probes, site.Key, "bt-downloader", "downloader"); !ok {
-			if probe, ok := pickStatusProbe(probes, "qbittorrent", "bt-downloader"); ok {
-				last := out[len(out)-1]
-				at := probe.At
-				last.LastProbe = statusProbeLabel(probe.OK)
-				last.LastProbeAt = &at
-				last.LastProbeDetail = probe.Detail
-				out[len(out)-1] = last
-			}
-		}
+		add(statusBTHealth{Key: site.Key, Role: "indexer", URL: rklog.Redact(site.URL)}, "")
+		add(statusBTHealth{Key: site.Key, Role: "downloader", Kind: site.Downloader.Kind, URL: rklog.Redact(site.Downloader.URL)}, oldKey)
 	}
 	return out
+}
+
+func serviceOrigin(raw string) string {
+	u, err := url.Parse(raw)
+	if err != nil || u.Host == "" || (u.Scheme != "http" && u.Scheme != "https") {
+		return ""
+	}
+	return u.Scheme + "://" + u.Host
 }
 
 // collectStatusFNTV probes GET /health without requiring a token. A missing

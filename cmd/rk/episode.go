@@ -490,8 +490,6 @@ func isUnder(path, root string) bool {
 	return strings.HasPrefix(path, root+string(os.PathSeparator))
 }
 
-// --- BT source: Prowlarr search → qBittorrent download → materialize ---
-
 // btFetchAttempt is the durable attempt evidence of one manual job.
 type btFetchAttempt struct {
 	Generation      int    `json:"generation"`

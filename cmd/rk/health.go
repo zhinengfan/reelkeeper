@@ -79,7 +79,7 @@ func readBusinessHealth(ctx context.Context, dir string, now time.Time) health.R
 		return collectBusinessHealth(ctx, nil, dir, now, nil)
 	}
 	defer db.Close()
-	probes, err := readStatusProbes(ctx, db, statusDeadEventScanLimit)
+	probes, err := readStatusProbes(ctx, db, statusProbeScanLimit)
 	result := collectBusinessHealth(ctx, db, dir, now, probes)
 	if err != nil {
 		result.Warnings = append(result.Warnings, "probes_unavailable")

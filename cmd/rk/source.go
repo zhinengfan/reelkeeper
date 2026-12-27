@@ -46,9 +46,6 @@ type sourceCheckOptions struct {
 	timeout time.Duration
 }
 
-// sourceCheckEntry is one probe result. A BT source yields two entries
-// (indexer and downloader) so a half-broken setup is visible at a glance; a
-// pan source yields one search entry.
 type sourceCheckEntry struct {
 	Search    *searchSummary    `json:"search,omitempty"`
 	Sources   []bt.SourceStatus `json:"sources,omitempty"`
@@ -84,14 +81,17 @@ func newSourceCheckCmd() *cobra.Command {
 	opts := &sourceCheckOptions{}
 	cmd := &cobra.Command{
 		Use:   "check",
-		Short: "Test CMS, PanSou, Prowlarr and qBittorrent connectivity",
-		Long:  "Probe sources from sources.yaml. BT checks search Prowlarr for test and read the qBittorrent version without adding torrents. Credentials come from the environment.\n\nUse --site pan to check configured PanSou search services. No files are transferred.",
+		Short: "Check CMS, cloud search, BT indexers and downloaders",
+		Long: `Probe configured sources by key or service ID. Use --site bt for indexers and
+downloaders, or --site pan for built-in and external PanSou searches. The checks
+can send a test query and read downloader state. They do not add downloads or
+transfer files. Check drive accounts and delivery folders in the setup panel.`,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runSourceCheck(cmd.Context(), cmd, opts)
 		},
 	}
-	cmd.Flags().StringVar(&opts.site, "site", "", "Source key from sources.yaml or pan for all cloud drives")
-	cmd.Flags().BoolVar(&opts.all, "all", false, "Check all CMS, cloud drive and BT sources")
+	cmd.Flags().StringVar(&opts.site, "site", "", "Source key, service ID, bt or pan")
+	cmd.Flags().BoolVar(&opts.all, "all", false, "Check all CMS, cloud search and BT services")
 	cmd.Flags().StringVar(&opts.sources, "sources", "", sourcesHelp)
 	cmd.Flags().DurationVar(&opts.timeout, "timeout", defaultCheckTimeout, "Timeout per probe")
 	return cmd
@@ -167,14 +167,14 @@ func collectSourceChecks(ctx context.Context, cmd *cobra.Command, opts *sourceCh
 		return nil, invalidArgument("source check: --site is required (or use --all)")
 	}
 
-	result := &sourceCheckResult{Checks: make([]sourceCheckEntry, 0, len(sources.CMS)+2*len(sources.BT)+len(panSites)+1)}
+	result := &sourceCheckResult{Checks: make([]sourceCheckEntry, 0, len(sources.CMS)+2*len(sources.BT)+len(sources.Indexers)+len(sources.Downloaders)+len(panSites)+1)}
 	matched := false
 
 	if site == "pan" && len(panSites) == 0 && !sources.BuiltinSearch {
 		if sources.HasLegacyPanTransfer() {
 			return nil, invalidArgument("source check: no PanSou search service configured. %s", legacyPanTransferHint)
 		}
-		return nil, invalidArgument("source check: --site pan: sources.yaml %q has no pan entries", sourcesPath)
+		return nil, invalidArgument("source check: no pan entries or built-in search configured. Check drive accounts and delivery folders in the setup panel")
 	}
 
 	if opts.all || site != "" {
@@ -187,7 +187,7 @@ func collectSourceChecks(ctx context.Context, cmd *cobra.Command, opts *sourceCh
 		}
 	}
 	for _, btSite := range sources.BT {
-		if site != "" && btSite.Key != site {
+		if site != "" && site != "bt" && btSite.Key != site {
 			continue
 		}
 		matched = true
@@ -211,8 +211,6 @@ func collectSourceChecks(ctx context.Context, cmd *cobra.Command, opts *sourceCh
 		matched = true
 		result.Checks = append(result.Checks, checkDriver(ctx, driver, vault, opts.timeout))
 	}
-	// site == "pan" is a kind selector (roughly like --source pan); any other
-	// value is a concrete pan[].key. --all matches every configured entry.
 	if sources.BuiltinSearch && (site == "" || site == "pan" || site == pan.BuiltinBase) {
 		matched = true
 		result.Checks = append(result.Checks, probeSearch(ctx, sources, opts.timeout))
@@ -234,7 +232,10 @@ func collectSourceChecks(ctx context.Context, cmd *cobra.Command, opts *sourceCh
 	}
 
 	if !matched {
-		available := make([]string, 0, len(sources.CMS)+len(sources.BT)+len(panSites))
+		if site == "" {
+			return nil, invalidArgument("source check: no CMS, cloud search or BT services configured. Check drive accounts and delivery folders in the setup panel")
+		}
+		available := make([]string, 0, len(sources.CMS)+len(sources.BT)+len(sources.Indexers)+len(sources.Downloaders)+len(panSites))
 		for _, cmsSite := range sources.CMS {
 			available = append(available, "cms:"+cmsSite.Key)
 		}
@@ -459,7 +460,7 @@ func checkBTSource(ctx context.Context, site config.BTSource, timeout time.Durat
 	}
 	entries = append(entries, checkIndex(ctx, index, config.Credentials{}, timeout))
 
-	qbEntry := sourceCheckEntry{Site: "qbittorrent", Kind: "bt-downloader", URL: site.Downloader.URL}
+	qbEntry := sourceCheckEntry{Site: site.Key, Kind: "bt-downloader", URL: site.Downloader.URL}
 	userEnv := strings.TrimSpace(site.Downloader.UsernameEnv)
 	if userEnv == "" {
 		userEnv = defaultQBUserEnv
