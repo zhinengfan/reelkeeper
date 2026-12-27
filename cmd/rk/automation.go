@@ -198,14 +198,19 @@ func (c *saveController) start(ctx context.Context) <-chan struct{} {
 			c.mu.Unlock()
 			c.switching.Unlock()
 			base, loadErr := rules.ReadSnapshot(resolveDataDir(c.global))
-			cycle := c.build()
+			cycle := c.build(child)
+			checkRevision := func() {
+				if loadErr != nil || child.Err() != nil {
+					return
+				}
+				if current, err := rules.ReadSnapshot(base.Dir); err != nil || current.Revision() != base.Revision() {
+					c.reloadConfig()
+				}
+			}
 			rev := ""
 			if loadErr == nil {
 				rev = base.Revision()
-				if current, err := rules.ReadSnapshot(base.Dir); err != nil || current.Revision() != rev {
-					cancel()
-					c.reloadConfig()
-				}
+				checkRevision()
 			}
 			var finish func()
 			if c.runtime != nil && child.Err() == nil {
@@ -216,6 +221,10 @@ func (c *saveController) start(ctx context.Context) <-chan struct{} {
 					cycle.status.ReloadFailed = true
 					rev = ""
 				}
+			}
+			if cycle.registryBusy {
+				cycle = c.retryStartup(child, cycle)
+				checkRevision()
 			}
 			c.activeMu.Lock()
 			if cycle.stack != nil {
@@ -247,16 +256,48 @@ func (c *saveController) start(ctx context.Context) <-chan struct{} {
 	return done
 }
 
-type saveCycle struct {
-	health  *roundHealth
-	stack   *autoStack
-	ops     downloadOps
-	reports *saveReports
-	status  saveStatus
-	sync    func(context.Context) (int, string)
+// Retry only the blocked save controller. Playback and maintenance have
+// already loaded the new configuration and must not restart for every lock.
+func (c *saveController) retryStartup(ctx context.Context, cycle *saveCycle) *saveCycle {
+	for delay := time.Second; cycle.registryBusy && ctx.Err() == nil; delay = min(2*delay, time.Minute) {
+		cycle.stack.Close()
+		cycle.stack = nil
+		next := time.Now().Add(delay).Unix()
+		report := func(name string, s *stageStatus) {
+			if s.Interval > 0 {
+				s.Reason, s.Next = "registry_busy", next
+				cycle.health.finish(name, *s)
+			}
+		}
+		report("sync", &cycle.status.Sync)
+		report("plan", &cycle.status.Plan)
+		report("download", &cycle.status.Download)
+		c.mu.Lock()
+		c.status, c.revision = cycle.status, ""
+		c.mu.Unlock()
+		select {
+		case <-ctx.Done():
+			return cycle
+		case <-time.After(delay):
+			failed := cycle.status.ReloadFailed
+			cycle = c.build(ctx)
+			cycle.status.ReloadFailed = failed
+		}
+	}
+	return cycle
 }
 
-func (c *saveController) build() *saveCycle {
+type saveCycle struct {
+	registryBusy bool
+	health       *roundHealth
+	stack        *autoStack
+	ops          downloadOps
+	reports      *saveReports
+	status       saveStatus
+	sync         func(context.Context) (int, string)
+}
+
+func (c *saveController) build(ctx context.Context) *saveCycle {
 	opts := c.opts
 	path := resolveSourcesPath(c.global, opts.sources)
 	doc, err := config.LoadSources(path)
@@ -284,7 +325,11 @@ func (c *saveController) build() *saveCycle {
 		return block("sources_invalid")
 	}
 	dir := resolveDataDir(c.global)
-	if err := syncEnrollment(context.Background(), dir, doc); err != nil {
+	if err := syncEnrollment(ctx, dir, doc); err != nil {
+		if store.IsBusy(err) {
+			cycle.registryBusy = true
+			return cycle
+		}
 		cycle.status.Sync.block("favorite_setup_pending")
 	}
 	if state.Download.Interval == 0 && cycle.status.Sync.Interval == 0 {
@@ -298,6 +343,10 @@ func (c *saveController) build() *saveCycle {
 	dbPath := filepath.Join(dir, "registry.db")
 	st, err := store.Open(dbPath)
 	if err != nil {
+		if store.IsBusy(err) {
+			cycle.registryBusy = true
+			return cycle
+		}
 		return block("registry_unavailable")
 	}
 	cycle.stack = &autoStack{store: st}
@@ -306,6 +355,10 @@ func (c *saveController) build() *saveCycle {
 		if syncer.skipReason != "" {
 			cycle.status.Sync.block("fntv_authorization_required")
 		} else if aux, err := lifecycle.OpenRegistry(dbPath); err != nil {
+			if store.IsBusy(err) {
+				cycle.registryBusy = true
+				return cycle
+			}
 			cycle.status.Sync.block("sync_registry_unavailable")
 		} else {
 			cycle.stack.aux = aux

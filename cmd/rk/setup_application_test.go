@@ -268,7 +268,7 @@ func TestAdminPreviewUsesDraftScheduleAndGrants(t *testing.T) {
 			}
 			preview := raw.(setupReport).Stages
 			applySetup(t, a, change)
-			cycle := a.saves.build()
+			cycle := a.saves.build(context.Background())
 			defer cycle.stack.Close()
 			actual := cycle.status
 			if actual.Plan.Reason != tc.want || actual.Plan != preview.Plan || actual.Download != preview.Download || (tc.want == "" && preview.Plan.Seconds != 10) {

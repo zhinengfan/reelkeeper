@@ -116,6 +116,7 @@ const reasons = {
   download_auto_disabled: "没有开启自动保存。",
   sources_invalid: "来源设置无效，请检查服务配置。",
   rules_invalid: "保存规则无效，请检查现有规则。",
+  registry_busy: "登记库正在写入，服务会自动重试。",
   registry_unavailable: "无法打开登记库，请检查文件权限。",
   sync_registry_unavailable: "无法打开同步所需的登记库。",
   fntv_authorization_required: "请检查飞牛影视授权。",

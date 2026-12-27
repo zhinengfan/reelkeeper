@@ -154,14 +154,19 @@ func (s *Store) prepareWriter(ctx context.Context, create bool) error {
 	return nil
 }
 
+// IsBusy identifies write contention, including wrapped SQLite extended busy errors.
+func IsBusy(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code()&0xff == sqlite3.SQLITE_BUSY
+}
+
 // WAL persists in the file. Switching modes can return SQLITE_BUSY without
 // invoking the busy handler when two first openers upgrade their locks.
 func enableWAL(ctx context.Context, db *sql.DB) error {
 	deadline := time.Now().Add(5 * time.Second)
 	for {
 		_, err := db.ExecContext(ctx, "PRAGMA journal_mode=WAL")
-		var e *sqlite.Error
-		if !errors.As(err, &e) || e.Code()&0xff != sqlite3.SQLITE_BUSY || !time.Now().Before(deadline) {
+		if !IsBusy(err) || !time.Now().Before(deadline) {
 			return err
 		}
 		select {

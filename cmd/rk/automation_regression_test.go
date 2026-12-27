@@ -2,18 +2,26 @@ package main
 
 import (
 	"context"
+	"database/sql"
+	"io"
+	"net/http"
+	"net/http/httptest"
+	"path/filepath"
 	"strings"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/health"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/setup"
+	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
 func TestInitialSetupBlocksExplicitTimer(t *testing.T) {
 	clearFNTvEnv(t)
 	c := newSaveController(&globalOptions{config: t.TempDir()}, &serveOptions{autoInterval: time.Minute, downloadInterval: time.Minute, downloadExplicit: true})
-	cycle := c.build()
+	cycle := c.build(context.Background())
 	defer cycle.stack.Close()
 	if cycle.ops != nil || cycle.status.Sync.Interval != 0 || cycle.status.Plan.Interval != 0 || cycle.status.Download.Interval != 0 ||
 		cycle.status.Plan.Reason != "setup_pending" || cycle.status.Download.Reason != "setup_pending" {
@@ -27,7 +35,7 @@ func TestLibrarySyncHealthWithoutScheduledSaves(t *testing.T) {
 	t.Setenv("FNTV_TOKEN", "tok-048")
 	env.feiniu.setFail(true)
 	c := newSaveController(&globalOptions{config: env.dir}, &serveOptions{autoInterval: time.Hour})
-	cycle := c.build()
+	cycle := c.build(context.Background())
 	defer cycle.stack.Close()
 	if cycle.status.Sync.Interval != time.Hour || cycle.status.Plan.Interval != 0 || cycle.status.Download.Interval != 0 {
 		t.Fatalf("unexpected schedule: %+v", cycle.status)
@@ -104,7 +112,7 @@ func TestLibrarySyncPartialHealthAndRecovery(t *testing.T) {
 			seedRoundSyncTitle(t, env.dir, 3101, registry.StateAvailable, "示例剧集2")
 			seedRoundSyncTitle(t, env.dir, 900001, registry.StateAvailable, "示例长片")
 			c := newSaveController(&globalOptions{config: env.dir}, &serveOptions{autoInterval: time.Hour})
-			cycle := c.build()
+			cycle := c.build(context.Background())
 			defer cycle.stack.Close()
 			app, err := newSetupApplication(c)
 			if err != nil {
@@ -152,5 +160,95 @@ func TestLibrarySyncPartialHealthAndRecovery(t *testing.T) {
 			}
 			observe("", false, 2, 0)
 		})
+	}
+}
+
+func TestSaveControllerRecoversAfterBusyEnrollment(t *testing.T) {
+	t.Run("resume", func(t *testing.T) { testBusyEnrollment(t, false) })
+	t.Run("revoke", func(t *testing.T) { testBusyEnrollment(t, true) })
+}
+
+func testBusyEnrollment(t *testing.T, revoke bool) {
+	var requests atomic.Int32
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		requests.Add(1)
+		switch r.URL.Path {
+		case "/v/api/v1/favorite/list":
+			io.WriteString(w, `{"code":0,"data":{"server_id":"screen","subject_id":"viewer","total":0,"list":[]}}`)
+		case "/v/api/v1/mediadb/sum":
+			io.WriteString(w, `{"code":0,"data":{"favorite":0}}`)
+		case "/v/api/v1/play/list":
+			io.WriteString(w, `{"code":0,"data":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer srv.Close()
+	a := fixtureSetup(t)
+	applySetup(t, a, changeSetup(t, a, "enable", setup.Draft{
+		Library:  &setup.Library{Base: srv.URL, Sync: true, Token: "viewer-session", Salt: "test-salt", Key: setup.Key{APIKey: "test-key"}},
+		Saving:   &setup.Saving{Follow: true, Preferred: "2160p", Minimum: "1080p", Seasons: []int{1}, Kinds: []string{"bt"}},
+		Schedule: &setup.Schedule{Enabled: true, SyncSeconds: 3600},
+	}))
+	path := filepath.Join(a.dir, "registry.db")
+	st, err := store.Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer st.Close()
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	before, err := st.FavoriteStatus(ctx)
+	if err != nil || before.Generation == 0 {
+		t.Fatal("enrollment missing", err)
+	}
+	initial := requests.Load()
+
+	writer, err := sql.Open("sqlite", path+"?_txlock=immediate")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer writer.Close()
+	tx, err := writer.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	change := changeSetup(t, a, "revoke", setup.Draft{Library: &setup.Library{Key: setup.Key{Revoke: true}}})
+	done := a.saves.start(ctx)
+	defer func() {
+		cancel()
+		_ = tx.Rollback()
+		<-done
+	}()
+	waitForRoundSync(t, "held enrollment", 10*time.Second, func() bool {
+		return a.saves.snapshot().Sync.Reason != ""
+	})
+	if s := a.saves.snapshot().Sync; s.Reason != "registry_busy" || s.Next == 0 || s.Interval != time.Hour || requests.Load() != initial {
+		t.Fatalf("missing backoff or unverified enrollment used: %+v", s)
+	}
+	if err := tx.Rollback(); err != nil {
+		t.Fatal(err)
+	}
+	if revoke {
+		applied := applySetup(t, a, change)
+		waitForRoundSync(t, "new configuration", 5*time.Second, func() bool {
+			return a.saves.runningRevision() == applied.Revision
+		})
+		a.saves.checkNow()
+		state, err := st.FavoriteStatus(ctx)
+		if err != nil || state.Generation != 0 || a.saves.snapshot().Sync.Interval != 0 || requests.Load() != initial {
+			t.Fatal("old enrollment resumed after revocation", err)
+		}
+		return
+	}
+	waitForRoundSync(t, "automatic retry after the writer released the registry", 6*time.Second, func() bool {
+		after, err := st.FavoriteStatus(ctx)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return after.Generation == before.Generation && after.Completed > before.Completed
+	})
+	if s := a.saves.snapshot().Sync; s.Interval != time.Hour || requests.Load() <= initial {
+		t.Fatalf("sync did not recover the configured interval: %+v", s)
 	}
 }
