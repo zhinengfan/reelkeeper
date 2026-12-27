@@ -248,6 +248,24 @@ func (r *Runner) authorizeForPath(ctx context.Context, expected registry.Downloa
 	if err != nil {
 		return denied, err
 	}
+	return r.authorizeGrant(ctx, job, proof, publishedPath)
+}
+
+func (r *Runner) CheckRetry(ctx context.Context, job registry.DownloadJob) error {
+	proof, err := r.cfg.Store.CheckJobRetry(ctx, job)
+	if err != nil {
+		return err
+	}
+	bound, err := r.forJob(ctx, job)
+	if err != nil {
+		return err
+	}
+	_, err = bound.authorizeGrant(ctx, job, proof, "")
+	return err
+}
+
+func (r *Runner) authorizeGrant(ctx context.Context, job registry.DownloadJob, proof registry.SaveDecision, publishedPath string) (jobAuthorization, error) {
+	var denied jobAuthorization
 	if proof.Reason != "" {
 		if strings.HasPrefix(proof.Reason, "favorite_") && proof.Intent.Mode == registry.SaveModeFollowFavorite {
 			return denied, fmt.Errorf("%w: %s", errFavoritePending, proof.Reason)

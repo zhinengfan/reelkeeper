@@ -254,6 +254,12 @@ func (s casConflictStore) TransitionJob(context.Context, int64, int64, registry.
 func TestDownloadRetryIllegalStateAndCAS(t *testing.T) {
 	s := newDownloadTestStore(t)
 	requested := seedDownloadJob(t, s, 401, registry.JobRequested)
+	if err := s.CreateTitle(context.Background(), &registry.Title{TMDBID: 402, MediaType: "tv", State: registry.StateWatching}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertEpisode(context.Background(), &registry.Episode{TMDBID: 402, Season: 1, Episode: 2}); err != nil {
+		t.Fatal(err)
+	}
 	failed := seedDownloadJob(t, s, 402, registry.JobFailed)
 	rt := &downloadRuntime{jobs: s}
 

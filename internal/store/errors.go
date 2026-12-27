@@ -37,6 +37,8 @@ var (
 	// row is left untouched.
 	ErrVersionConflict = errors.New("optimistic version conflict")
 
+	ErrRetryDenied = errors.New("download retry requires the original grant")
+
 	ErrRegistrationDenied = errors.New("download registration requires the original grant")
 
 	ErrSaveIntentProtected = errors.New("active save intent protects this work")

@@ -154,7 +154,7 @@ func (a *setupApplication) agentQueue(ctx context.Context, base *rules.Snapshot,
 	if err != nil {
 		return r, panel.ErrUnavailable
 	}
-	if d.Action == panel.ActionSubmit && saveIntervals(doc, a.saves.opts).Download.Interval <= 0 {
+	if (d.Action == panel.ActionSubmit || d.Action == panel.ActionRetry) && saveIntervals(doc, a.saves.opts).Download.Interval <= 0 {
 		r.Reason = "download_disabled"
 		return r, nil
 	}
@@ -174,7 +174,7 @@ func (a *setupApplication) agentQueue(ctx context.Context, base *rules.Snapshot,
 	}
 	run := func(st *store.Store) error {
 		if d.Action != panel.ActionSubmit {
-			return agentTransition(ctx, st, &r, d, rec)
+			return a.agentTransition(ctx, st, &r, d, rec)
 		}
 		return a.submit(ctx, base, st, &r, d, rec)
 	}
@@ -197,7 +197,9 @@ func (a *setupApplication) agentQueue(ctx context.Context, base *rules.Snapshot,
 		defer local.Close()
 		err = run(local)
 	}
-	if errors.Is(err, store.ErrVersionConflict) || errors.Is(err, store.ErrExists) {
+	if errors.Is(err, store.ErrRetryDenied) {
+		err = panel.ErrDenied
+	} else if errors.Is(err, store.ErrVersionConflict) || errors.Is(err, store.ErrExists) {
 		err = panel.ErrConflict
 	}
 	return r, err

@@ -183,3 +183,44 @@ func TestInboxIDBindsRegularFileContent(t *testing.T) {
 		t.Fatal("accepted symlink")
 	}
 }
+
+func TestRestrictedAgentRetryNeedsCurrentRoute(t *testing.T) {
+	ctx := context.Background()
+	a, st, services := agentFixture(t)
+	submitted, err := a.AgentApply(ctx, agentChange(t, a, "one-episode", panel.AgentDraft{
+		Action: panel.ActionSubmit, TMDBID: 52, Season: 2, Episode: 1,
+	}))
+	if err != nil || submitted.JobID <= 0 {
+		t.Fatal(submitted, err)
+	}
+	job, err := st.TransitionJob(ctx, submitted.JobID, submitted.Version, registry.JobFailed, registry.JobTransition{ErrorClass: "no_candidate"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	retry := panel.AgentDraft{Action: panel.ActionRetry, JobID: job.ID, IfVersion: job.Version}
+	initial := agentChange(t, a, "first-retry", retry)
+	if r, err := a.AgentPreview(ctx, initial); err != nil || r.State != "requested" {
+		t.Fatal(r, err)
+	}
+	applySetup(t, a, changeSetup(t, a, "remove-manual", setup.Draft{
+		ConfirmRoutes: true,
+		Saving:        &setup.Saving{Intent: true, Kinds: []string{"bt"}, Preferred: "2160p", Minimum: "1080p"},
+	}))
+	beforeSearch, beforeDevice := services.counts()
+	if _, err := a.AgentApply(ctx, initial); !errors.Is(err, panel.ErrConflict) {
+		t.Fatalf("stale setup revision: %v", err)
+	}
+	current := agentChange(t, a, "repeat-retry", retry)
+	if _, err := a.AgentPreview(ctx, current); !errors.Is(err, panel.ErrDenied) {
+		t.Errorf("manual route revoked before preview: %v", err)
+	}
+	if _, err := a.AgentApply(ctx, current); !errors.Is(err, panel.ErrDenied) {
+		t.Errorf("manual route revoked before retry: %v", err)
+	}
+	if after, err := st.GetJob(ctx, job.ID); err != nil || after.Version != job.Version || after.State != job.State {
+		t.Errorf("denied retry changed job: %+v, %v", after, err)
+	}
+	if n, d := services.counts(); n != beforeSearch || !reflect.DeepEqual(d, beforeDevice) {
+		t.Error("retry contacted external services")
+	}
+}

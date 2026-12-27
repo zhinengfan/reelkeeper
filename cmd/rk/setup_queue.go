@@ -48,7 +48,7 @@ func explainEpisode(ctx context.Context, st *store.Store, out *panel.AgentReport
 	return nil
 }
 
-func agentTransition(ctx context.Context, st *store.Store, out *panel.AgentReport, d panel.AgentDraft, rec *setup.Receipt) error {
+func (a *setupApplication) agentTransition(ctx context.Context, st *store.Store, out *panel.AgentReport, d panel.AgentDraft, rec *setup.Receipt) error {
 	j, err := st.GetJob(ctx, d.JobID)
 	if err != nil {
 		return panel.ErrInvalid
@@ -72,6 +72,18 @@ func agentTransition(ctx context.Context, st *store.Store, out *panel.AgentRepor
 		to = registry.JobRequested
 	default:
 		return panel.ErrDenied
+	}
+	if d.Action == panel.ActionRetry {
+		runner, err := a.agentRunner(st)
+		if err != nil {
+			return panel.ErrDenied
+		}
+		if err = runner.CheckRetry(ctx, j); err != nil {
+			if errors.Is(err, store.ErrVersionConflict) || errors.Is(err, store.ErrExists) {
+				return panel.ErrConflict
+			}
+			return panel.ErrDenied
+		}
 	}
 	out.JobID, out.Version, out.State = j.ID, j.Version, string(to)
 	if rec == nil {
@@ -113,20 +125,28 @@ func inboxTorrent(dir, id string) ([]byte, error) {
 	return data, nil
 }
 
-func (a *setupApplication) submit(ctx context.Context, base *rules.Snapshot, st *store.Store, out *panel.AgentReport, d panel.AgentDraft, rec *setup.Receipt) error {
-	saving, err := setup.ReadSaving(base.Files[rules.RulesFile])
-	if err != nil {
-		return panel.ErrDenied
-	}
+func (a *setupApplication) agentRunner(st *store.Store) (*download.Runner, error) {
 	policy, err := rules.Load(a.dir)
 	if err != nil {
-		return panel.ErrUnavailable
+		return nil, panel.ErrUnavailable
 	}
 	o := a.saves.opts
 	runner, _, err := buildDownloadRunner(downloadWiringDeps{
 		Policy: policy, Store: st, DataDir: a.dir, SourcesPath: filepath.Join(a.dir, rules.SourcesFile),
 		MediaRoot: o.autoMediaRoot, SavePath: o.downloadSavePath, Category: o.downloadCategory,
 	})
+	return runner, err
+}
+
+func (a *setupApplication) submit(ctx context.Context, base *rules.Snapshot, st *store.Store, out *panel.AgentReport, d panel.AgentDraft, rec *setup.Receipt) error {
+	saving, err := setup.ReadSaving(base.Files[rules.RulesFile])
+	if err != nil {
+		return panel.ErrDenied
+	}
+	runner, err := a.agentRunner(st)
+	if errors.Is(err, panel.ErrUnavailable) {
+		return err
+	}
 	if err != nil {
 		out.Reason = "download_config_invalid"
 		return nil

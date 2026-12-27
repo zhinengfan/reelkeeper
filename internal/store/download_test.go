@@ -11,6 +11,7 @@ package store_test
 // ledger is idempotent per (attempt, season, episode).
 
 import (
+	"context"
 	"errors"
 	"testing"
 
@@ -109,8 +110,19 @@ func TestJobActiveUniqueness(t *testing.T) {
 	}
 }
 
+func registerRetryEpisode(t *testing.T, s *store.Store, ctx context.Context, id int64) {
+	t.Helper()
+	if err := s.CreateTitle(ctx, &registry.Title{TMDBID: id, MediaType: "tv", State: registry.StateWatching}); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.UpsertEpisode(ctx, &registry.Episode{TMDBID: id, Season: 1, Episode: 1}); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestCreateAndRetryCompeteForOneEpisode(t *testing.T) {
 	s, ctx, path := newStoreAt(t)
+	registerRetryEpisode(t, s, ctx, 8701)
 	other, err := store.Open(path)
 	if err != nil {
 		t.Fatal(err)
@@ -141,6 +153,7 @@ func TestCreateAndRetryCompeteForOneEpisode(t *testing.T) {
 func TestJobTransitionCASAndInvalidEdges(t *testing.T) {
 	s, ctx := newStore(t)
 
+	registerRetryEpisode(t, s, ctx, 8711)
 	notRequested := tvJob(8711, 1, 1, "1080p")
 	notRequested.State = registry.JobCompleted
 	if _, err := s.CreateJob(ctx, notRequested); !errors.Is(err, store.ErrInvalidTransition) {
@@ -422,5 +435,54 @@ func TestAttemptEpisodeLedger(t *testing.T) {
 	}
 	if len(episodes) != 2 || episodes[0].Episode != 1 || episodes[1].Episode != 2 {
 		t.Fatalf("ledger = %+v, want ordered E01/E02", episodes)
+	}
+}
+
+func TestRetryRechecksConsentAfterPreview(t *testing.T) {
+	for _, next := range []registry.JobState{registry.JobFailed, registry.JobRequested, registry.JobSearching} {
+		t.Run(string(next), func(t *testing.T) {
+			st, ctx := newStore(t)
+			registerRetryEpisode(t, st, ctx, 8712)
+			intent, err := st.CreateSaveIntent(ctx, registry.LocalSaveIntent{TMDBID: 8712, MediaType: "tv",
+				Scope: registry.SaveScopeSeason, Season: p(1), Mode: registry.SaveModeOn, TargetQuality: "1080p"})
+			if err != nil {
+				t.Fatal(err)
+			}
+			j := tvJob(8712, 1, 1, "1080p")
+			j.Authorization, j.IntentID, j.IntentRevision = registry.JobAuthorizationIntent, &intent.ID, &intent.Revision
+			j, err = st.CreateJob(ctx, j)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if next == registry.JobSearching {
+				j, err = st.TransitionJob(ctx, j.ID, j.Version, next, registry.JobTransition{})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			resume := next
+			if next == registry.JobFailed {
+				j, err = st.TransitionJob(ctx, j.ID, j.Version, next, registry.JobTransition{ErrorClass: "no_candidate"})
+				resume = registry.JobRequested
+			} else {
+				j, err = st.TransitionJob(ctx, j.ID, j.Version, registry.JobWaiting, registry.JobTransition{
+					WaitReason: registry.PausedByAgent, ResumeState: next, NextAttemptAt: p(int64(0))})
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.CheckJobRetry(ctx, j); err != nil {
+				t.Fatalf("preview: %v", err)
+			}
+			if _, err := st.CancelSaveIntent(ctx, intent.ID, intent.Revision); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := st.TransitionJob(ctx, j.ID, j.Version, resume, registry.JobTransition{}); !errors.Is(err, store.ErrRetryDenied) {
+				t.Fatalf("retry with withdrawn grant: %v", err)
+			}
+			if got, err := st.GetJob(ctx, j.ID); err != nil || got.Version != j.Version || got.State != j.State {
+				t.Fatalf("denied retry changed state or version: %s/v%d, %v", got.State, got.Version, err)
+			}
+		})
 	}
 }

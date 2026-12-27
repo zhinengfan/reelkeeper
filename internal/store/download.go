@@ -248,12 +248,19 @@ func (s *Store) TransitionJob(ctx context.Context, id, expectedVersion int64, ne
 			return fmt.Errorf("transition download job %d from %s to %s: %w",
 				id, current.State, next, ErrInvalidTransition)
 		}
-		if next == registry.JobRequested {
+		retry := current.State == registry.JobFailed && next == registry.JobRequested ||
+			current.Paused() && (next == registry.JobRequested || next == registry.JobSearching)
+		if next == registry.JobRequested || retry {
 			if err := requireFreeEpisode(ctx, tx, current, current.ID); err != nil {
 				return err
 			}
 			if err := registry.ValidDownloadJob(&current); err != nil {
 				return fmt.Errorf("retry download job %d: %w", id, err)
+			}
+		}
+		if retry {
+			if _, err := s.retryGrant(ctx, tx, current); err != nil {
+				return err
 			}
 		}
 		if !renew && current.State == registry.JobWaiting && next != registry.JobFailed && next != registry.JobCanceled &&

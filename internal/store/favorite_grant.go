@@ -4,6 +4,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"fmt"
 	"reflect"
 
 	"github.com/zhinengfan/reelkeeper/internal/registry"
@@ -24,6 +25,24 @@ func (s *Store) DecideEpisodeSave(ctx context.Context, key registry.EpisodeKey) 
 // CheckJobSaveGrant re-reads the bound job and its current authority. Use it
 // before submission and publication, never to gate inspection of a receipt.
 func (s *Store) CheckJobSaveGrant(ctx context.Context, expected registry.DownloadJob, kind string) (registry.SaveDecision, error) {
+	return s.checkExpectedGrant(ctx, expected, func(tx *sql.Tx, job registry.DownloadJob) (registry.SaveDecision, error) {
+		return s.jobGrant(ctx, tx, job, kind)
+	})
+}
+
+func (s *Store) CheckJobRetry(ctx context.Context, expected registry.DownloadJob) (registry.SaveDecision, error) {
+	return s.checkExpectedGrant(ctx, expected, func(tx *sql.Tx, job registry.DownloadJob) (registry.SaveDecision, error) {
+		if !job.Paused() && job.State != registry.JobFailed {
+			return registry.SaveDecision{}, ErrInvalidTransition
+		}
+		if err := requireFreeEpisode(ctx, tx, job, job.ID); err != nil {
+			return registry.SaveDecision{}, err
+		}
+		return s.retryGrant(ctx, tx, job)
+	})
+}
+
+func (s *Store) checkExpectedGrant(ctx context.Context, expected registry.DownloadJob, check func(*sql.Tx, registry.DownloadJob) (registry.SaveDecision, error)) (registry.SaveDecision, error) {
 	var decision registry.SaveDecision
 	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
 		job, err := getJob(ctx, tx, expected.ID)
@@ -34,7 +53,7 @@ func (s *Store) CheckJobSaveGrant(ctx context.Context, expected registry.Downloa
 		if !reflect.DeepEqual(job, expected) {
 			return ErrVersionConflict
 		}
-		decision, err = s.jobGrant(ctx, tx, job, kind)
+		decision, err = check(tx, job)
 		return err
 	})
 	return decision, err
@@ -186,7 +205,26 @@ OR EXISTS(SELECT 1 FROM artifact a WHERE a.tmdb_id=?1
 }
 
 func (s *Store) jobGrant(ctx context.Context, tx *sql.Tx, job registry.DownloadJob, kind string) (registry.SaveDecision, error) {
-	if job.State.ClosesCoordinate() || !job.ValidGrant() || job.Season == nil || job.Episode == nil {
+	if job.State.ClosesCoordinate() {
+		return registry.SaveDecision{Reason: "invalid_grant"}, nil
+	}
+	decision, err := s.boundGrant(ctx, tx, job)
+	if err == nil && decision.Reason == "" && !decision.AllowsKind(kind) {
+		decision.Reason = "channel_not_allowed"
+	}
+	return decision, err
+}
+
+func (s *Store) retryGrant(ctx context.Context, tx *sql.Tx, job registry.DownloadJob) (registry.SaveDecision, error) {
+	decision, err := s.boundGrant(ctx, tx, job)
+	if err == nil && decision.Reason != "" {
+		err = fmt.Errorf("%w: %s", ErrRetryDenied, decision.Reason)
+	}
+	return decision, err
+}
+
+func (s *Store) boundGrant(ctx context.Context, tx *sql.Tx, job registry.DownloadJob) (registry.SaveDecision, error) {
+	if !job.ValidGrant() || job.Season == nil || job.Episode == nil {
 		return registry.SaveDecision{Reason: "invalid_grant"}, nil
 	}
 	key := registry.EpisodeKey{MediaType: job.MediaType, TMDBID: job.TMDBID, Season: *job.Season, Episode: *job.Episode}
@@ -196,8 +234,6 @@ func (s *Store) jobGrant(ctx context.Context, tx *sql.Tx, job registry.DownloadJ
 	}
 	if job.Authorization == registry.JobAuthorizationIntent && (*job.IntentID != decision.Intent.ID || *job.IntentRevision != decision.Intent.Revision) {
 		decision.Reason = "intent_stale"
-	} else if !decision.AllowsKind(kind) {
-		decision.Reason = "channel_not_allowed"
 	}
 	return decision, nil
 }
