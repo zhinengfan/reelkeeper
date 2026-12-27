@@ -157,7 +157,8 @@ func (t *transfer) reconcile(ctx context.Context, state ExternalState, launch bo
 	default:
 		return state, unconfirmed
 	}
-	wanted, err := t.wanted(ctx, files)
+	firstStart := launch && t.stoppedBeforeFirstStart(state)
+	wanted, err := t.wanted(ctx, files, firstStart)
 	if err != nil {
 		return state, err
 	}
@@ -212,7 +213,7 @@ func (t *transfer) reconcile(ctx context.Context, state ExternalState, launch bo
 	if err != nil {
 		return state, err
 	}
-	current, err := t.wanted(ctx, files)
+	current, err := t.wanted(ctx, files, firstStart)
 	if err != nil {
 		return state, err
 	}

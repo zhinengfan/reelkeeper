@@ -160,7 +160,7 @@ INSERT INTO download_attempt (
 		if err = submission.Delivery.insert(ctx, tx, attempt, now); err != nil {
 			return err
 		}
-	} else if err = submission.bindTorrent(ctx, tx); err != nil {
+	} else if err = submission.bindTorrent(ctx, tx, attempt.ID); err != nil {
 		return err
 	}
 
@@ -207,11 +207,12 @@ INSERT INTO download_attempt_episode (
 	return err
 }
 
-func (submission DownloadSubmission) bindTorrent(ctx context.Context, tx *sql.Tx) error {
-	var torrentID int64
-	err := tx.QueryRowContext(ctx, `SELECT id FROM download_torrent WHERE downloader_kind = ? AND downloader_instance_id = ? AND infohash = ?`,
-		submission.Torrent.DownloaderKind, submission.Torrent.DownloaderInstanceID, submission.Torrent.Infohash).Scan(&torrentID)
-	if errors.Is(err, sql.ErrNoRows) {
+func (submission DownloadSubmission) bindTorrent(ctx context.Context, tx *sql.Tx, attemptID int64) error {
+	t, err := getDownloadTorrent(ctx, tx, `SELECT id, downloader_kind, downloader_instance_id, infohash, ownership,
+ expected_save_path, expected_category, created_at, last_observed_at, selection_state, selection_hash
+ FROM download_torrent WHERE downloader_kind=? AND downloader_instance_id=? AND infohash=?`,
+		submission.Torrent.DownloaderKind, submission.Torrent.DownloaderInstanceID, submission.Torrent.Infohash)
+	if errors.Is(err, ErrNotFound) {
 		_, err = tx.ExecContext(ctx, `
 INSERT INTO download_torrent (
   downloader_kind, downloader_instance_id, infohash, ownership,
@@ -227,23 +228,51 @@ INSERT INTO download_torrent (
 			}
 			return fmt.Errorf("create download submission torrent: %w", err)
 		}
-	} else if err != nil {
-		return fmt.Errorf("create download submission torrent lookup: %w", err)
-	} else {
-		var ownership, previous string
-		var expectedPath, expectedCategory *string
-		if err := tx.QueryRowContext(ctx, `SELECT ownership, expected_save_path, expected_category,selection_state FROM download_torrent WHERE id = ?`, torrentID).
-			Scan(&ownership, &expectedPath, &expectedCategory, &previous); err != nil {
-			return err
-		}
-		if (previous != "") != (submission.Torrent.SelectionState != "") || ownership == registry.TorrentOwnershipExternal ||
-			!sameNullableString(expectedPath, submission.Torrent.ExpectedSavePath) ||
-			!sameNullableString(expectedCategory, submission.Torrent.ExpectedCategory) {
-			return fmt.Errorf("create download submission torrent %s: external or conflicting association: %w", submission.Torrent.Infohash, ErrExists)
-		}
+		return nil
 	}
+	if err != nil {
+		return fmt.Errorf("create download submission torrent lookup: %w", err)
+	}
+	if (t.SelectionState != "") != (submission.Torrent.SelectionState != "") || t.Ownership == registry.TorrentOwnershipExternal ||
+		!sameNullableString(t.ExpectedSavePath, submission.Torrent.ExpectedSavePath) ||
+		!sameNullableString(t.ExpectedCategory, submission.Torrent.ExpectedCategory) {
+		return fmt.Errorf("create download submission torrent %s: external or conflicting association: %w", submission.Torrent.Infohash, ErrExists)
+	}
+	if t.SelectionState == "" || t.SelectionState == "staged" && t.Ownership == registry.TorrentOwnershipUnresolved {
+		return nil
+	}
+	return reopenEndedSelection(ctx, tx, t, attemptID)
+}
 
-	return nil
+// Only the last add can release this pack. Keep the old bindings and send
+// evidence intact when a fresh reservation takes over the selection state.
+func reopenEndedSelection(ctx context.Context, tx *sql.Tx, t registry.DownloadTorrent, attemptID int64) error {
+	var ended, held bool
+	err := tx.QueryRowContext(ctx, `WITH prior AS (
+ SELECT a.id,a.submitted_at,a.failure_class,`+holdsTorrent+` AS held
+ FROM download_attempt a JOIN download_job j ON j.id=a.job_id
+ WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND a.external_id=? AND a.id!=?
+)
+SELECT (SELECT failure_class FROM prior
+ WHERE submitted_at IS NOT NULL AND failure_class IS NOT 'operator_not_sent'
+ ORDER BY id DESC LIMIT 1) IS 'operator_ended',
+ EXISTS (SELECT 1 FROM prior WHERE held)`,
+		t.DownloaderKind, t.DownloaderInstanceID, t.Infohash, attemptID).Scan(&ended, &held)
+	if err != nil || !ended {
+		return err
+	}
+	if held {
+		return fmt.Errorf("previous selection still held: %w", ErrExists)
+	}
+	if _, err := tx.ExecContext(ctx, `UPDATE download_torrent SET ownership='unresolved', selection_state='staged',
+ selection_hash='',last_observed_at=NULL WHERE id=?`, t.ID); err != nil {
+		return err
+	}
+	_, err = appendEventTx(ctx, tx, "download.torrent.reopened", map[string]any{
+		"torrent_id": t.ID, "attempt_id": attemptID, "previous_ownership": t.Ownership,
+		"previous_selection": t.SelectionState, "previous_hash": t.SelectionHash, "last_observed_at": t.LastObservedAt,
+	})
+	return err
 }
 
 // A persisted send marker survives a crash even if no receipt arrives.
@@ -270,14 +299,18 @@ func (s *Store) MarkAttemptSubmitted(ctx context.Context, attemptID int64, tag s
 		if err := requireTorrentInstance(ctx, tx, current); err != nil {
 			return err
 		}
-		var duplicate bool
+		var blocked bool
 		if err := tx.QueryRowContext(ctx, `SELECT EXISTS(SELECT 1 FROM download_attempt
- WHERE downloader_kind=? AND downloader_instance_id=? AND external_id=? AND id!=?
- AND submission_state IN ('submitted','unknown'))`, current.DownloaderKind, current.DownloaderInstanceID, current.ExternalID, current.ID).Scan(&duplicate); err != nil {
+ WHERE downloader_kind=?1 AND downloader_instance_id=?2 AND external_id=?3 AND id!=?4
+ AND submission_state IN ('submitted','unknown'))
+ OR EXISTS(SELECT 1 FROM download_torrent
+ WHERE downloader_kind=?1 AND downloader_instance_id=?2 AND infohash=?3 AND selection_state!=''
+ AND (ownership!='unresolved' OR selection_state!='staged'))`,
+			current.DownloaderKind, current.DownloaderInstanceID, current.ExternalID, current.ID).Scan(&blocked); err != nil {
 			return err
 		}
-		if duplicate {
-			return fmt.Errorf("submission already pending: %w", ErrExists)
+		if blocked {
+			return fmt.Errorf("torrent is not available for submission: %w", ErrExists)
 		}
 		if current.Tags == nil {
 			if tag == "" {
@@ -394,6 +427,9 @@ func (s *Store) ConfirmDownloadSubmission(ctx context.Context, attemptID int64, 
 		if err != nil {
 			return err
 		}
+		if attempt.SubmissionState == registry.SubmissionFailed {
+			return ErrInvalidTransition
+		}
 		if attempt.ExternalID == nil {
 			return errors.New("confirm download submission: external id is missing")
 		}
@@ -466,6 +502,9 @@ func (s *Store) UpdateDownloadObservation(ctx context.Context, attemptID int64, 
 		attempt, err := getAttempt(ctx, tx, attemptID)
 		if err != nil {
 			return err
+		}
+		if attempt.SubmissionState == registry.SubmissionFailed {
+			return ErrInvalidTransition
 		}
 		attempt.ExternalState, attempt.SavePath, attempt.Category = externalState, savePath, category
 		attempt.LastSeenAt, attempt.StallSince, attempt.LastDownloaded, attempt.UpdatedAt = &observedAt, stallSince, lastDownloaded, observedAt

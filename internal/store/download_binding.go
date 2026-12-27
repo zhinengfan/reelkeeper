@@ -23,6 +23,9 @@ const unsettledAttempt = `a.submission_state IN ('submitted','unknown')
  OR a.failure_class IN ('selection_pending','action_open')
  OR EXISTS (SELECT 1 FROM library_ingest i WHERE i.attempt_id=a.id AND i.state IN ('prepared','published','rolling_back'))`
 
+const holdsTorrent = `((a.submission_state!='failed' AND ` + activeJob + ` AND a.generation=j.attempt_no)
+ OR a.submission_state='confirmed' OR ` + unsettledAttempt + `)`
+
 func (s *Store) CheckTorrentInstance(ctx context.Context, instance, hash string) error {
 	return checkTorrentInstance(ctx, s.db, instance, hash)
 }
@@ -39,8 +42,7 @@ func checkTorrentInstance(ctx context.Context, q queryer, instance, hash string)
 	err := q.QueryRowContext(ctx, `SELECT a.downloader_instance_id FROM download_attempt a
  JOIN download_job j ON j.id=a.job_id
  WHERE a.downloader_kind='bt' AND a.external_id=? AND a.downloader_instance_id!=?
- AND ((a.submission_state!='failed' AND j.state NOT IN ('completed','canceled','failed') AND a.generation=j.attempt_no)
-  OR a.submission_state='confirmed' OR `+unsettledAttempt+`) LIMIT 1`, hash, instance).Scan(&other)
+ AND `+holdsTorrent+` LIMIT 1`, hash, instance).Scan(&other)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
 	}
@@ -111,6 +113,14 @@ func (s *Store) ResolveSubmission(ctx context.Context, id, jobVersion int64, out
 		if a.IsDelivery() {
 			if _, err = tx.ExecContext(ctx, `UPDATE download_delivery SET state='failed',version=version+1,updated_at=unixepoch()
 WHERE attempt_id=? AND state IN ('submitted','unknown')`, a.ID); err != nil {
+				return err
+			}
+		} else if outcome == "ended" && a.SubmittedAt != nil {
+			// A lost add reply leaves the pack staged. Its queued siblings must
+			// not mistake the resolved send marker for permission to add again.
+			if _, err = tx.ExecContext(ctx, `UPDATE download_torrent SET selection_state='ended'
+ WHERE downloader_kind=? AND downloader_instance_id=? AND infohash=?
+ AND ownership='unresolved' AND selection_state='staged'`, a.DownloaderKind, a.DownloaderInstanceID, a.ExternalID); err != nil {
 				return err
 			}
 		}

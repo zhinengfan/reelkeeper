@@ -39,13 +39,20 @@ type jobRoute struct {
 // BoundBTInstanceID reads the saved BT target without resolving a default.
 func BoundBTInstanceID(job registry.DownloadJob) string {
 	var route jobRoute
-	if json.Unmarshal([]byte(job.Route), &route) != nil || !slices.Contains(route.Kinds, rules.SourceKindBT) {
+	if json.Unmarshal([]byte(job.Route), &route) != nil || !route.includesBT() {
 		return ""
 	}
-	if len(route.Kinds) == 1 || len(route.Kinds) == 2 && slices.Contains(route.Kinds, rules.SourceKindPan) {
-		return route.Instance
-	}
-	return ""
+	return route.Instance
+}
+
+func (route jobRoute) includesBT() bool {
+	return slices.Contains(route.Kinds, rules.SourceKindBT) &&
+		(len(route.Kinds) == 1 || len(route.Kinds) == 2 && slices.Contains(route.Kinds, rules.SourceKindPan))
+}
+
+func (route jobRoute) matchesBTTarget(r *Runner) bool {
+	return route.Instance == r.cfg.AdapterInstanceID && route.Identity == r.cfg.Identity &&
+		route.SavePath == filepath.Clean(r.cfg.SavePath) && route.Category == r.cfg.Category
 }
 
 func (r *Runner) snapshot(decision rules.RouteDecision) string {
@@ -114,7 +121,7 @@ func (r *Runner) forJob(ctx context.Context, job registry.DownloadJob) (*Runner,
 	bound.cfg.Adapter = nil
 	if slices.Contains(route.Kinds, rules.SourceKindBT) {
 		target, ok := r.withInstance(route.Instance)
-		if ok && target.cfg.Identity == route.Identity && route.SavePath == filepath.Clean(target.cfg.SavePath) && route.Category == target.cfg.Category {
+		if ok && route.matchesBTTarget(target) {
 			bound.cfg = target.cfg
 			bound.cfg.Drives = nil
 		}

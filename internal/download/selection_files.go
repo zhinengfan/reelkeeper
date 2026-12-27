@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"slices"
@@ -11,6 +12,7 @@ import (
 
 	"github.com/zhinengfan/reelkeeper/internal/download/pack"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/source/bt"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
@@ -64,15 +66,23 @@ func (r *Runner) loadTransfer(ctx context.Context, hash string) (*transfer, erro
 		return nil, invalidSelection
 	}
 	for _, b := range bindings {
-		if b.Route == "" {
-			continue
-		}
-		bound, err := r.forJob(ctx, registry.DownloadJob{Route: b.Route, Authorization: b.Authorization})
-		if err != nil || bound.cfg.AdapterInstanceID != row.DownloaderInstanceID {
+		if b.Route != "" && !r.matchesSelectionTarget(b) {
 			return nil, unowned
 		}
 	}
 	return &transfer{runner: r, driver: d, row: row, handle: r.adapterHandle(hash), bindings: bindings}, nil
+}
+
+// A bound pack uses only the saved BT target, even if a spare drive is gone.
+func (r *Runner) matchesSelectionTarget(b store.TorrentBinding) bool {
+	var route jobRoute
+	if json.Unmarshal([]byte(b.Route), &route) != nil || !route.includesBT() || route.ShareRef != "" || route.Handoff != nil {
+		return false
+	}
+	if route.Torrent != nil && (len(route.Kinds) != 1 || b.Authorization != registry.JobAuthorizationManual || route.Torrent.SHA256 != b.PayloadSHA256) {
+		return false
+	}
+	return route.matchesBTTarget(r)
 }
 
 func (t *transfer) submitted() bool {
@@ -175,7 +185,7 @@ func fileFingerprint(files []ExternalFile) string {
 	return hex.EncodeToString(h.Sum(nil))
 }
 
-func (t *transfer) wanted(ctx context.Context, files []ExternalFile) (map[string]bool, error) {
+func (t *transfer) wanted(ctx context.Context, files []ExternalFile, firstStart bool) (map[string]bool, error) {
 	byName := make(map[string]ExternalFile, len(files))
 	for _, f := range files {
 		byName[f.Name] = f
@@ -210,13 +220,18 @@ func (t *transfer) wanted(ctx context.Context, files []ExternalFile) (map[string
 			continue
 		}
 		auth, err := t.runner.authorize(ctx, job)
+		// A missing snapshot can defer a new selection, never withdraw a running one.
+		if errors.Is(err, errFavoritePending) && (firstStart || f.Priority == 0) {
+			continue
+		}
 		if deniedGrant(err) {
 			continue
 		}
 		if err != nil {
 			return nil, err
 		}
-		if !auth.config.AllowPack.Allows(job.Authorization == registry.JobAuthorizationManual) || f.Size > auth.config.MaxEpisodeBytes() || auth.quality.Rejection(b.Quality) != "" {
+		if !auth.decision.Allows(rules.SourceKindBT) || !auth.config.AllowPack.Allows(job.Authorization == registry.JobAuthorizationManual) ||
+			f.Size > auth.config.MaxEpisodeBytes() || auth.quality.Rejection(b.Quality) != "" {
 			continue
 		}
 		wanted[b.Name] = true
