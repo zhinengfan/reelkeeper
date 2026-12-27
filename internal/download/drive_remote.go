@@ -86,7 +86,7 @@ func DriveReason(err error, fallback string) string {
 	return fallback
 }
 
-func (r *Runner) findRemote(ctx context.Context, j registry.DownloadJob, auth jobAuthorization, reason string, excluded map[string]string) (Drive, deliverySpec, string) {
+func (r *Runner) findRemote(ctx context.Context, j registry.DownloadJob, auth jobAuthorization, reason string, excluded map[string]string) deliveryCandidate {
 	var best deliverySpec
 	var chosen Drive
 	available := false
@@ -100,35 +100,33 @@ func (r *Runner) findRemote(ctx context.Context, j registry.DownloadJob, auth jo
 		}
 	}
 	if !available || r.shareRef == "" && r.cfg.SearchShares == nil {
-		return chosen, best, reason
+		return deliveryCandidate{Reason: reason}
 	}
 	titles, _, err := r.trustedTitles(ctx, auth.title)
 	if err != nil || len(titles) == 0 {
-		return chosen, best, "title_metadata"
+		return deliveryCandidate{Reason: "title_metadata"}
 	}
 	ctx, cancel := context.WithTimeout(ctx, bt.SearchBudget)
 	defer cancel()
-	var shares []Share
+	var page SharePage
 	if r.shareRef != "" {
 		s, err := r.loadShare(ctx, r.shareRef)
 		if err != nil {
-			return chosen, best, "delivery_record"
+			return deliveryCandidate{Reason: "delivery_record"}
 		}
-		shares = []Share{s}
+		page.Shares = []Share{s}
 	} else {
 		name := titles[0]
 		if zh := auth.title.NameZH; zh != nil && *zh != "" {
 			name = *zh
 		}
-		var partial bool
-		shares, partial, err = r.cfg.SearchShares(ctx, name)
+		page, err = r.cfg.SearchShares(ctx, name, j.PanCursor)
 		if err != nil {
 			reason = "drive_search_failed"
-		} else if partial {
-			reason = "drive_search_partial"
+			page.Next.Failed = true
 		}
 	}
-	for _, s := range shares {
+	for _, s := range page.Shares {
 		for _, d := range r.cfg.Drives {
 			if !d.Official || d.Provider != s.Provider || d.Client == nil {
 				continue
@@ -152,15 +150,20 @@ func (r *Runner) findRemote(ctx context.Context, j registry.DownloadJob, auth jo
 			if chosen.ID == "" || auth.quality.Priority(spec.Quality) > auth.quality.Priority(best.Quality) {
 				chosen, best = d, spec
 				if best.Quality == auth.quality.Preferred {
-					return chosen, best, ""
+					return deliveryCandidate{Drive: chosen, Spec: best}
 				}
 			}
 		}
 	}
 	if chosen.ID != "" {
-		return chosen, best, ""
+		return deliveryCandidate{Drive: chosen, Spec: best}
 	}
-	return chosen, best, reason
+	if reason != "delivery_missing" && reason != "delivery_policy" {
+		page.Next.Failed = true
+	} else if page.Partial {
+		reason = "drive_search_partial"
+	}
+	return deliveryCandidate{Reason: reason, Next: page.Next.Token()}
 }
 
 func selectRemote(d Drive, share Share, files []drive.OfficialFile, titles []string, j registry.DownloadJob, auth jobAuthorization, excluded map[string]string) (deliverySpec, string) {

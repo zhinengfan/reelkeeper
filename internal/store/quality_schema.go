@@ -39,11 +39,13 @@ func (s *Store) jobQualityColumns() string {
 	return jobQualityColumns
 }
 
+const currentJobColumns = "route, pan_cursor, " + jobQualityColumns
+
 func (s *Store) jobColumns() string {
 	if s.legacyDownload {
-		return "'', " + s.jobQualityColumns()
+		return "'', '', " + s.jobQualityColumns()
 	}
-	return "route, " + jobQualityColumns
+	return currentJobColumns
 }
 
 func (s *Store) measuredDimensions() string {

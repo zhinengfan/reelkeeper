@@ -152,7 +152,7 @@ func (s *Store) GetJob(ctx context.Context, id int64) (registry.DownloadJob, err
 }
 
 func getJob(ctx context.Context, q queryer, id int64) (registry.DownloadJob, error) {
-	return readJob(ctx, q, id, "route, "+jobQualityColumns)
+	return readJob(ctx, q, id, currentJobColumns)
 }
 
 func readJob(ctx context.Context, q queryer, id int64, quality string) (registry.DownloadJob, error) {
@@ -173,7 +173,7 @@ func scanJob(row interface{ Scan(...any) error }) (registry.DownloadJob, error) 
 		&job.Episode, &job.TargetQuality, &job.State, &job.Version, &job.IntentID,
 		&job.IntentRevision, &job.AttemptNo, &job.NextAttemptAt, &job.ResumeState,
 		&job.WaitReason, &job.ErrorClass, &job.ErrorDetail, &job.CreatedAt,
-		&job.UpdatedAt, &job.FinishedAt, &job.Authorization, &job.UpgradeFrom, &job.Route,
+		&job.UpdatedAt, &job.FinishedAt, &job.Authorization, &job.UpgradeFrom, &job.Route, &job.PanCursor,
 		&job.MinQuality, &job.QualityUpgrade, &job.QualityRevision, &job.MinWidth, &job.MinHeight, &job.LegacyQuality)
 	return job, err
 }
@@ -311,13 +311,20 @@ func (s *Store) TransitionJob(ctx context.Context, id, expectedVersion int64, ne
 		if opts.AttemptNo != nil {
 			attemptNo = *opts.AttemptNo
 		}
+		var cursor string
+		switch {
+		case next == registry.JobWaiting && opts.ResumeState == registry.JobSearching:
+			cursor = opts.PanCursor
+		case next == registry.JobSearching && current.State == registry.JobWaiting:
+			cursor = current.PanCursor
+		}
 		result, err := tx.ExecContext(ctx, `
 UPDATE download_job
-SET state = ?, version = version + 1, updated_at = ?,
+SET state = ?, version = version + 1, updated_at = ?, pan_cursor = ?,
     resume_state = ?, wait_reason = ?, next_attempt_at = ?,
     error_class = ?, error_detail = ?, attempt_no = ?, finished_at = ?
 WHERE id = ? AND version = ?`,
-			string(next), now, resumeState, waitReason, nextAttemptAt,
+			string(next), now, cursor, resumeState, waitReason, nextAttemptAt,
 			errorClass, errorDetail, attemptNo, finishedAt, id, expectedVersion)
 		if err != nil {
 			if isConstraintViolation(err) {

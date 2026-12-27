@@ -104,6 +104,7 @@ func ValidJobTransition(from, to JobState) bool {
 // JobTransition carries the evidence a job transition needs. Empty/nil values
 // mean "not set"; the store enforces the waiting evidence invariant.
 type JobTransition struct {
+	PanCursor       string
 	RejectedAttempt int64
 	MeasuredQuality string
 	MeasuredWidth   int
@@ -151,6 +152,7 @@ func (j DownloadJob) ValidGrant() bool {
 // Historical terminal rows remain so a new generation is never mistaken for an
 // overwrite.
 type DownloadJob struct {
+	PanCursor      string           `db:"pan_cursor" json:"-"`
 	Route          string           `db:"route" json:"-"`
 	ID             int64            `db:"id"`
 	IdemKey        string           `db:"idem_key"`

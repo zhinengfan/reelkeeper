@@ -101,12 +101,12 @@ func remoteFixture(t *testing.T, provider string) (*fixture, *testDriveClient, S
 	f.cfg.Drives[1].Root = ""
 	f.cfg.Drives[1].Client = c
 	share := Share{Provider: provider, URL: "https://share.invalid/s/private-id", Password: "demo-pass"}
-	f.cfg.SearchShares = func(_ context.Context, title string) ([]Share, bool, error) {
+	f.cfg.SearchShares = func(_ context.Context, title, _ string) (SharePage, error) {
 		c.search++
 		if title != "测试剧" {
-			return nil, false, errors.New("wrong title")
+			return SharePage{}, errors.New("wrong title")
 		}
-		return []Share{share}, false, nil
+		return SharePage{Shares: []Share{share}}, nil
 	}
 	return f, c, share
 }
@@ -195,9 +195,9 @@ func TestRemoteDriveFallback(t *testing.T) {
 			f, c, _ := remoteFixture(t, "quark")
 			f.policy.cfg.SkipFailedSources = tc.skip
 			if tc.timeout {
-				f.cfg.SearchShares = func(context.Context, string) ([]Share, bool, error) {
+				f.cfg.SearchShares = func(context.Context, string, string) (SharePage, error) {
 					c.search++
-					return nil, false, context.DeadlineExceeded
+					return SharePage{}, context.DeadlineExceeded
 				}
 			} else {
 				for i := range c.files {
@@ -209,11 +209,11 @@ func TestRemoteDriveFallback(t *testing.T) {
 			f.plan(t)
 			if tc.revokeBT {
 				search := f.cfg.SearchShares
-				f.cfg.SearchShares = func(ctx context.Context, title string) ([]Share, bool, error) {
+				f.cfg.SearchShares = func(ctx context.Context, title, cursor string) (SharePage, error) {
 					route := f.policy.decisions[101]
 					route.DownloadKinds = []string{"pan"}
 					f.policy.decisions[101] = route
-					return search(ctx, title)
+					return search(ctx, title, cursor)
 				}
 			}
 			target, wantBT := registry.JobCompleted, 1
@@ -244,13 +244,13 @@ func TestCanceledDriveSearchNeverFallsBack(t *testing.T) {
 			job := driveRun(t, f, registry.JobSearching)
 			ctx, cancel := context.WithCancel(f.ctx)
 			defer cancel()
-			f.cfg.SearchShares = func(context.Context, string) ([]Share, bool, error) {
+			f.cfg.SearchShares = func(context.Context, string, string) (SharePage, error) {
 				if tc.name == "context" {
 					cancel()
 				} else if _, err := f.runner(t).Cancel(f.ctx, job.ID, job.Version); err != nil {
 					t.Fatal(err)
 				}
-				return nil, false, context.Canceled
+				return SharePage{}, context.Canceled
 			}
 			_, step, err := f.runner(t).AdvanceJob(ctx, job.ID)
 			if !errors.Is(err, tc.err) || f.adapter.search+f.adapter.submit+c.sent != 0 || f.jobs(t)[0].State != tc.state {
@@ -318,7 +318,7 @@ func TestRemoteDriveStopsBeforeSideEffects(t *testing.T) {
 			case "expired":
 				c.transferError = drive.ErrOfficialAuth
 			case "partial":
-				f.cfg.SearchShares = func(context.Context, string) ([]Share, bool, error) { return nil, true, nil }
+				f.cfg.SearchShares = func(context.Context, string, string) (SharePage, error) { return SharePage{Partial: true}, nil }
 			case "unauthorized":
 				f.cfg.Drives[1].Client = nil
 			case "version", "tied":

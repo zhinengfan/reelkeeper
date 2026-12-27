@@ -4,7 +4,17 @@ import (
 	"context"
 	"encoding/json"
 	"strings"
+
+	"github.com/zhinengfan/reelkeeper/internal/source/pan"
 )
+
+type SharePage struct {
+	Shares  []Share
+	Partial bool
+	Next    pan.SearchCursor
+}
+
+type ShareSearch func(ctx context.Context, title, cursor string) (SharePage, error)
 
 type Share struct {
 	Provider string

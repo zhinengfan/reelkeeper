@@ -186,13 +186,13 @@ func TestDriveSearchOnlyReturnsAcceptedShares(t *testing.T) {
 		t.Fatal(err)
 	}
 	search := driveSearch(env.dir, env.sources, doc, time.Second, nil)
-	hits, partial, err := search(context.Background(), "黑暗荣耀")
-	if err != nil || partial || len(hits) != 3 || hits[0].Provider != "quark" {
-		t.Fatal(len(hits), partial, err)
+	page, err := search(context.Background(), "黑暗荣耀", "")
+	if err != nil || page.Partial || len(page.Shares) != 3 || page.Shares[0].Provider != "quark" {
+		t.Fatal(len(page.Shares), page.Partial, err)
 	}
-	hits, partial, err = search(context.Background(), "其他无关项目")
-	if err != nil || partial || len(hits) != 0 {
-		t.Fatal("wrong title", len(hits), partial, err)
+	page, err = search(context.Background(), "其他无关项目", "")
+	if err != nil || page.Partial || len(page.Shares) != 0 {
+		t.Fatal("wrong title", len(page.Shares), page.Partial, err)
 	}
 	for _, bad := range []string{"https://baidu.com.evil.invalid", "http://login.baidu.com", "https://login.example", "javascript:alert(1)", "https://me@login.baidu.com"} {
 		if providerURL("baidu", bad) != "" {

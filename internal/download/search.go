@@ -59,7 +59,7 @@ func (r *Runner) advanceSearching(ctx context.Context, job registry.DownloadJob,
 		if err := ctx.Err(); err != nil {
 			return job, "drive_search", err
 		}
-		if candidate.Drive.ID != "" {
+		if candidate.Drive.ID != "" || candidate.Next != "" {
 			return r.queueDelivery(ctx, job, authorization, candidate)
 		}
 		miss := candidate.Reason == "delivery_missing" || candidate.Reason == "delivery_policy"
@@ -68,7 +68,7 @@ func (r *Runner) advanceSearching(ctx context.Context, job registry.DownloadJob,
 			return r.authorizationFailure(ctx, job, err)
 		}
 		if !allowed {
-			return r.waitDelivery(ctx, job, candidate.Reason, 1)
+			return r.queueDelivery(ctx, job, authorization, candidate)
 		}
 		authorization = next
 	}

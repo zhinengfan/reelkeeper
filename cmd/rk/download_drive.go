@@ -88,7 +88,7 @@ type driveSearchSite struct {
 	client *pan.Client
 }
 
-func driveSearch(dir, path string, doc *config.Sources, timeout time.Duration, health *roundHealth) func(context.Context, string) ([]download.Share, bool, error) {
+func driveSearch(dir, path string, doc *config.Sources, timeout time.Duration, health *roundHealth) download.ShareSearch {
 	var sites []driveSearchSite
 	var setupErr error
 	if doc.BuiltinSearch {
@@ -107,17 +107,18 @@ func driveSearch(dir, path string, doc *config.Sources, timeout time.Duration, h
 		return nil
 	}
 	policy, policyErr := config.LoadSelectionForOrDefault(dir, selector.KindPan)
-	return func(ctx context.Context, title string) ([]download.Share, bool, error) {
+	return func(ctx context.Context, title, cursor string) (download.SharePage, error) {
 		if setupErr != nil || policyErr != nil {
-			return nil, true, errors.New("invalid drive search configuration")
+			return download.SharePage{}, errors.New("invalid drive search configuration")
 		}
-		var shares []download.Share
-		partial, completed := false, false
+		var page download.SharePage
+		completed := false
 		seen := map[string]bool{}
 		for _, site := range sites {
-			report, err := site.client.SearchWithStatus(ctx, title, 0)
+			report, err := site.client.SearchPage(ctx, title, cursor)
 			health.cloud(site.key, report, err)
-			partial = partial || report.Partial || report.Remaining > 0 || err != nil
+			page.Next = report.Next
+			page.Partial = page.Partial || report.Partial || err != nil
 			if err != nil {
 				continue
 			}
@@ -128,7 +129,7 @@ func driveSearch(dir, path string, doc *config.Sources, timeout time.Duration, h
 			}
 			_, accepted, err := panScoredRows(pan.Candidates(site.key, results), selector.Query{Title: title}, policy)
 			if err != nil && !errors.Is(err, selector.ErrAllFiltered) && !errors.Is(err, selector.ErrBelowThreshold) {
-				partial = true
+				page.Partial, page.Next.Failed = true, true
 				continue
 			}
 			for _, row := range accepted {
@@ -137,12 +138,12 @@ func driveSearch(dir, path string, doc *config.Sources, timeout time.Duration, h
 					continue
 				}
 				seen[v.URL] = true
-				shares = append(shares, download.Share{Provider: v.Type, URL: v.URL, Password: v.Password})
+				page.Shares = append(page.Shares, download.Share{Provider: v.Type, URL: v.URL, Password: v.Password})
 			}
 		}
 		if !completed {
-			return nil, true, errors.New("drive search unavailable")
+			return page, errors.New("drive search unavailable")
 		}
-		return shares, partial, nil
+		return page, nil
 	}
 }

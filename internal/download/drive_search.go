@@ -63,6 +63,7 @@ func (s deliverySpec) versionID(provider string) string {
 }
 
 type deliveryCandidate struct {
+	Next   string
 	Drive  Drive
 	Spec   deliverySpec
 	Reason string
@@ -133,8 +134,7 @@ func (r *Runner) searchDelivery(ctx context.Context, j registry.DownloadJob, aut
 	if r.handoff != nil {
 		return deliveryCandidate{Reason: reason}
 	}
-	best.Drive, best.Spec, best.Reason = r.findRemote(ctx, j, auth, reason, excluded)
-	return best
+	return r.findRemote(ctx, j, auth, reason, excluded)
 }
 
 func (r *Runner) queueDelivery(ctx context.Context, j registry.DownloadJob, auth jobAuthorization, candidate deliveryCandidate) (registry.DownloadJob, string, error) {
@@ -142,7 +142,11 @@ func (r *Runner) queueDelivery(ctx context.Context, j registry.DownloadJob, auth
 		return j, "drive_search", err
 	}
 	if candidate.Reason != "" {
-		return r.waitDelivery(ctx, j, candidate.Reason, 1)
+		next := r.now().Add(r.backoff(1)).Unix()
+		out, err := r.transition(ctx, j, registry.JobWaiting, registry.JobTransition{
+			ResumeState: j.State, WaitReason: candidate.Reason, NextAttemptAt: &next, PanCursor: candidate.Next,
+		})
+		return out, candidate.Reason, err
 	}
 	d, spec := candidate.Drive, candidate.Spec
 	capacity, err := r.checkCapacity(ctx, auth.config, spec.Bytes)
