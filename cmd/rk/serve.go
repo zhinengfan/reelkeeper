@@ -77,7 +77,10 @@ func newServeCmd(global *globalOptions) *cobra.Command {
 			if opts.autoInterval < 0 || opts.downloadInterval < 0 {
 				return invalidArgument("serve intervals cannot be negative")
 			}
-			return runServe(cmd.Context(), global, opts)
+			if err := runServe(cmd.Context(), global, opts); err != nil {
+				return dbError(cmd, global, err)
+			}
+			return nil
 		},
 	}
 
@@ -103,7 +106,7 @@ func newServeCmd(global *globalOptions) *cobra.Command {
 
 func runServe(ctx context.Context, global *globalOptions, opts *serveOptions) error {
 	dir := resolveDataDir(global)
-	if err := store.CheckDispatch(dir); err != nil {
+	if err := store.CheckServe(ctx, dir); err != nil {
 		return err
 	}
 	if err := os.MkdirAll(dir, 0700); err != nil {

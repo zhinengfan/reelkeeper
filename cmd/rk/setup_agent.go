@@ -50,7 +50,7 @@ func (a *setupApplication) AgentApply(ctx context.Context, c panel.Change[panel.
 
 func (a *setupApplication) agent(ctx context.Context, c panel.Change[panel.AgentDraft], apply bool) (panel.AgentReport, error) {
 	if apply {
-		if err := store.CheckDispatch(a.dir); err != nil {
+		if err := store.CheckConfigWrite(ctx, a.dir); err != nil {
 			return panel.AgentReport{}, err
 		}
 	}

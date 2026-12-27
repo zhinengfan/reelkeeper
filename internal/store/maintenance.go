@@ -81,6 +81,26 @@ func CheckDispatch(dataDir string) error {
 	return checkDispatchFile(filepath.Join(dataDir, "registry.db"), true)
 }
 
+// CheckConfigWrite covers commands that can update files without opening a writer.
+func CheckConfigWrite(ctx context.Context, dir string) error {
+	if err := CheckDispatch(dir); err != nil {
+		return err
+	}
+	return checkVersionBeforeWrite(ctx, filepath.Join(dir, "registry.db"))
+}
+
+// CheckServe preserves playback during a registry outage. Known incompatible
+// versions must stop before opening the panel or recovering configuration.
+func CheckServe(ctx context.Context, dir string) error {
+	if err := CheckDispatch(dir); err != nil {
+		return err
+	}
+	if err := checkVersionBeforeWrite(ctx, filepath.Join(dir, "registry.db")); errors.Is(err, errWrongVersion) {
+		return err
+	}
+	return ctx.Err()
+}
+
 func checkDispatchFile(path string, beforeOpen bool) error {
 	// A symlink to the database alone would leave its barrier behind.
 	db, err := os.Lstat(path)

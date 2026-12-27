@@ -125,9 +125,9 @@ func setCommandDefaults(cmd *cobra.Command, started *bool) {
 	if run := cmd.RunE; run != nil {
 		cmd.RunE = func(cmd *cobra.Command, args []string) error {
 			*started = true
-			if !offlineCommand(cmd) {
+			if !offlineCommand(cmd) && cmd.CommandPath() != "rk serve" {
 				global := globalFlags(cmd)
-				if err := store.CheckDispatch(resolveDataDir(global)); err != nil {
+				if err := store.CheckConfigWrite(cmd.Context(), resolveDataDir(global)); err != nil {
 					return dbError(cmd, global, err)
 				}
 			}

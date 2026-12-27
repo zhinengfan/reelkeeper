@@ -94,6 +94,8 @@ func checkVersionBeforeWrite(ctx context.Context, path string) error {
 	return err
 }
 
+var errWrongVersion = fmt.Errorf("%w for writes", ErrSchemaIncompatible)
+
 func writableVersion(ctx context.Context, db *sql.DB) (int, error) {
 	var version int
 	if err := db.QueryRowContext(ctx, "PRAGMA user_version").Scan(&version); err != nil {
@@ -111,10 +113,10 @@ func writableVersion(ctx context.Context, db *sql.DB) (int, error) {
 		}
 	}
 	if version > 0 && version < registrySchemaVersion {
-		return 0, fmt.Errorf("%w for writes (v%d). %s", ErrSchemaIncompatible, version, upgradeInstructions)
+		return 0, fmt.Errorf("%w (v%d). %s", errWrongVersion, version, upgradeInstructions)
 	}
 	if version != 0 && version != registrySchemaVersion {
-		return 0, ErrSchemaIncompatible
+		return 0, fmt.Errorf("%w (v%d). Use the matching program version", errWrongVersion, version)
 	}
 	return version, nil
 }

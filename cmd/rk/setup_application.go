@@ -218,7 +218,7 @@ func lookupSetup[T any](dir, role, id string, body any) (*setup.Receipt, *T, err
 }
 
 func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft], op string) (any, error) {
-	if err := store.CheckDispatch(a.dir); err != nil {
+	if err := store.CheckConfigWrite(ctx, a.dir); err != nil {
 		return nil, err
 	}
 	if !c.Valid() {
