@@ -297,12 +297,7 @@ func (s *Store) installSchema(ctx context.Context, from int) error {
 	if version == registrySchemaVersion {
 		return nil
 	}
-	// Minimal observability: schema initialization is the one-time fact
-	// every registry rests on, so one structured line records that it happened,
-	// where, and at which version. An already-current database stays silent —
-	// reopening is not an event.
 	rklog.Default().Info("store.schema_initialized", map[string]any{
-		"path":    s.path,
 		"version": registrySchemaVersion,
 		"objects": len(schemaStatements),
 	})
