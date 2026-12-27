@@ -11,6 +11,7 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/download"
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
+	"github.com/zhinengfan/reelkeeper/internal/setup"
 	"github.com/zhinengfan/reelkeeper/internal/source/bt"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 	"github.com/zhinengfan/reelkeeper/internal/tmdb"
@@ -115,13 +116,9 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 		indexes = append(indexes, download.ReleaseIndex{ID: i.ID, Client: client})
 	}
 	instances := map[string]download.Instance{}
+	overrides := setup.DownloadOverrides{SavePath: deps.SavePath, Category: deps.Category}
 	for _, d := range catalog.Downloaders {
-		if deps.SavePath != "" {
-			d.SavePath = filepath.Clean(deps.SavePath)
-		}
-		if deps.Category != "" {
-			d.Category = strings.TrimSpace(deps.Category)
-		}
+		d = overrides.Resolve(d)
 		driver, err := buildDriver(d, vault, timeout)
 		if err != nil {
 			if d.ID == catalog.DefaultDownloaderID && len(drives) == 0 {
@@ -217,12 +214,7 @@ func legacyBT(sites []config.BTSource, vault config.Credentials, timeout time.Du
 			return catalog, fmt.Errorf("bt[] repeats downloader id %q; reconcile the old instances first", d.ID)
 		}
 		seen[d.ID] = true
-		if savePath != "" {
-			d.SavePath = filepath.Clean(savePath)
-		}
-		if category != "" {
-			d.Category = category
-		}
+		d = (setup.DownloadOverrides{SavePath: savePath, Category: category}).Resolve(d)
 		if d.Driver != "qbittorrent" {
 			reasons = append(reasons, "bt[].downloader.kind must be qbittorrent")
 			continue

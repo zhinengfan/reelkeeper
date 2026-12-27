@@ -112,7 +112,7 @@ func (a *setupApplication) AdminStatus(ctx context.Context) (any, error) {
 	if err != nil {
 		return nil, err
 	}
-	v, err := setup.ReadView(base)
+	v, err := a.saves.opts.downloadOverrides().ReadView(base)
 	if err != nil {
 		return nil, err
 	}
@@ -129,6 +129,10 @@ func (a *setupApplication) AdminStatus(ctx context.Context) (any, error) {
 	status.Favorites = a.favoriteStatus(ctx)
 	status.BusinessHealth = readBusinessHealth(ctx, a.dir, time.Now())
 	return status, nil
+}
+
+func (o *serveOptions) downloadOverrides() setup.DownloadOverrides {
+	return setup.DownloadOverrides{SavePath: o.downloadSavePath, Category: o.downloadCategory}
 }
 
 func (a *setupApplication) overrides() (writeSetting, writeSetting) {
@@ -165,7 +169,7 @@ func (a *setupApplication) prepare(base *rules.Snapshot, d setup.Draft) (*setup.
 		}
 		d.ServeURL = ""
 	}
-	plan, err := setup.Prepare(base, d)
+	plan, err := a.saves.opts.downloadOverrides().Prepare(base, d)
 	if err != nil {
 		return nil, err
 	}

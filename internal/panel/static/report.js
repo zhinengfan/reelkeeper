@@ -220,7 +220,7 @@ export function runtime(status) {
     hasCMS && d.serve_url ? "播放地址和片源已填写，实际播放需在播放器确认" :
       hasCMS || d.serve_url ? "在线播放还需补齐地址或片源" : "未设置在线播放",
     device ? "默认下载器为 " + (device.name || device.id) + (device.driver === "fnos" ? "，仅交接已完成文件" :
-      status.verified?.includes(device.id) ? "，已记录连接验证" : "，连接待核对") : "未选择默认下载器"
+      status.verified?.includes(device.id) ? "，连接和挂载已核对" : "，连接或挂载待核对") : "未选择默认下载器"
   ];
   box.append(hint(info.join("。") + "。"));
   stageRows(box, status, false);
@@ -468,6 +468,14 @@ export function previewReport(box, draft, report, status) {
   const permissions = status.draft.search_permissions;
   if (draft.builtin_search && !draft.search_permissions && permissions) {
     box.append(hint("沿用已有来源授权，" + describe("search_permissions", permissions) + "。"));
+  }
+  if (draft.downloaders?.length) {
+    box.append(hint("应用时会重新核对这些下载器的连接和挂载，并保存核对结果。"));
+    const target = status.download_overrides;
+    if (target) {
+      const fields = [target.save_path && "目录 " + target.save_path, target.category && "分类 " + target.category];
+      box.append(hint("由部署管理的下载设置会用于所有实例。新增实例的初始值也会采用这些设置。" + fields.filter(Boolean).join("，")));
+    }
   }
   if (draft.default_downloader_id) {
     const id = draft.default_downloader_id;

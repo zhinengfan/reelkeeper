@@ -4,7 +4,7 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/config"
 )
 
-func (p *Plan) instances(s *document, old *config.Sources, d Draft) error {
+func (p *Plan) instances(s *document, old *config.Sources, d Draft, o DownloadOverrides) error {
 	seen := map[string]bool{}
 	for _, i := range d.Indexers {
 		if seen[i.ID] || !safeText(i.Name, i.URL, i.Driver) {
@@ -41,17 +41,26 @@ func (p *Plan) instances(s *document, old *config.Sources, d Draft) error {
 			return ErrInvalid
 		}
 		seen[item.ID] = true
+		var prior *config.Downloader
+		for j := range old.Downloaders {
+			if old.Downloaders[j].ID == item.ID {
+				prior = &old.Downloaders[j]
+				break
+			}
+		}
+		item, err := o.storedTarget(item, prior)
+		if err != nil {
+			return err
+		}
 		e := config.Downloader{ID: item.ID, Driver: item.Driver, URL: item.URL, SavePath: item.SavePath, Category: item.Category}
 		if err := e.Validate(); err != nil {
 			return err
 		}
-		for _, prev := range old.Downloaders {
-			if prev.ID == e.ID {
-				if prev.Identity() != e.Identity() {
-					return ErrIdentity
-				}
-				e.Credential, e.UsernameEnv, e.PasswordEnv = prev.Credential, prev.UsernameEnv, prev.PasswordEnv
+		if prior != nil {
+			if prior.Identity() != e.Identity() {
+				return ErrIdentity
 			}
+			e.Credential, e.UsernameEnv, e.PasswordEnv = prior.Credential, prior.UsernameEnv, prior.PasswordEnv
 		}
 		row := s.instance("downloaders", "id", item.ID)
 		s.set(row, "name", item.Name)

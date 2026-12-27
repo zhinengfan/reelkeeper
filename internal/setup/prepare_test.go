@@ -61,7 +61,7 @@ func TestCredentialLifecycle(t *testing.T) {
 		Downloaders:         []Downloader{{ID: "device", Driver: "qbittorrent", URL: "http://device.invalid", Username: "mock-login", Password: "mock-pass", SavePath: "/incoming", Category: "fixture"}},
 		DefaultDownloaderID: "device",
 	}
-	p, err := Prepare(s, draft)
+	p, err := (DownloadOverrides{}).Prepare(s, draft)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -85,7 +85,7 @@ func TestCredentialLifecycle(t *testing.T) {
 	draft = Draft{Downloaders: draft.Downloaders}
 	draft.Downloaders[0].Password = "mock-rotated"
 	draft.Downloaders[0].Username = ""
-	rotated, err := Prepare(next, draft)
+	rotated, err := (DownloadOverrides{}).Prepare(next, draft)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -98,13 +98,13 @@ func TestCredentialLifecycle(t *testing.T) {
 		t.Fatal("rotation lost the user")
 	}
 	draft.Downloaders[0].URL = "https://other.invalid"
-	if _, err := Prepare(fresh, draft); !errors.Is(err, ErrIdentity) {
+	if _, err := (DownloadOverrides{}).Prepare(fresh, draft); !errors.Is(err, ErrIdentity) {
 		t.Fatal(err)
 	}
 	draft.Downloaders[0].URL = d.URL
 	draft.Downloaders[0].Revoke = true
 	draft.Downloaders[0].Password = ""
-	revoked, err := Prepare(fresh, draft)
+	revoked, err := (DownloadOverrides{}).Prepare(fresh, draft)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -123,7 +123,7 @@ func TestManagedAndUntrustedSettings(t *testing.T) {
 		{Metadata: &Key{Revoke: true}},
 		{Library: &Library{Base: "https://other.invalid", Sync: true}},
 	} {
-		if _, err := Prepare(s, draft); !errors.Is(err, ErrManaged) {
+		if _, err := (DownloadOverrides{}).Prepare(s, draft); !errors.Is(err, ErrManaged) {
 			t.Fatal(err)
 		}
 	}
@@ -136,7 +136,7 @@ func TestManagedAndUntrustedSettings(t *testing.T) {
 		{Schedule: &Schedule{SyncSeconds: 1 << 60}},
 		{Saving: &Saving{Follow: true, Kinds: []string{"pan"}}},
 	} {
-		if _, err := Prepare(s, draft); err == nil {
+		if _, err := (DownloadOverrides{}).Prepare(s, draft); err == nil {
 			t.Fatal("unsafe draft accepted")
 		}
 	}
@@ -158,7 +158,7 @@ func TestFavoriteDoesNotEnableOtherGrants(t *testing.T) {
 		t.Fatal(err)
 	}
 	d := Draft{MediaRoot: "/library", Schedule: &Schedule{Enabled: true, PlanSeconds: 90}, Saving: &Saving{Follow: true, Seasons: []int{2}, Kinds: []string{"bt"}, Preferred: "2160p", Minimum: "1080p", Packs: true}}
-	p, err := Prepare(s, d)
+	p, err := (DownloadOverrides{}).Prepare(s, d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -187,7 +187,7 @@ func TestFavoriteDoesNotEnableOtherGrants(t *testing.T) {
 	if engine.RouteFor(title, true, rules.RouteFavorite).Download {
 		t.Fatal("explicit prohibition bypassed")
 	}
-	again, err := Prepare(next, d)
+	again, err := (DownloadOverrides{}).Prepare(next, d)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -218,21 +218,21 @@ func TestLibraryScanRequiresExplicitTarget(t *testing.T) {
 	lib := Library{Base: "https://library.invalid"}
 	value := "../other"
 	lib.ScanLibrary = &value
-	if _, err := Prepare(base, Draft{Library: &lib}); err == nil {
+	if _, err := (DownloadOverrides{}).Prepare(base, Draft{Library: &lib}); err == nil {
 		t.Fatal("accepted an invalid scan target")
 	}
 	value = "shows"
-	p, err := Prepare(base, Draft{Library: &lib})
+	p, err := (DownloadOverrides{}).Prepare(base, Draft{Library: &lib})
 	if err != nil {
 		t.Fatal(err)
 	}
 	base = commitSetup(t, base, p)
-	view, err := ReadView(base)
+	view, err := (DownloadOverrides{}).ReadView(base)
 	if err != nil || view.Draft.Library == nil || view.Draft.Library.ScanLibrary == nil || *view.Draft.Library.ScanLibrary != value {
 		t.Fatal("scan target missing", err)
 	}
 	lib.Revoke = true
-	p, err = Prepare(base, Draft{Library: &lib})
+	p, err = (DownloadOverrides{}).Prepare(base, Draft{Library: &lib})
 	if err != nil || p.Sources.FNTv.ScanOnIngest {
 		t.Fatal("scan survived credential revocation", err)
 	}
@@ -241,15 +241,15 @@ func TestLibraryScanRequiresExplicitTarget(t *testing.T) {
 func TestIncompleteSetupRequiresValidCorrection(t *testing.T) {
 	base := emptyConfig(t)
 	base.Files[rules.SourcesFile] = []byte("cms:\n  - key: unfinished\n")
-	if _, err := Prepare(base, Draft{MediaRoot: t.TempDir()}); !errors.Is(err, ErrInvalid) {
+	if _, err := (DownloadOverrides{}).Prepare(base, Draft{MediaRoot: t.TempDir()}); !errors.Is(err, ErrInvalid) {
 		t.Fatal("published a partial correction", err)
 	}
-	p, err := Prepare(base, Draft{CMS: []CMS{{ID: "unfinished", Name: "Local", URL: "https://media.invalid/api/"}}})
+	p, err := (DownloadOverrides{}).Prepare(base, Draft{CMS: []CMS{{ID: "unfinished", Name: "Local", URL: "https://media.invalid/api/"}}})
 	if err != nil || len(p.Sources.CMS) != 1 || !p.Sources.CMS[0].Alive {
 		t.Fatal("failed to repair incomplete site", err)
 	}
 	base.Files[rules.SourcesFile] = []byte("cms: [")
-	if _, err := Prepare(base, Draft{}); err == nil {
+	if _, err := (DownloadOverrides{}).Prepare(base, Draft{}); err == nil {
 		t.Fatal("malformed document accepted")
 	}
 }
@@ -257,26 +257,26 @@ func TestIncompleteSetupRequiresValidCorrection(t *testing.T) {
 func TestDeploymentLibraryPreservesPrivateServer(t *testing.T) {
 	prior := emptyConfig(t)
 	original := Library{Base: "https://home.invalid", Token: "first-session", Sync: true}
-	first, err := Prepare(prior, Draft{Library: &original})
+	first, err := (DownloadOverrides{}).Prepare(prior, Draft{Library: &original})
 	if err != nil {
 		t.Fatal(err)
 	}
 	saved := commitSetup(t, prior, first)
 	t.Setenv(fntv.BaseEnv, "https://active.invalid/")
 	t.Setenv(fntv.TokenEnv, "test-env")
-	view, err := ReadView(saved)
+	view, err := (DownloadOverrides{}).ReadView(saved)
 	if err != nil || view.Draft.Library == nil || view.Draft.Library.Base != fntv.BaseFromEnv() || len(view.Configured) > 0 {
 		t.Fatalf("active view %+v error %v", view, err)
 	}
 	for _, lib := range []Library{
 		{Base: original.Base}, {Base: fntv.BaseFromEnv(), Key: Key{Revoke: true}}, {Base: fntv.BaseFromEnv(), Salt: "replacement"},
 	} {
-		if _, err := Prepare(saved, Draft{Library: &lib}); !errors.Is(err, ErrManaged) {
+		if _, err := (DownloadOverrides{}).Prepare(saved, Draft{Library: &lib}); !errors.Is(err, ErrManaged) {
 			t.Errorf("expected managed address: %v", err)
 		}
 	}
 	draft := Draft{Library: view.Draft.Library, MediaRoot: "/data/media"}
-	plan, err := Prepare(saved, draft)
+	plan, err := (DownloadOverrides{}).Prepare(saved, draft)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -286,7 +286,7 @@ func TestDeploymentLibraryPreservesPrivateServer(t *testing.T) {
 	}
 	t.Setenv(fntv.BaseEnv, "")
 	t.Setenv(fntv.TokenEnv, "")
-	view, err = ReadView(next)
+	view, err = (DownloadOverrides{}).ReadView(next)
 	if err != nil || view.Draft.Library == nil || view.Draft.Library.Base != original.Base || len(view.Configured) != 1 || view.Configured[0] != "library.token" {
 		t.Fatalf("private settings lost %+v %v", view, err)
 	}
@@ -297,7 +297,7 @@ func TestDeploymentLibraryCanEnableSyncOnFirstInstall(t *testing.T) {
 	t.Setenv(fntv.BaseEnv, "https://library.invalid/")
 	t.Setenv(fntv.TokenEnv, "test-env")
 	lib := &Library{Base: "https://library.invalid", Sync: true}
-	p, err := Prepare(first, Draft{Library: lib})
+	p, err := (DownloadOverrides{}).Prepare(first, Draft{Library: lib})
 	if err != nil || !p.Sources.SyncUserStateEnabled() || p.Sources.FNTv.Base != "" || p.Sources.FNTv.Credential != "" {
 		t.Fatalf("cannot use injected credentials: %v", err)
 	}
@@ -319,12 +319,48 @@ func TestLegacyBTRequiresOfflineUpgrade(t *testing.T) {
 		{Indexers: []Indexer{{ID: "other"}}},
 		{Downloaders: []Downloader{{ID: "other"}}},
 	} {
-		if _, err := Prepare(base, draft); !errors.Is(err, ErrLegacy) {
+		if _, err := (DownloadOverrides{}).Prepare(base, draft); !errors.Is(err, ErrLegacy) {
 			t.Fatalf("online change to legacy target: %v", err)
 		}
 	}
-	p, err := Prepare(base, Draft{MediaRoot: t.TempDir()})
+	p, err := (DownloadOverrides{}).Prepare(base, Draft{MediaRoot: t.TempDir()})
 	if err != nil || len(p.Sources.BT) != 1 || p.Sources.BT[0].Key != "origin" || len(p.Sources.Downloaders) != 0 {
 		t.Fatalf("unrelated change altered the legacy target: %v", err)
+	}
+}
+
+func TestManagedDownloadDefaults(t *testing.T) {
+	for _, tc := range []struct {
+		o              DownloadOverrides
+		path, category string
+	}{
+		{DownloadOverrides{SavePath: "/shared"}, "/shared", "series"},
+		{DownloadOverrides{Category: "shared"}, "/saved", "shared"},
+	} {
+		d := Downloader{ID: "home", URL: "https://client.invalid", Driver: "transmission", SavePath: "/saved", Category: "series"}
+		if tc.o.SavePath != "" {
+			d.SavePath = ""
+		}
+		if tc.o.Category != "" {
+			d.Category = ""
+		}
+		base := emptyConfig(t)
+		plan, err := tc.o.Prepare(base, Draft{Downloaders: []Downloader{d}, DefaultDownloaderID: d.ID})
+		if err != nil {
+			t.Fatal(err)
+		}
+		next, err := base.With(plan.Updates)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, o := range []DownloadOverrides{tc.o, {}} {
+			view, err := o.ReadView(next)
+			if err != nil || len(view.Draft.Downloaders) != 1 {
+				t.Fatal("missing downloader", err)
+			}
+			if got := view.Draft.Downloaders[0]; got.Category != tc.category || got.SavePath != tc.path {
+				t.Fatalf("wrong defaults %+v", got)
+			}
+		}
 	}
 }

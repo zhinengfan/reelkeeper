@@ -59,8 +59,6 @@ type serveOptions struct {
 	// downloadInterval is the separate download-executor cadence. 0 (default)
 	// starts no goroutine, opens no BT clients and creates no jobs.
 	downloadInterval time.Duration
-	// downloadSavePath / downloadCategory override bt[].downloader values when
-	// an operator must point the executor at a different qB label/directory.
 	downloadSavePath string
 	downloadCategory string
 }
@@ -98,9 +96,9 @@ func newServeCmd(global *globalOptions) *cobra.Command {
 	cmd.Flags().DurationVar(&opts.downloadInterval, "download-interval", 0,
 		"Override the saved execution interval (explicit 0 disables downloads)")
 	cmd.Flags().StringVar(&opts.downloadSavePath, "download-save-path", "",
-		"Override bt[].downloader.save_path with an absolute path visible to qBittorrent")
+		"Override the shared absolute download directory for all BT downloaders")
 	cmd.Flags().StringVar(&opts.downloadCategory, "download-category", "",
-		"Override bt[].downloader.category for reconciliation")
+		"Override the category used by all BT downloaders")
 	return cmd
 }
 

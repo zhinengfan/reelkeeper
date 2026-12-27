@@ -230,15 +230,18 @@ func newV3QB(t *testing.T, releases []v3Release) *v3QB {
 			}
 			fmt.Fprint(w, "Ok.")
 		case "torrents/info":
-			tr := q.transfers[r.FormValue("hashes")]
-			if tr == nil || tr.state == "" || q.loseReceipt.Load() {
-				fmt.Fprint(w, "[]")
-				return
+			filter := r.FormValue("hashes")
+			rows := make([]map[string]any, 0)
+			for _, tr := range q.transfers {
+				if tr.state == "" || q.loseReceipt.Load() || filter != "" && filter != tr.hash {
+					continue
+				}
+				rows = append(rows, map[string]any{
+					"hash": tr.hash, "tags": tr.tags, "save_path": q.root, "category": "rk-tv",
+					"state": tr.state, "progress": tr.progress, "size": tr.size,
+				})
 			}
-			_ = json.NewEncoder(w).Encode([]map[string]any{{
-				"hash": tr.hash, "tags": tr.tags, "save_path": q.root, "category": "rk-tv",
-				"state": tr.state, "progress": tr.progress, "size": tr.size,
-			}})
+			_ = json.NewEncoder(w).Encode(rows)
 		case "torrents/files", "torrents/filePrio", "torrents/start", "torrents/stop":
 			hash := r.FormValue("hash")
 			if hash == "" {

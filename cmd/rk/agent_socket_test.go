@@ -323,6 +323,13 @@ func agentSwitch(t *testing.T, bin string) {
 	releases := []v3Release{v3Torrent("1080p", 1), v3Torrent("1080p", 2)}
 	idx := newV3Index(t, releases, false)
 	home, office := newV3QB(t, releases[:1]), newV3QB(t, releases[1:])
+	for _, qb := range []*v3QB{home, office} {
+		sample := v3Torrent("1080p", 90)
+		qb.mu.Lock()
+		qb.transfers[sample.hash] = &v3Transfer{v3Release: sample, state: "downloading"}
+		qb.mu.Unlock()
+		qb.finish(t, sample, 0)
+	}
 	target, err := url.Parse(office.url)
 	if err != nil {
 		t.Fatal(err)

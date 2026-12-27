@@ -24,16 +24,16 @@ type Plan struct {
 	retire         map[string]string
 }
 
-func Prepare(base *rules.Snapshot, draft Draft) (*Plan, error) {
-	return prepare(base, draft, nil)
+func (o DownloadOverrides) Prepare(base *rules.Snapshot, draft Draft) (*Plan, error) {
+	return o.prepare(base, draft, nil)
 }
 
 // SplitLegacyBT is used only while upgrading a paused database copy.
 func SplitLegacyBT(base *rules.Snapshot, catalog config.Services) (*Plan, error) {
-	return prepare(base, Draft{}, &catalog)
+	return (DownloadOverrides{}).prepare(base, Draft{}, &catalog)
 }
 
-func prepare(base *rules.Snapshot, draft Draft, migrated *config.Services) (*Plan, error) {
+func (o DownloadOverrides) prepare(base *rules.Snapshot, draft Draft, migrated *config.Services) (*Plan, error) {
 	sources, err := parse(base.Files[rules.SourcesFile])
 	if err != nil {
 		return nil, err
@@ -57,7 +57,7 @@ func prepare(base *rules.Snapshot, draft Draft, migrated *config.Services) (*Pla
 		sources.set(sources.root, "default_downloader_id", migrated.DefaultDownloaderID)
 		old.Indexers, old.Downloaders, old.DefaultDownloaderID = migrated.Indexers, migrated.Downloaders, migrated.DefaultDownloaderID
 	}
-	if err = p.edit(sources, old, draft); err != nil {
+	if err = p.edit(sources, old, draft, o); err != nil {
 		return nil, err
 	}
 	if sources.err != nil {
@@ -74,6 +74,9 @@ func prepare(base *rules.Snapshot, draft Draft, migrated *config.Services) (*Pla
 	p.Sources, err = config.ParseSources(raw)
 	if err != nil {
 		return nil, ErrInvalid
+	}
+	for i, d := range p.Sources.Downloaders {
+		p.Sources.Downloaders[i] = o.Resolve(d)
 	}
 	if err = p.Sources.Services.Validate(); err != nil {
 		return nil, err
@@ -95,7 +98,7 @@ func prepare(base *rules.Snapshot, draft Draft, migrated *config.Services) (*Pla
 	return p, nil
 }
 
-func (p *Plan) edit(s *document, old *config.Sources, d Draft) error {
+func (p *Plan) edit(s *document, old *config.Sources, d Draft, o DownloadOverrides) error {
 	if !safeText(d.MediaRoot, d.ServeURL, d.DefaultDownloaderID) {
 		return ErrInvalid
 	}
@@ -143,7 +146,7 @@ func (p *Plan) edit(s *document, old *config.Sources, d Draft) error {
 			return err
 		}
 	}
-	if err := p.instances(s, old, d); err != nil {
+	if err := p.instances(s, old, d, o); err != nil {
 		return err
 	}
 	if d.SearchPermissions != nil {

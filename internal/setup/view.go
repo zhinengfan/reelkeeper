@@ -11,11 +11,12 @@ import (
 )
 
 type View struct {
-	Draft      Draft    `json:"draft"`
-	LegacyBT   int      `json:"legacy_bt"`
-	Managed    []string `json:"managed,omitempty"`
-	Configured []string `json:"configured,omitempty"`
-	Verified   []string `json:"verified,omitempty"`
+	DownloadOverrides *DownloadOverrides `json:"download_overrides,omitempty"`
+	Draft             Draft              `json:"draft"`
+	LegacyBT          int                `json:"legacy_bt"`
+	Managed           []string           `json:"managed,omitempty"`
+	Configured        []string           `json:"configured,omitempty"`
+	Verified          []string           `json:"verified,omitempty"`
 }
 
 func publicURL(value string) string {
@@ -29,7 +30,7 @@ func publicURL(value string) string {
 }
 
 // ReadView constructs a new form. Never echo a request or marshal a source document.
-func ReadView(base *rules.Snapshot) (View, error) {
+func (o DownloadOverrides) ReadView(base *rules.Snapshot) (View, error) {
 	var v View
 	var doc config.Sources
 	if err := yaml.Unmarshal(base.Files[rules.SourcesFile], &doc); err != nil {
@@ -86,7 +87,18 @@ func ReadView(base *rules.Snapshot) (View, error) {
 		d.Indexers = append(d.Indexers, Indexer{ID: i.ID, Name: i.Name, URL: publicURL(i.URL), Driver: i.Driver, IndexerIDs: i.IndexerIDs, Disabled: i.Disabled})
 		field("indexers."+i.ID, "api_key", i.Scope(), i.Credential, i.APIKeyEnv)
 	}
+	if o != (DownloadOverrides{}) {
+		target := o.Resolve(config.Downloader{})
+		v.DownloadOverrides = &DownloadOverrides{SavePath: target.SavePath, Category: target.Category}
+		if o.SavePath != "" {
+			v.Managed = append(v.Managed, "downloaders.save_path")
+		}
+		if o.Category != "" {
+			v.Managed = append(v.Managed, "downloaders.category")
+		}
+	}
 	for _, device := range doc.Downloaders {
+		device = o.Resolve(device)
 		d.Downloaders = append(d.Downloaders, Downloader{ID: device.ID, Name: device.Name, URL: publicURL(device.URL), Driver: device.Driver, SavePath: device.SavePath, Category: device.Category, Drain: device.Drain})
 		field("downloaders."+device.ID, "username", device.Scope(), device.Credential, device.UsernameEnv)
 		field("downloaders."+device.ID, "password", device.Scope(), device.Credential, device.PasswordEnv)

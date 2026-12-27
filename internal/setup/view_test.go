@@ -23,7 +23,7 @@ fntv:
   credential_ref: "secret-sample"
   base: "https://secret-sample@example.invalid"
 `)
-	v, err := ReadView(base)
+	v, err := (DownloadOverrides{}).ReadView(base)
 	if err != nil {
 		t.Fatal(err)
 	}

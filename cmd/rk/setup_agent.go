@@ -15,7 +15,7 @@ import (
 )
 
 func (a *setupApplication) agentReport(base *rules.Snapshot) (panel.AgentReport, error) {
-	view, err := setup.ReadView(base)
+	view, err := a.saves.opts.downloadOverrides().ReadView(base)
 	if err != nil {
 		return panel.AgentReport{}, err
 	}

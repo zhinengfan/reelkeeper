@@ -73,7 +73,7 @@ function values(box) {
   const row = {};
   for (const control of fields(box)) {
     const { name, value, type } = control;
-    if (control.closest("[data-inactive]")) continue;
+    if (control.closest("[data-inactive]") || control.hasAttribute("data-managed-target")) continue;
     if (type === "password" && (!value || control.disabled)) continue;
     if (box.id === "schedule" && !value) continue;
     if (type === "checkbox") {
@@ -329,6 +329,12 @@ function instance(status, kind, original, onChange, authorize) {
     const radio = input("default", "radio");
     radio.checked = !!original && status.draft.default_downloader_id === item.id;
     defaults.append(element("label", "check", radio, "设为默认"), check("drain", "只处理旧任务"));
+    if (original && item.driver !== "fnos") {
+      const again = element("input", "");
+      again.type = "checkbox";
+      again.setAttribute("data-recheck", "");
+      defaults.append(element("label", "check", again, "重新核对并保存连接和挂载结果"));
+    }
     box.append(note, auth, defaults);
   }
   if (kind === "indexers") {
@@ -348,6 +354,15 @@ function instance(status, kind, original, onChange, authorize) {
   }
 
   populate(box, item);
+  if (kind === "downloaders") {
+    for (const [name, label] of [["save_path", "下载目录"], ["category", "分类"]]) {
+      if (!status.managed?.includes("downloaders." + name)) continue;
+      const control = field(box, name);
+      control.value = status.download_overrides?.[name] || "";
+      managedField(control, label);
+      control.setAttribute("data-managed-target", "");
+    }
+  }
   if (kind === "drives") driveEditor(box, original, onChange, authorize);
   function update() {
     const driver = service?.value;
@@ -362,12 +377,17 @@ function instance(status, kind, original, onChange, authorize) {
       } else if (fnos) {
         note.textContent = "飞牛下载目前只有只读权限。请先在飞牛完成下载，再交接文件。设为默认也不会自动接单。";
       } else {
-        note.textContent = (status.verified?.includes(item.id) ? "上次保存时已记录连接验证。" : "连接尚未验证。") +
+        note.textContent = (status.verified?.includes(item.id) ? "上次保存时已核对连接和挂载。" : "连接或挂载待核对。") +
           "下载器和 ReelKeeper 需使用相同的绝对路径。";
       }
       const radio = $('input[type="radio"]', defaults);
       radio.disabled = field(box, "drain").checked;
       if (radio.disabled) radio.checked = false;
+      const again = $("[data-recheck]", defaults);
+      if (again) {
+        again.disabled = radio.disabled;
+        if (again.disabled) again.checked = false;
+      }
     }
     if (kind === "indexers") show(field(box, "indexer_ids").parentNode, driver === "prowlarr");
   }
@@ -706,7 +726,7 @@ export function editor(status, onChange, authorize) {
         const data = values(box);
         if (validateInput && seen.has(data.id)) fail(field(box, "id"), "实例 ID 不能重复。");
         seen.add(data.id);
-        if (initial.get(box) === JSON.stringify(data)) continue;
+        if (initial.get(box) === JSON.stringify(data) && !$("[data-recheck]:checked", box)) continue;
         if (validateInput) for (const control of fields(box)) validate(control);
         if (validateInput && data.official && !data.account) {
           fail(field(box, "destination"), "请先为这个网盘授权或检查已有授权。");

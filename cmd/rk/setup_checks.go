@@ -164,7 +164,7 @@ func probeDevice(ctx context.Context, d config.Downloader, vault config.Credenti
 			check = checkResult("mount", d.ID, "path_mismatch", err == nil)
 		}
 	}
-	return append(checks, check), adapter.Capabilities().Submit && check.State != "blocked"
+	return append(checks, check), adapter.Capabilities().Submit && check.State == "ok"
 }
 
 func connectionChecks(ctx context.Context, p *setup.Plan, scope setup.TestScope) []setupCheck {
