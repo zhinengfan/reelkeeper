@@ -19,9 +19,9 @@ func (s *Store) NeedsFavoriteSync(ctx context.Context, retryID int64) (bool, err
  JOIN local_save_intent i ON i.id=j.intent_id AND i.revision=j.intent_revision
  JOIN favorite_sync f ON f.generation=i.favorite_generation AND f.closed_at IS NULL
  WHERE i.mode='follow_favorite' AND i.state='active'
- AND ((?1=0 AND `+activeJob+` AND j.wait_reason IS NOT ?2)
-   OR (j.id=?1 AND j.state='failed' AND NOT `+unresolvedJob+`)))`,
-		retryID, registry.PausedByAgent).Scan(&needed)
+ AND ((?1=0 AND `+activeJob+` AND COALESCE(j.wait_reason,'') NOT IN (?2,?3,?4))
+   OR (j.id=?1 AND (j.state='failed' OR j.wait_reason IN (?3,?4)) AND NOT `+unresolvedJob+`)))`,
+		retryID, registry.PausedByAgent, registry.SubmissionReview, registry.VerificationReview).Scan(&needed)
 	return needed, err
 }
 

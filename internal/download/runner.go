@@ -246,6 +246,20 @@ func (r *Runner) failStep(ctx context.Context, job registry.DownloadJob, class, 
 	return out, class, err
 }
 
+func (r *Runner) waitForStep(ctx context.Context, job registry.DownloadJob, reason, review string) (registry.DownloadJob, string, error) {
+	failures := job.StepFailures + 1
+	var when int64
+	if failures >= r.policyConfig().MaxAttempts {
+		reason = review
+	} else {
+		when = r.now().Add(r.backoff(failures)).Unix()
+	}
+	out, err := r.transition(ctx, job, registry.JobWaiting, registry.JobTransition{
+		StepFailed: true, ResumeState: job.State, WaitReason: reason, NextAttemptAt: &when, ErrorClass: reason,
+	})
+	return out, reason, err
+}
+
 func (r *Runner) backoff(attempt int) time.Duration {
 	base := r.policyConfig().PollInterval
 	if attempt < 1 {

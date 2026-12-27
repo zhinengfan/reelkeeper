@@ -285,6 +285,9 @@ func executeDownloadShow(cmd *cobra.Command, rt *downloadRuntime, global *global
 		view.TargetQuality, view.State, view.Version)
 	fmt.Fprintf(out, "  intent=%s revision=%s attempt_no=%d next_attempt_at=%s\n",
 		formatInt64Ptr(view.IntentID), formatInt64Ptr(view.IntentRevision), view.AttemptNo, formatUnixPtr(view.NextAttemptAt))
+	if view.WaitReason != nil {
+		fmt.Fprintf(out, "  wait_reason=%s step_failures=%d\n", *view.WaitReason, view.StepFailures)
+	}
 	fmt.Fprintf(out, "  error_class=%s error_detail=%s\n", valueOrDash(view.ErrorClass), valueOrDash(view.ErrorDetail))
 	fmt.Fprintf(out, "  created=%s updated=%s finished=%s\n",
 		formatUnix(view.CreatedAt), formatUnix(view.UpdatedAt), formatUnixPtr(view.FinishedAt))
@@ -305,7 +308,7 @@ func executeDownloadShow(cmd *cobra.Command, rt *downloadRuntime, global *global
 func newDownloadRetryCmdWithResolver(global *globalOptions, opts *downloadOptions, resolver downloadResolver) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "retry",
-		Short: "Return a failed job to requested if its version matches",
+		Short: "Retry a failure or resume a step after review",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return runDownloadRetry(cmd, global, opts, resolver)
 		},
@@ -332,13 +335,16 @@ func executeDownloadRetry(cmd *cobra.Command, rt *downloadRuntime, global *globa
 	if err != nil {
 		return fmt.Errorf("download retry: %w", err)
 	}
-	if job.State != registry.JobFailed {
-		return fmt.Errorf("download retry: job %d is %s. Only failed jobs can be retried", job.ID, job.State)
+	to := registry.JobRequested
+	if job.Paused() && *job.WaitReason != registry.PausedByAgent {
+		to = registry.JobState(*job.ResumeState)
+	} else if job.State != registry.JobFailed {
+		return fmt.Errorf("download retry: job %d is %s. Only failed jobs or steps awaiting review can be retried", job.ID, job.State)
 	}
 	if err := rt.refreshFavorites(ctx, global, job.ID); err != nil {
 		return fmt.Errorf("download retry: refresh favorites: %w", err)
 	}
-	out, err := rt.jobs.TransitionJob(ctx, job.ID, job.Version, registry.JobRequested, registry.JobTransition{})
+	out, err := rt.jobs.TransitionJob(ctx, job.ID, job.Version, to, registry.JobTransition{})
 	if err != nil {
 		return fmt.Errorf("download retry: job %d version %d CAS: %w", job.ID, job.Version, err)
 	}
@@ -571,6 +577,7 @@ type downloadIngestView struct {
 }
 
 type downloadJobView struct {
+	StepFailures   int                   `json:"step_failures,omitempty"`
 	ID             int64                 `json:"id"`
 	TMDBID         int64                 `json:"tmdb_id"`
 	MediaType      string                `json:"media_type"`
@@ -596,7 +603,8 @@ type downloadJobView struct {
 
 func buildJobView(ctx context.Context, rt *downloadRuntime, job registry.DownloadJob) (downloadJobView, error) {
 	view := downloadJobView{
-		ID: job.ID, TMDBID: job.TMDBID, MediaType: job.MediaType, Season: job.Season,
+		StepFailures: job.StepFailures,
+		ID:           job.ID, TMDBID: job.TMDBID, MediaType: job.MediaType, Season: job.Season,
 		Episode: job.Episode, TargetQuality: job.TargetQuality, State: job.State,
 		Version: job.Version, IntentID: job.IntentID, IntentRevision: job.IntentRevision,
 		AttemptNo: job.AttemptNo, NextAttemptAt: job.NextAttemptAt, ResumeState: job.ResumeState,

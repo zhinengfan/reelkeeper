@@ -64,7 +64,7 @@ func roundSample(name string, interval time.Duration, count int, reason string) 
 		row.State, row.NextStep = "verification_failed", "check_media"
 	case "register", "registration_failed", "publish_failed", "ingest_failed":
 		row.State = "registration_failed"
-	case "transfer_unknown", "fetch_unknown", "add_unknown", "transfer_unresolved", "fetch_unresolved", "drive_ambiguous", "external_conflict", "delivery_record", "favorite_setup_pending", "favorite_baseline_pending", "manual_delivery_required", "recovery_review":
+	case registry.SubmissionReview, registry.VerificationReview, "transfer_unknown", "fetch_unknown", "add_unknown", "transfer_unresolved", "fetch_unresolved", "drive_ambiguous", "external_conflict", "delivery_record", "favorite_setup_pending", "favorite_baseline_pending", "manual_delivery_required", "recovery_review":
 		row.State, row.NextStep = "pending_review", "review_evidence"
 	case "partial", "incomplete", "drive_search_partial", "sync_incomplete":
 		row.State = "incomplete"

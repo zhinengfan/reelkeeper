@@ -39,11 +39,11 @@ func (s *Store) jobQualityColumns() string {
 	return jobQualityColumns
 }
 
-const currentJobColumns = "route, pan_cursor, " + jobQualityColumns
+const currentJobColumns = "route, pan_cursor, step_failures, " + jobQualityColumns
 
 func (s *Store) jobColumns() string {
 	if s.legacyDownload {
-		return "'', '', " + s.jobQualityColumns()
+		return "'', '', 0, " + s.jobQualityColumns()
 	}
 	return currentJobColumns
 }

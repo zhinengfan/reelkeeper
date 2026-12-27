@@ -3,8 +3,10 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"maps"
+	"slices"
 	"strings"
 	"testing"
 
@@ -266,5 +268,89 @@ func TestRestrictedAgentWhyOmitsPrivateEvidence(t *testing.T) {
 				t.Fatal("private evidence or unknown time leaked in JSON")
 			}
 		}
+	}
+}
+
+func TestStepReviewResume(t *testing.T) {
+	for _, tc := range []struct {
+		reason, next string
+		step         registry.JobState
+	}{
+		{registry.SubmissionReview, "check_downloader", registry.JobQueued},
+		{registry.VerificationReview, "check_environment", registry.JobVerifying},
+	} {
+		t.Run(tc.reason, func(t *testing.T) {
+			for _, client := range []string{"agent", "cli", "revoked"} {
+				t.Run(client, func(t *testing.T) {
+					ctx := context.Background()
+					a, st, _ := agentFixture(t)
+					d := panel.AgentDraft{Action: panel.ActionSubmit, TMDBID: 51, Season: 2, Episode: 2}
+					add, err := a.AgentApply(ctx, agentChange(t, a, "submit", d))
+					if err != nil {
+						t.Fatal(err)
+					}
+					j, err := st.GetJob(ctx, add.JobID)
+					if err != nil || j.IntentID == nil {
+						t.Fatal("missing original job", err)
+					}
+					for _, state := range []registry.JobState{registry.JobSearching, registry.JobQueued, registry.JobDownloading, registry.JobVerifying} {
+						j, err = st.TransitionJob(ctx, j.ID, j.Version, state, registry.JobTransition{})
+						if err != nil {
+							t.Fatal(err)
+						}
+						if j.State == tc.step {
+							break
+						}
+					}
+					zero := int64(0)
+					j, err = st.TransitionJob(ctx, j.ID, j.Version, registry.JobWaiting, registry.JobTransition{WaitReason: tc.reason, ResumeState: tc.step, NextAttemptAt: &zero, StepFailed: true})
+					if err != nil || !j.Paused() || j.StepFailures != 1 {
+						t.Fatal("review not held", err)
+					}
+					another := createWhyJob(t, st, 1, 0, "")
+					due := int64(2100000000)
+					if _, err = st.TransitionJob(ctx, another.ID, another.Version, registry.JobWaiting, registry.JobTransition{WaitReason: "capacity", ResumeState: another.State, NextAttemptAt: &due}); err != nil {
+						t.Fatal(err)
+					}
+					report := queryAgentWhy(t, a, 51, 2)
+					if report.Why.NextStep != tc.next || report.Why.Reason != tc.reason || report.Why.NextCheckAt != 0 {
+						t.Fatalf("why=%+v", report.Why)
+					}
+					status, err := a.AgentStatus(ctx)
+					if err != nil || status.BusinessHealth == nil || !slices.Contains(status.BusinessHealth.Warnings, tc.reason) || status.BusinessHealth.NextRetryAt != due {
+						t.Fatal("review obscured scheduled work", err)
+					}
+					if client == "revoked" {
+						if _, err = st.CancelSaveIntent(ctx, *j.IntentID, *j.IntentRevision); err != nil {
+							t.Fatal(err)
+						}
+					}
+					if client != "cli" {
+						c := agentChange(t, a, "retry", panel.AgentDraft{Action: panel.ActionRetry, JobID: j.ID, IfVersion: j.Version})
+						if _, err = a.AgentApply(ctx, c); client == "agent" && err != nil || client == "revoked" && !errors.Is(err, panel.ErrDenied) {
+							t.Fatalf("agent retry: %v", err)
+						}
+					}
+					if client != "agent" {
+						cmd, _ := commandBuffer()
+						err = executeDownloadRetry(cmd, &downloadRuntime{jobs: st}, &globalOptions{}, &downloadOptions{jobID: j.ID})
+						if client == "cli" && err != nil || client == "revoked" && !errors.Is(err, store.ErrRetryDenied) {
+							t.Fatalf("cli retry: %v", err)
+						}
+					}
+					got, err := st.GetJob(ctx, j.ID)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if client == "revoked" {
+						if !got.Paused() || got.Version != j.Version {
+							t.Fatal("revoked review changed")
+						}
+					} else if got.State != tc.step || got.StepFailures != 0 || got.AttemptNo != j.AttemptNo {
+						t.Fatalf("resumed %s with %d step failures", got.State, got.StepFailures)
+					}
+				})
+			}
+		})
 	}
 }

@@ -759,8 +759,7 @@ func (r *Runner) advanceQueued(ctx context.Context, job registry.DownloadJob) (r
 		if err := r.cfg.Store.RevertUnsentDownloadSubmission(context.WithoutCancel(ctx), beforeSubmit); err != nil {
 			return job, "mark_submitted", err
 		}
-		out, err := r.wait(ctx, job, "file_selection_unavailable", "downloader preflight failed before submission", r.now().Add(authorization.config.PollInterval))
-		return out, "file_selection_unavailable", err
+		return r.waitForStep(context.WithoutCancel(ctx), job, "file_selection_unavailable", registry.SubmissionReview)
 	}
 	return r.reconcileAfterSubmit(ctx, job, attempt, submitErr)
 }

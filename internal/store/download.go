@@ -173,7 +173,7 @@ func scanJob(row interface{ Scan(...any) error }) (registry.DownloadJob, error) 
 		&job.Episode, &job.TargetQuality, &job.State, &job.Version, &job.IntentID,
 		&job.IntentRevision, &job.AttemptNo, &job.NextAttemptAt, &job.ResumeState,
 		&job.WaitReason, &job.ErrorClass, &job.ErrorDetail, &job.CreatedAt,
-		&job.UpdatedAt, &job.FinishedAt, &job.Authorization, &job.UpgradeFrom, &job.Route, &job.PanCursor,
+		&job.UpdatedAt, &job.FinishedAt, &job.Authorization, &job.UpgradeFrom, &job.Route, &job.PanCursor, &job.StepFailures,
 		&job.MinQuality, &job.QualityUpgrade, &job.QualityRevision, &job.MinWidth, &job.MinHeight, &job.LegacyQuality)
 	return job, err
 }
@@ -249,7 +249,7 @@ func (s *Store) TransitionJob(ctx context.Context, id, expectedVersion int64, ne
 				id, current.State, next, ErrInvalidTransition)
 		}
 		retry := current.State == registry.JobFailed && next == registry.JobRequested ||
-			current.Paused() && (next == registry.JobRequested || next == registry.JobSearching)
+			current.Paused() && string(next) == *current.ResumeState
 		if next == registry.JobRequested || retry {
 			if err := requireFreeEpisode(ctx, tx, current, current.ID); err != nil {
 				return err
@@ -311,6 +311,17 @@ func (s *Store) TransitionJob(ctx context.Context, id, expectedVersion int64, ne
 		if opts.AttemptNo != nil {
 			attemptNo = *opts.AttemptNo
 		}
+		failures := 0
+		if !retry && (next == registry.JobWaiting && opts.RejectedAttempt == 0 ||
+			current.State == registry.JobWaiting && !next.ClosesCoordinate()) {
+			failures = current.StepFailures
+		}
+		if opts.StepFailed {
+			if next != registry.JobWaiting || opts.RejectedAttempt != 0 || (current.State != registry.JobQueued && current.State != registry.JobVerifying) {
+				return ErrInvalidTransition
+			}
+			failures++
+		}
 		var cursor string
 		switch {
 		case next == registry.JobWaiting && opts.ResumeState == registry.JobSearching:
@@ -320,11 +331,11 @@ func (s *Store) TransitionJob(ctx context.Context, id, expectedVersion int64, ne
 		}
 		result, err := tx.ExecContext(ctx, `
 UPDATE download_job
-SET state = ?, version = version + 1, updated_at = ?, pan_cursor = ?,
+SET state = ?, version = version + 1, updated_at = ?, pan_cursor = ?, step_failures = ?,
     resume_state = ?, wait_reason = ?, next_attempt_at = ?,
     error_class = ?, error_detail = ?, attempt_no = ?, finished_at = ?
 WHERE id = ? AND version = ?`,
-			string(next), now, cursor, resumeState, waitReason, nextAttemptAt,
+			string(next), now, cursor, failures, resumeState, waitReason, nextAttemptAt,
 			errorClass, errorDetail, attemptNo, finishedAt, id, expectedVersion)
 		if err != nil {
 			if isConstraintViolation(err) {

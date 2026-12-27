@@ -50,6 +50,8 @@ const reasons = {
   no_candidate: "没有符合条件的文件。",
   delivery_missing: "尚未收到已完成的文件。",
   quality_unknown: "无法确认文件画质。",
+  submission_review: "下载器多次拒绝接单。请检查下载器配置，再重试原任务。",
+  verification_review: "多次无法读取视频信息。请检查验片工具和暂存文件，再重试原任务。",
   invalid_media: "媒体文件未通过检查。",
   staging_changed: "暂存文件已变化。",
   publish_failed: "正片未能发布到媒体目录。",

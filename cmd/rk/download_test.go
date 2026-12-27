@@ -265,7 +265,7 @@ func TestDownloadRetryIllegalStateAndCAS(t *testing.T) {
 
 	cmd, _ := commandBuffer()
 	err := executeDownloadRetry(cmd, rt, &globalOptions{}, &downloadOptions{jobID: requested.ID})
-	if err == nil || !strings.Contains(err.Error(), "Only failed jobs can be retried") {
+	if err == nil || !strings.Contains(err.Error(), "Only failed jobs or steps awaiting review can be retried") {
 		t.Fatalf("retry on %s: err=%v", requested.State, err)
 	}
 

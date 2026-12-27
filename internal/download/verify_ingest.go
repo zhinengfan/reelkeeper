@@ -192,13 +192,18 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 			return r.waitForVerifier(ctx, job, authorization.config)
 		}
 		reason := verificationRejection(verification, err, digest)
-		if attempt.DownloaderKind == rules.SourceKindPan {
-			if reason == "" {
-				return r.waitDelivery(ctx, job, "verification", 1)
+		class := mediaprobe.ClassOf(err)
+		if reason == "" && (attempt.IsDelivery() || class == mediaprobe.ClassProbeFailed || class == mediaprobe.ClassProbeMalformed) {
+			if ledger.SHA256 == nil {
+				ledger.SHA256 = stringPtr(digest)
+				if err := r.cfg.Store.UpsertAttemptEpisode(ctx, ledger); err != nil {
+					return job, "ledger", err
+				}
 			}
-			if verification.Complete && !errors.Is(err, errBelowQuality) {
-				reason = "invalid_media"
-			}
+			return r.waitForStep(ctx, job, "verification", registry.VerificationReview)
+		}
+		if attempt.DownloaderKind == rules.SourceKindPan && verification.Complete && !errors.Is(err, errBelowQuality) {
+			reason = "invalid_media"
 		}
 		if removeErr := removeExactFile(stagePath, dev, ino, selected.Size, digest); removeErr != nil {
 			return r.failStep(ctx, job, "staging_cleanup", removeErr.Error())

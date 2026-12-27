@@ -90,7 +90,7 @@ func (w AgentWhy) Sanitized() AgentWhy {
 		"target_met", "target_quality_unknown", "repair_disabled", "repair_grace", "upgrade_path_conflict",
 		"capacity", "capacity_candidate", "quality_unspecified", "quality_policy_changed", "quality_unknown",
 		"below_min_quality", "below_target_quality", "no_candidate", "search_failed", "hash_unknown", "title_metadata",
-		registry.PausedByAgent, "manual_pause", "selection_pending", "selection_unconfirmed", "selection_changed",
+		registry.PausedByAgent, registry.SubmissionReview, registry.VerificationReview, "manual_pause", "selection_pending", "selection_unconfirmed", "selection_changed",
 		"add_unknown", "add_unreconciled", "add_unknown_after_error", "receipt_required", "action_open",
 		"external_conflict", "torrent_missing", "torrent_error", "torrent_changed", "invalid_torrent_file",
 		"inspect_failed", "file_selection_unavailable", "files_failed", "file_not_ready", "stall",
@@ -132,7 +132,7 @@ func (w AgentWhy) Sanitized() AgentWhy {
 	if w.SubmissionState != registry.SubmissionConfirmed || w.Channel == "" || w.LastSeenAt < 0 {
 		w.LastSeenAt = 0
 	}
-	if w.NextCheckAt < 0 || w.Reason == registry.PausedByAgent || w.Reason == "manual_pause" {
+	if w.NextCheckAt < 0 || w.Reason == registry.PausedByAgent || w.Reason == registry.SubmissionReview || w.Reason == registry.VerificationReview || w.Reason == "manual_pause" {
 		w.NextCheckAt = 0
 	}
 	return w

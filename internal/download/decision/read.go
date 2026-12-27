@@ -262,9 +262,9 @@ func (r Report) nextStep() string {
 			return "review_plan"
 		case "episode_conflict":
 			return "review_conflict"
-		case "manual_pause", "selection_changed", "external_conflict", "torrent_missing", "add_unknown":
+		case registry.SubmissionReview, "manual_pause", "selection_changed", "external_conflict", "torrent_missing", "add_unknown":
 			return "check_downloader"
-		case "capacity", "capacity_candidate", "verifier_unavailable", "file_not_ready", "quality_unknown":
+		case registry.VerificationReview, "capacity", "capacity_candidate", "verifier_unavailable", "file_not_ready", "quality_unknown":
 			return "check_environment"
 		}
 		switch j.State {

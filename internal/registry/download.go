@@ -104,6 +104,7 @@ func ValidJobTransition(from, to JobState) bool {
 // JobTransition carries the evidence a job transition needs. Empty/nil values
 // mean "not set"; the store enforces the waiting evidence invariant.
 type JobTransition struct {
+	StepFailed      bool
 	PanCursor       string
 	RejectedAttempt int64
 	MeasuredQuality string
@@ -131,10 +132,21 @@ const (
 	JobAuthorizationManual JobAuthorization = "manual"
 )
 
-const PausedByAgent = "agent_paused"
+const (
+	PausedByAgent      = "agent_paused"
+	SubmissionReview   = "submission_review"
+	VerificationReview = "verification_review"
+)
 
 func (j DownloadJob) Paused() bool {
-	return j.State == JobWaiting && j.WaitReason != nil && *j.WaitReason == PausedByAgent && j.ResumeState != nil
+	if j.State != JobWaiting || j.WaitReason == nil || j.ResumeState == nil {
+		return false
+	}
+	switch *j.WaitReason {
+	case PausedByAgent, SubmissionReview, VerificationReview:
+		return true
+	}
+	return false
 }
 
 func (j DownloadJob) ValidGrant() bool {
@@ -152,6 +164,7 @@ func (j DownloadJob) ValidGrant() bool {
 // Historical terminal rows remain so a new generation is never mistaken for an
 // overwrite.
 type DownloadJob struct {
+	StepFailures   int              `db:"step_failures" json:"-"`
 	PanCursor      string           `db:"pan_cursor" json:"-"`
 	Route          string           `db:"route" json:"-"`
 	ID             int64            `db:"id"`

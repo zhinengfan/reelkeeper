@@ -205,4 +205,6 @@ rk download list --tmdb 123 --json
 
 处理跟随收藏的任务时，单独运行 `rk download run --once`、`rk download reconcile` 或 `rk download retry` 会向飞牛重新核对收藏。无法确认账号或清单时，跟随任务暂停派发，独立的手动任务仍可继续。查询、取消和核对回执无需刷新收藏。
 
+如果下载器明确未接单，或验片工具无法读出结果，ReelKeeper 会逐次延长等待时间。连续失败达到 `max_attempts` 后，任务分别显示 `submission_review` 或 `verification_review`，重启也不会自动再试。用 `rk download show --job-id 42` 查看原因和次数。修好下载器、验片工具或文件读取权限后，用 `rk download retry --job-id 42` 恢复原步骤。验片会复查保留的暂存件，无需再次下载。回执不明的请求仍要先向原设备核对。
+
 已失败的任务经核对后，可以用 `rk download retry --job-id 42` 重试，替换为原任务号。重试会保留旧回执，按原来允许的渠道重新选择。取件曾经中断时，如果同一账号已确认转存该版本，会先向网盘复核目标文件，身份和版本都吻合才重新取件。目标发生变化会停止取件。

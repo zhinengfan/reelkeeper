@@ -102,12 +102,21 @@ func collectBusinessHealth(ctx context.Context, db *sql.DB, dir string, now time
 		b.Warnings = append(b.Warnings, "registry_unavailable")
 	} else {
 		var job health.WaitingJob
+		var submission, verification bool
 		err := db.QueryRowContext(ctx, `
-SELECT id, created_at, COALESCE(min(next_attempt_at) OVER (), 0)
-FROM download_job WHERE state = 'waiting' AND wait_reason IS NOT ?
-ORDER BY created_at, id LIMIT 1`, registry.PausedByAgent).Scan(&job.ID, &job.CreatedAt, &b.NextRetryAt)
+SELECT id, created_at, COALESCE(min(NULLIF(next_attempt_at, 0)) OVER (), 0),
+       max(wait_reason IS ?2) OVER (), max(wait_reason IS ?3) OVER ()
+FROM download_job WHERE state = 'waiting' AND wait_reason IS NOT ?1
+ORDER BY created_at, id LIMIT 1`, registry.PausedByAgent, registry.SubmissionReview, registry.VerificationReview).
+			Scan(&job.ID, &job.CreatedAt, &b.NextRetryAt, &submission, &verification)
 		if err == nil {
 			b.OldestWaiting = &job
+			if submission {
+				b.Warnings = append(b.Warnings, registry.SubmissionReview)
+			}
+			if verification {
+				b.Warnings = append(b.Warnings, registry.VerificationReview)
+			}
 		} else if !errors.Is(err, sql.ErrNoRows) {
 			b.Warnings = append(b.Warnings, "waiting_jobs_unavailable")
 		}

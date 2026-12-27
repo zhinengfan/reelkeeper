@@ -12,6 +12,7 @@ import (
 const downloadV4 = `
 ALTER TABLE download_job ADD COLUMN route TEXT NOT NULL DEFAULT '';
 ALTER TABLE download_job ADD COLUMN pan_cursor TEXT NOT NULL DEFAULT '' CHECK(length(pan_cursor)<=256);
+ALTER TABLE download_job ADD COLUMN step_failures INTEGER NOT NULL DEFAULT 0 CHECK(step_failures>=0);
 ALTER TABLE download_attempt ADD COLUMN rechecks INTEGER NOT NULL DEFAULT 0;
 CREATE INDEX ix_download_hash ON download_attempt(external_id, downloader_instance_id) WHERE downloader_kind='bt';
 CREATE TRIGGER download_route_immutable BEFORE UPDATE OF route ON download_job
