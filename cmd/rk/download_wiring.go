@@ -144,7 +144,8 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 		}
 	}
 	cfg := download.Config{
-		Location: loc, RefreshDates: seasonDates(deps.Store, tmdb.Config{APIKey: tmdbKey(dataDir, sources, "")}),
+		ScanNotifier: scanAfterSave(dataDir, sources),
+		Location:     loc, RefreshDates: seasonDates(deps.Store, tmdb.Config{APIKey: tmdbKey(dataDir, sources, "")}),
 		Policy: deps.Policy, Store: deps.Store, Adapter: target.Driver, Drives: drives,
 		MediaRoot: mediaRoot, PrivateDir: privateDir, StagingDir: stagingDir, LockDir: lockDir,
 		SavePath: target.SavePath, Category: target.Category, Instances: instances,

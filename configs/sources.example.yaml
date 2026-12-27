@@ -79,7 +79,8 @@ bt:
 # 飞牛影视（前端，唯一入口）
 fntv:
   base: http://<fntv-host>:8005
-  tv_library_guid: ""          # 仅保留配置字段。指定扫描范围用 rk scan trigger --library
+  tv_library_guid: ""          # 主动扫描时只通知这个影视库
+  scan_on_ingest: false        # 默认由媒体库自动发现新文件
   media_root: /path/to/your/media
   # 仅授权完全匹配的媒体根。允许内核确认可进入的 0000 子目录，不改目录权限。
   # Linux 新建 0000 文件仅在 umask 允许时修正为 0644。见 docs/strm-write.md

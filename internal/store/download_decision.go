@@ -114,9 +114,11 @@ type DownloadAttemptStatus struct {
 }
 
 type DownloadIngestStatus struct {
-	ID        int64  `json:"id"`
-	AttemptID int64  `json:"attempt_id"`
-	State     string `json:"state"`
+	ScanNotified bool   `json:"scan_notified,omitempty"`
+	ScanState    string `json:"scan_state,omitempty"`
+	ID           int64  `json:"id"`
+	AttemptID    int64  `json:"attempt_id"`
+	State        string `json:"state"`
 }
 
 func (s *Store) DownloadDecisionContext(ctx context.Context, tmdbID int64, season, episode int) (favorite *bool, registered bool, err error) {
@@ -189,8 +191,11 @@ WHERE a.job_id = ? ORDER BY a.generation DESC LIMIT 10`, j.ID)
 
 func (s *Store) downloadDecisionIngests(ctx context.Context, j *DownloadJobStatus, tmdbID int64, season, episode int) error {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT i.id, i.attempt_id, i.state, count(*) OVER ()
+SELECT i.id, i.attempt_id, i.state, i.scan_notified_at IS NOT NULL,
+ CASE WHEN i.state != 'committed' OR f.id IS NULL THEN ''
+      WHEN f.scanned = 1 THEN 'confirmed' ELSE 'awaiting_confirmation' END, count(*) OVER ()
 FROM library_ingest i JOIN download_attempt a ON a.id = i.attempt_id
+LEFT JOIN artifact f ON f.path = i.final_path AND f.task_id = a.job_id
 WHERE a.job_id = ? AND i.media_type = 'tv' AND i.tmdb_id = ? AND i.season = ? AND i.episode = ?
 ORDER BY i.id DESC LIMIT 10`, j.ID, tmdbID, season, episode)
 	if err != nil {
@@ -200,7 +205,7 @@ ORDER BY i.id DESC LIMIT 10`, j.ID, tmdbID, season, episode)
 	var count int
 	for rows.Next() {
 		var i DownloadIngestStatus
-		if err := rows.Scan(&i.ID, &i.AttemptID, &i.State, &count); err != nil {
+		if err := rows.Scan(&i.ID, &i.AttemptID, &i.State, &i.ScanNotified, &i.ScanState, &count); err != nil {
 			return err
 		}
 		j.Ingests = append(j.Ingests, i)

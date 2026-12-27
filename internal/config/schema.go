@@ -252,8 +252,9 @@ type BTDownloader struct {
 // FNTVConfig points at 飞牛影视, the only front end.
 type FNTVConfig struct {
 	Credential       string `yaml:"credential_ref,omitempty" json:"-"`
-	Base             string `yaml:"base"`            // 飞牛 API base URL.
-	TVLibraryGUID    string `yaml:"tv_library_guid"` // Accepted for configuration compatibility only.
+	Base             string `yaml:"base"` // 飞牛 API base URL.
+	TVLibraryGUID    string `yaml:"tv_library_guid"`
+	ScanOnIngest     bool   `yaml:"scan_on_ingest,omitempty"`
 	StrmZeroModeRoot string `yaml:"strm_zero_mode_root"`
 	MediaRoot        string `yaml:"media_root"` // NAS-local media library root; never a CIFS path.
 

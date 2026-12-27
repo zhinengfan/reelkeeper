@@ -69,6 +69,9 @@ func ReadView(base *rules.Snapshot) (View, error) {
 	}
 	if doc.FNTv.Base != "" || doc.FNTv.Credential != "" || LibraryManaged() || fntv.BaseFromEnv() != "" {
 		d.Library = &Library{Base: publicURL(doc.FNTv.Base), Sync: doc.SyncUserStateEnabled()}
+		if doc.FNTv.ScanOnIngest {
+			d.Library.ScanLibrary = &doc.FNTv.TVLibraryGUID
+		}
 	}
 	for _, c := range doc.CMS {
 		if publicURL(c.API) == "" || c.Referer != "" && publicURL(c.Referer) == "" {

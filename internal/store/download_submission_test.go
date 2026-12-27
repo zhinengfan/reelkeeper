@@ -182,6 +182,22 @@ func TestCommitDownloadIngestTransactionBExactlyOnce(t *testing.T) {
 	if len(artifacts) != 1 {
 		t.Fatal("replay duplicated artifact")
 	}
+	assertScan := func(sent bool, state string) {
+		t.Helper()
+		rows, _, err := s.DownloadDecisionJobs(ctx, job.TMDBID, 1, 1)
+		if err != nil || len(rows) != 1 || len(rows[0].Ingests) != 1 || rows[0].Ingests[0].ScanNotified != sent || rows[0].Ingests[0].ScanState != state {
+			t.Fatalf("scan sent=%v state=%s: %+v, %v", sent, state, rows, err)
+		}
+	}
+	assertScan(false, "awaiting_confirmation")
+	if _, err := s.MarkIngestScanNotified(ctx, committed.ID, committed.Version, committed.UpdatedAt); err != nil {
+		t.Fatal(err)
+	}
+	assertScan(true, "awaiting_confirmation")
+	if err := s.MarkArtifactScanned(ctx, committed.FinalPath); err != nil {
+		t.Fatal(err)
+	}
+	assertScan(true, "confirmed")
 }
 
 func TestPackRollbackRetryDoesNotStealAnotherActiveBinding(t *testing.T) {

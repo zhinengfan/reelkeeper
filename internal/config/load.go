@@ -567,6 +567,9 @@ func ExpandEnv(text string) string {
 // validate checks the parts of sources.yaml that would otherwise fail much
 // later with a confusing HTTP error.
 func (s *Sources) validate() error {
+	if s.FNTv.ScanOnIngest && !ValidServiceID(s.FNTv.TVLibraryGUID) {
+		return errors.New("fntv.scan_on_ingest requires a tv_library_guid")
+	}
 	if root := s.FNTv.StrmZeroModeRoot; root != "" && (!filepath.IsAbs(root) || filepath.Clean(root) != root || root == string(filepath.Separator)) {
 		return errors.New("fntv.strm_zero_mode_root must be a clean absolute media directory path other than the filesystem root")
 	}

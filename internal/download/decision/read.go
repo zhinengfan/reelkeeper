@@ -251,6 +251,9 @@ func (r Report) nextStep() string {
 		}
 		switch j.State {
 		case "completed":
+			if len(j.Ingests) > 0 && j.Ingests[0].ScanState == "awaiting_confirmation" {
+				return "await_scan_confirmation"
+			}
 			return "no_action"
 		case "failed":
 			if j.ErrorClass == "staging_filesystem" || j.ErrorClass == "verifier_unavailable" {

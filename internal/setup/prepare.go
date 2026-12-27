@@ -193,6 +193,23 @@ func (p *Plan) library(s *document, prior config.FNTVConfig, lib Library) error 
 	}
 	s.set(row, "base", base)
 	s.set(row, "sync_user_state", lib.Sync)
+	switch {
+	case lib.Revoke:
+		s.remove(row, "scan_on_ingest")
+	case lib.ScanLibrary != nil:
+		guid := strings.TrimSpace(*lib.ScanLibrary)
+		if guid != "" {
+			if !config.ValidServiceID(guid) {
+				return ErrInvalid
+			}
+			s.set(row, "tv_library_guid", guid)
+			s.set(row, "scan_on_ingest", true)
+		} else {
+			s.remove(row, "scan_on_ingest")
+		}
+	case strings.TrimRight(prior.Base, "/") != base:
+		s.remove(row, "scan_on_ingest")
+	}
 	return p.bind(s, row, "credential_ref", (config.FNTVConfig{Base: base}).Scope(), ref, lib.Revoke,
 		fieldInput{"token", lib.Token, fntv.TokenEnv}, fieldInput{"salt", lib.Salt, fntv.AuthXSaltEnv}, fieldInput{"api_key", lib.APIKey, fntv.AuthXAPIKeyEnv})
 }

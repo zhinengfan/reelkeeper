@@ -48,10 +48,11 @@ type Key struct {
 }
 
 type Library struct {
-	Base  string `json:"base"`
-	Sync  bool   `json:"sync"`
-	Token string `json:"token,omitempty"`
-	Salt  string `json:"salt,omitempty"`
+	ScanLibrary *string `json:"scan_library,omitempty"`
+	Base        string  `json:"base"`
+	Sync        bool    `json:"sync"`
+	Token       string  `json:"token,omitempty"`
+	Salt        string  `json:"salt,omitempty"`
 	Key
 }
 

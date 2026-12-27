@@ -212,3 +212,28 @@ func TestAutomationGrantFilter(t *testing.T) {
 		t.Fatal("legacy intent silently enabled")
 	}
 }
+
+func TestLibraryScanRequiresExplicitTarget(t *testing.T) {
+	base := emptyConfig(t)
+	lib := Library{Base: "https://library.invalid"}
+	value := "../other"
+	lib.ScanLibrary = &value
+	if _, err := Prepare(base, Draft{Library: &lib}, nil); err == nil {
+		t.Fatal("accepted an invalid scan target")
+	}
+	value = "shows"
+	p, err := Prepare(base, Draft{Library: &lib}, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	base = commitSetup(t, base, p)
+	view, err := ReadView(base)
+	if err != nil || view.Draft.Library == nil || view.Draft.Library.ScanLibrary == nil || *view.Draft.Library.ScanLibrary != value {
+		t.Fatal("scan target missing", err)
+	}
+	lib.Revoke = true
+	p, err = Prepare(base, Draft{Library: &lib}, nil)
+	if err != nil || p.Sources.FNTv.ScanOnIngest {
+		t.Fatal("scan survived credential revocation", err)
+	}
+}
