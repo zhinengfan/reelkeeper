@@ -38,7 +38,6 @@ type planScope struct {
 	season, episode int
 	preview         bool
 	takeover        *store.FavoritePreview
-	held            map[registry.EpisodeKey]bool
 }
 
 // PlanSelection narrows an existing grant to one registered episode or season.
@@ -93,12 +92,12 @@ func (r *Runner) plan(ctx context.Context, now time.Time, scope planScope) (Plan
 		}
 		intents = filtered
 	}
-	activeJobs, err := r.cfg.Store.ListJobs(ctx, store.JobFilter{ActiveOnly: true})
+	reserved, err := r.cfg.Store.ListJobs(ctx, store.JobFilter{TMDBID: onlyTMDBID, ReservingOnly: true})
 	if err != nil {
-		return report, fmt.Errorf("download: plan active jobs: %w", err)
+		return report, fmt.Errorf("download: plan episode reservations: %w", err)
 	}
-	active := make(map[registry.EpisodeKey]bool, len(activeJobs))
-	for _, job := range activeJobs {
+	active := make(map[registry.EpisodeKey]bool, len(reserved))
+	for _, job := range reserved {
 		if job.Season != nil && job.Episode != nil {
 			active[registry.EpisodeKey{MediaType: job.MediaType, TMDBID: job.TMDBID, Season: *job.Season, Episode: *job.Episode}] = true
 		}
@@ -184,7 +183,7 @@ func (r *Runner) plan(ctx context.Context, now time.Time, scope planScope) (Plan
 				CreatedAt: now.Unix(), UpdatedAt: now.Unix(),
 			}
 			key := registry.EpisodeKey{MediaType: title.MediaType, TMDBID: title.TMDBID, Season: coord.season, Episode: coord.episode}
-			gate, err := r.evaluateGate(ctx, auth, gateInput{coord: coord, intent: &selected, episode: &episode, now: now, active: active[key] || scope.held[key]})
+			gate, err := r.evaluateGate(ctx, auth, gateInput{coord: coord, intent: &selected, episode: &episode, now: now, active: active[key]})
 			if err != nil {
 				report.Errors = append(report.Errors, err.Error())
 				continue

@@ -1,30 +1,6 @@
 package store
 
-import (
-	"context"
-
-	"github.com/zhinengfan/reelkeeper/internal/registry"
-)
-
-// A closed job can still reserve an episode under requireFreeEpisode.
-func (s *Store) UnsettledEpisodes(ctx context.Context) (map[registry.EpisodeKey]bool, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT j.tmdb_id, j.season, j.episode
-FROM download_attempt a JOIN download_job j ON j.id=a.job_id
-WHERE j.media_type='tv' AND j.state IN ('completed','failed','canceled') AND (`+unsettledAttempt+`)`)
-	if err != nil {
-		return nil, err
-	}
-	defer rows.Close()
-	held := make(map[registry.EpisodeKey]bool)
-	for rows.Next() {
-		k := registry.EpisodeKey{MediaType: "tv"}
-		if err := rows.Scan(&k.TMDBID, &k.Season, &k.Episode); err != nil {
-			return nil, err
-		}
-		held[k] = true
-	}
-	return held, rows.Err()
-}
+import "context"
 
 // MeanEpisodeBytes uses measured, registered videos in this season. A missing
 // sample is zero. A pack size or a configured size limit is not a file size.

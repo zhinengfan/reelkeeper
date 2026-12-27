@@ -92,6 +92,16 @@ func TestCanceledUnconfirmedAddHoldsEpisodeUntilVerified(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	key := registry.EpisodeKey{MediaType: "tv", TMDBID: job.TMDBID, Season: *job.Season, Episode: *job.Episode}
+	preview, err := r.PlanSelection(f.ctx, f.now, key, true)
+	if err != nil || len(preview.Created) != 0 || len(preview.Skipped) != 1 || preview.Skipped[0].Reason != "active_job" {
+		t.Errorf("agent preview lost unconfirmed submission: %+v %v", preview, err)
+	}
+	manual := ManualRequest{TMDBID: key.TMDBID, Season: key.Season, Episodes: []int{key.Episode}, DryRun: true, LocalPreview: true}
+	batch, err := r.PlanEpisodes(f.ctx, f.now, manual)
+	if !errors.Is(err, ErrAuthorization) || len(batch.Plans) != 1 || batch.Plans[0].SkipReason != "active_job" {
+		t.Errorf("manual preview lost unconfirmed submission: %+v %v", batch, err)
+	}
 	next := registry.DownloadJob{TMDBID: job.TMDBID, MediaType: "tv", Season: job.Season, Episode: job.Episode, TargetQuality: "2160p", Authorization: registry.JobAuthorizationManual}
 	if _, err := f.st.CreateJob(f.ctx, next); !errors.Is(err, store.ErrExists) {
 		t.Fatalf("overlapping job: %v", err)
@@ -113,6 +123,14 @@ func TestCanceledUnconfirmedAddHoldsEpisodeUntilVerified(t *testing.T) {
 	}
 	if err := f.st.ResolveSubmission(f.ctx, a.ID, canceled.Version, "ended"); err != nil {
 		t.Fatal(err)
+	}
+	preview, err = r.PlanSelection(f.ctx, f.now, key, true)
+	if err != nil || len(preview.Created) != 1 {
+		t.Fatalf("resolved submission still held: %+v %v", preview, err)
+	}
+	batch, err = r.PlanEpisodes(f.ctx, f.now, manual)
+	if err != nil || len(batch.Plans) != 1 || batch.Plans[0].SkipReason != "" {
+		t.Fatalf("manual preview kept a resolved submission: %v %v", batch.Plans, err)
 	}
 	if _, err := f.st.CreateJob(f.ctx, next); err != nil {
 		t.Fatal(err)

@@ -14,11 +14,15 @@ import (
 
 // JobFilter narrows ListJobs. The zero value means every row.
 type JobFilter struct {
-	TMDBID     int64
-	States     []registry.JobState
-	ActiveOnly bool
-	Limit      int
+	TMDBID        int64
+	States        []registry.JobState
+	ActiveOnly    bool
+	ReservingOnly bool
+	Limit         int
 }
+
+const activeJob = `j.state NOT IN ('completed', 'failed', 'canceled')`
+const unresolvedJob = `EXISTS (SELECT 1 FROM download_attempt a WHERE a.job_id=j.id AND (` + unsettledAttempt + `))`
 
 // Both create and retry hold the immediate write transaction. A v1 database
 // can contain two active qualities, so do not replace its index by force.
@@ -29,8 +33,7 @@ func requireFreeEpisode(ctx context.Context, tx *sql.Tx, job registry.DownloadJo
 	var other int64
 	err := tx.QueryRowContext(ctx, `SELECT j.id FROM download_job j
 WHERE j.tmdb_id=? AND j.season=? AND j.episode=? AND j.media_type='tv'
-AND ((j.id != ? AND j.state NOT IN ('completed', 'failed', 'canceled')) OR EXISTS (
- SELECT 1 FROM download_attempt a WHERE a.job_id=j.id AND (`+unsettledAttempt+`))) LIMIT 1`,
+AND ((j.id != ? AND `+activeJob+`) OR `+unresolvedJob+`) LIMIT 1`,
 		job.TMDBID, job.Season, job.Episode, exceptID).Scan(&other)
 	if errors.Is(err, sql.ErrNoRows) {
 		return nil
@@ -177,7 +180,7 @@ func scanJob(row interface{ Scan(...any) error }) (registry.DownloadJob, error) 
 
 // ListJobs returns jobs oldest first, optionally filtered.
 func (s *Store) ListJobs(ctx context.Context, filter JobFilter) ([]registry.DownloadJob, error) {
-	query := jobSelect + s.jobColumns() + " FROM download_job WHERE 1 = 1"
+	query := jobSelect + s.jobColumns() + " FROM download_job j WHERE 1 = 1"
 	args := []any{}
 	if filter.TMDBID != 0 {
 		query += ` AND tmdb_id = ?`
@@ -191,8 +194,10 @@ func (s *Store) ListJobs(ctx context.Context, filter JobFilter) ([]registry.Down
 		}
 		query += ` AND state IN (` + strings.Join(placeholders, ",") + `)`
 	}
-	if filter.ActiveOnly {
-		query += ` AND state NOT IN ('completed', 'failed', 'canceled')`
+	if filter.ReservingOnly {
+		query += ` AND (` + activeJob + ` OR ` + unresolvedJob + `)`
+	} else if filter.ActiveOnly {
+		query += " AND " + activeJob
 	}
 	query += `
 ORDER BY id

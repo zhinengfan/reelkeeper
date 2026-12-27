@@ -127,11 +127,7 @@ func (a *setupApplication) planTakeover(ctx context.Context, st *store.Store, do
 	if err != nil {
 		return download.PlanReport{}, "download_config_invalid", nil
 	}
-	held, err := st.UnsettledEpisodes(ctx)
-	if err != nil {
-		return download.PlanReport{}, "", err
-	}
-	report, err := runner.PreviewFavoriteTakeover(ctx, time.Now(), p, held)
+	report, err := runner.PreviewFavoriteTakeover(ctx, time.Now(), p)
 	if err != nil || len(report.Errors) != 0 {
 		return download.PlanReport{}, "", store.ErrFavoriteUnavailable
 	}

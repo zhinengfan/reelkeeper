@@ -161,7 +161,7 @@ func (r *Runner) planManual(ctx context.Context, now time.Time, req ManualReques
 	}
 	route := auth.decision
 	blocked := false
-	jobs, err := r.cfg.Store.ListJobs(ctx, store.JobFilter{ActiveOnly: true, TMDBID: req.TMDBID})
+	jobs, err := r.cfg.Store.ListJobs(ctx, store.JobFilter{ReservingOnly: true, TMDBID: req.TMDBID})
 	if err != nil {
 		return batch, err
 	}
@@ -251,6 +251,10 @@ func (r *Runner) manualEpisode(ctx context.Context, req ManualRequest, job regis
 	from := job.UpgradeFrom
 	if len(existing) == 1 {
 		active := existing[0]
+		if active.State.ClosesCoordinate() {
+			item.SkipReason = "active_job"
+			return nil
+		}
 		if ((req.Torrent != nil || req.File != "" || req.Source != "") && !req.DryRun && active.Route != job.Route) || !active.ValidGrant() || active.Authorization != registry.JobAuthorizationManual || !strings.EqualFold(active.TargetQuality, item.TargetQuality) ||
 			(active.UpgradeFrom == nil) != (from == nil) || from != nil && *from != *active.UpgradeFrom {
 			item.SkipReason = "active_job"

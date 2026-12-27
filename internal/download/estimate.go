@@ -11,10 +11,10 @@ import (
 
 // PreviewFavoriteTakeover evaluates a registry preview without issuing grants,
 // refreshing dates, creating jobs or recording planning events.
-func (r *Runner) PreviewFavoriteTakeover(ctx context.Context, now time.Time, p store.FavoritePreview, held map[registry.EpisodeKey]bool) (PlanReport, error) {
+func (r *Runner) PreviewFavoriteTakeover(ctx context.Context, now time.Time, p store.FavoritePreview) (PlanReport, error) {
 	local := *r
 	local.cfg.RefreshDates = nil
-	return local.plan(ctx, now, planScope{takeover: &p, held: held, preview: true})
+	return local.plan(ctx, now, planScope{takeover: &p, preview: true})
 }
 
 // Proposed intents have no database ID. ResolveSaveIntent therefore prefers
