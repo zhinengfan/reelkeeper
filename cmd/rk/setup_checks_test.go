@@ -5,6 +5,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
@@ -15,6 +16,7 @@ import (
 	"testing"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
+	"github.com/zhinengfan/reelkeeper/internal/panel"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/setup"
 )
@@ -35,7 +37,7 @@ func TestSetupStorageChecks(t *testing.T) {
 	opts := &serveOptions{autoMediaRoot: media}
 	cfg := &config.Sources{Services: config.Services{Drives: []config.Drive{{ID: "feed", Root: sync}}}}
 	for _, write := range []bool{false, true} {
-		checks := storageChecks(context.Background(), dir, opts, cfg, write)
+		checks := storageChecks(context.Background(), dir, opts, cfg, setup.TestScope{Save: true, WritePaths: write})
 		for _, name := range []string{"space", "media", "delivery"} {
 			requireSetupCheck(t, checks, name, "ok")
 		}
@@ -56,14 +58,14 @@ func TestSetupStorageChecks(t *testing.T) {
 	cfg.Drives[0].Root = dir
 	cfg.CMS = []config.CMSSource{{Key: "stream", Alive: true}}
 	cfg.Playback.ServeURL = "http://localhost:7570"
-	checks := storageChecks(context.Background(), dir, opts, cfg, false)
+	checks := storageChecks(context.Background(), dir, opts, cfg, setup.TestScope{Playback: true, Save: true})
 	requireSetupCheck(t, checks, "delivery", "blocked")
 	requireSetupCheck(t, checks, "playback", "blocked")
 	requireSetupCheck(t, checks, "media", "ok")
 	if err := os.Symlink(sync, filepath.Join(dir, "db-snapshots")); err != nil {
 		t.Fatal(err)
 	}
-	checks = storageChecks(context.Background(), dir, opts, cfg, true)
+	checks = storageChecks(context.Background(), dir, opts, cfg, setup.TestScope{Save: true, WritePaths: true})
 	requireSetupCheck(t, checks, "snapshot", "blocked")
 	requireSetupCheck(t, checks, "publish", "ok")
 }
@@ -103,11 +105,11 @@ func TestSetupDeviceReadsCompletedFile(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	requireSetupCheck(t, connectionChecks(context.Background(), p, draft), "mount", "blocked")
+	requireSetupCheck(t, connectionChecks(context.Background(), p, setup.TestScope{Save: true}), "mount", "blocked")
 	if err = os.WriteFile(filepath.Join(folder, "episode.mp4"), []byte("test"), 0600); err != nil {
 		t.Fatal(err)
 	}
-	checks := connectionChecks(context.Background(), p, draft)
+	checks := connectionChecks(context.Background(), p, setup.TestScope{Save: true})
 	requireSetupCheck(t, checks, "mount", "ok")
 	raw, _ := json.Marshal(checks)
 	if strings.Contains(string(raw), "trial") || strings.Contains(string(raw), folder) || additions.Load() != 0 {
@@ -148,7 +150,7 @@ func TestSetupDisplaysAndTestsEffectiveDeployment(t *testing.T) {
 	t.Setenv("RK_SERVE_URL", "http://localhost:7570")
 	probe := &config.Sources{CMS: []config.CMSSource{{Key: "stream", Alive: true}}}
 	probe.FNTv.MediaRoot = saved.MediaRoot
-	checks := storageChecks(ctx, a.dir, a.saves.opts, probe, false)
+	checks := storageChecks(ctx, a.dir, a.saves.opts, probe, setup.TestScope{Playback: true})
 	requireSetupCheck(t, checks, "media", "ok")
 	requireSetupCheck(t, checks, "playback", "ok")
 	d.Schedule = &setup.Schedule{TimeZone: "UTC"}
@@ -165,5 +167,79 @@ func TestSetupDisplaysAndTestsEffectiveDeployment(t *testing.T) {
 	view = adminStatus(t, a)
 	if view.Draft.MediaRoot != saved.MediaRoot || view.Draft.ServeURL != saved.ServeURL {
 		t.Fatal("saved paths were overwritten by deployment")
+	}
+}
+
+func TestSetupProbesSelectedPurposesOnly(t *testing.T) {
+	a := fixtureSetup(t)
+	ctx := context.Background()
+	var cms, device, library atomic.Int32
+	server := func(calls *atomic.Int32) *httptest.Server {
+		srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+			calls.Add(1)
+			w.WriteHeader(http.StatusForbidden)
+		}))
+		t.Cleanup(srv.Close)
+		return srv
+	}
+	d := setup.Draft{
+		MediaRoot: t.TempDir(), ServeURL: "https://player.invalid",
+		CMS: []setup.CMS{{ID: "stream", URL: server(&cms).URL}},
+		Downloaders: []setup.Downloader{{Driver: "qbittorrent", URL: server(&device).URL, ID: "device",
+			Username: "trial", Password: "trial-pass", SavePath: t.TempDir(), Category: "series"}},
+		DefaultDownloaderID: "device",
+		Library:             &setup.Library{Base: server(&library).URL, Token: "viewer", Salt: "salt", Key: setup.Key{APIKey: "example"}},
+	}
+	probe := func(scope setup.TestScope, excluded ...string) []setupCheck {
+		t.Helper()
+		cms.Store(0)
+		device.Store(0)
+		library.Store(0)
+		d.Test = &scope
+		c := changeSetup(t, a, "probe", d)
+		raw, err := a.AdminTest(ctx, c)
+		if err != nil {
+			t.Fatal(err)
+		}
+		r := raw.(setupReport)
+		if r.Reason != "" {
+			t.Fatal(r.Reason)
+		}
+		for _, row := range r.Checks {
+			for _, kind := range excluded {
+				if row.Kind == kind {
+					t.Fatalf("unrelated %s probe in %+v", kind, r.Checks)
+				}
+			}
+		}
+		return r.Checks
+	}
+	onlyPlayback := probe(setup.TestScope{Playback: true}, "fntv", "downloader", "incoming", "publish", "ffmpeg", "ffprobe")
+	requireSetupCheck(t, onlyPlayback, "playback", "ok")
+	requireSetupCheck(t, onlyPlayback, "cms", "blocked")
+	if cms.Load() < 1 || device.Load() != 0 || library.Load() != 0 {
+		t.Fatal("playback probes must contact only the selected CMS")
+	}
+	onlySave := probe(setup.TestScope{Save: true}, "fntv", "cms", "playback")
+	requireSetupCheck(t, onlySave, "downloader", "blocked")
+	requireSetupCheck(t, onlySave, "publish", "pending")
+	if device.Load() < 1 || cms.Load() != 0 || library.Load() != 0 {
+		t.Fatal("save probes must contact only the selected downloader")
+	}
+	probe(setup.TestScope{Library: true}, "playback", "cms", "publish", "downloader")
+	if library.Load() < 1 || device.Load() != 0 || cms.Load() != 0 {
+		t.Fatal("library probes must contact only the selected library")
+	}
+	d.CMS = nil
+	d.ServeURL = ""
+	missing := probe(setup.TestScope{Playback: true})
+	requireSetupCheck(t, missing, "playback", "blocked")
+	requireSetupCheck(t, missing, "cms", "blocked")
+	c := changeSetup(t, a, "wrong-op", d)
+	if _, err := a.AdminPreview(ctx, c); !errors.Is(err, panel.ErrInvalid) {
+		t.Fatalf("preview accepted probe-only options: %v", err)
+	}
+	if _, err := a.AdminApply(ctx, c); !errors.Is(err, panel.ErrInvalid) {
+		t.Fatalf("apply accepted probe-only options: %v", err)
 	}
 }

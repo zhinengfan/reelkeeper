@@ -114,7 +114,7 @@ func TestDeploymentAddressWinsAcrossLibraryChecks(t *testing.T) {
 	if err := scanAfterSave(dir, doc).Notify(ctx, ""); err != nil {
 		t.Error(err)
 	}
-	probes := connectionChecks(ctx, &setup.Plan{Sources: doc, Vault: config.Credentials{DataDir: dir}}, setup.Draft{})
+	probes := connectionChecks(ctx, &setup.Plan{Sources: doc, Vault: config.Credentials{DataDir: dir}}, setup.TestScope{Library: true})
 	if len(probes) != 1 || probes[0].State != "ok" {
 		t.Errorf("setup: %+v", probes)
 	}

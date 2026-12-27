@@ -56,19 +56,22 @@ func existingAncestor(path string) (string, error) {
 	}
 }
 
-func storageChecks(ctx context.Context, dir string, opts *serveOptions, doc *config.Sources, write bool) []setupCheck {
+func storageChecks(ctx context.Context, dir string, opts *serveOptions, doc *config.Sources, scope setup.TestScope) []setupCheck {
 	media := strings.TrimSpace(opts.autoMediaRoot)
 	if media == "" {
 		media = doc.FNTv.MediaRoot
 	}
 	var result []setupCheck
-	if write {
+	if scope.WritePaths {
 		result = append(result, checkResult("snapshot", "", "snapshot_lock_or_xattr", store.ProbeSnapshotStorage(dir) == nil))
 	} else {
 		result = append(result, pendingCheck("snapshot", "", "write_test_required"))
 	}
-	if len(doc.CMS) > 0 {
+	if scope.Playback {
 		result = append(result, checkResult("playback", "", "player_address_required", resolveServeURL(opts.autoServeURL, doc.PlaybackSettings()).Valid))
+	}
+	if !scope.Playback && !scope.Save {
+		return result
 	}
 	root, err := libraryfile.NewRootGuard(media)
 	absolute, absErr := filepath.Abs(dir)
@@ -80,7 +83,12 @@ func storageChecks(ctx context.Context, dir string, opts *serveOptions, doc *con
 		capacity := checkResult("space", "", "space_unavailable", err == nil && free > 0)
 		capacity.FreeBytes = free
 		result = append(result, capacity)
-		if write {
+	}
+	if !scope.Save {
+		return result
+	}
+	if mediaOK {
+		if scope.WritePaths {
 			staging, err := existingAncestor(filepath.Join(absolute, "downloads", "staging"))
 			result = append(result, checkResult("publish", "", "hardlink_unavailable", err == nil && download.ProbeHardlink(staging, media) == nil))
 		} else {
@@ -101,6 +109,9 @@ func storageChecks(ctx context.Context, dir string, opts *serveOptions, doc *con
 		result = append(result, checkResult(kind, id, "directory_unreadable_or_overlapping", ok))
 	}
 	for _, d := range doc.Downloaders {
+		if d.Drain {
+			continue
+		}
 		checkPath("incoming", d.ID, d.SavePath)
 	}
 	for _, d := range doc.Drives {
@@ -156,48 +167,34 @@ func probeDevice(ctx context.Context, d config.Downloader, vault config.Credenti
 	return append(checks, check), adapter.Capabilities().Submit && check.State != "blocked"
 }
 
-func connectionChecks(ctx context.Context, p *setup.Plan, draft setup.Draft) []setupCheck {
+func connectionChecks(ctx context.Context, p *setup.Plan, scope setup.TestScope) []setupCheck {
 	ctx, cancel := context.WithTimeout(ctx, 35*time.Second)
 	defer cancel()
 	var checks []setupCheck
 	const timeout = 6 * time.Second
-	if p.Sources.BuiltinSearch {
-		probe := probeSearch(ctx, p.Sources, 12*time.Second)
-		check := checkResult("search", probe.Site, probe.Error, probe.OK)
-		if probe.OK && probe.Search.Partial {
-			check = pendingCheck("search", probe.Site, "search_partial")
-		}
-		checks = append(checks, check)
+	if scope.Save {
+		checks = append(checks, saveConnectionChecks(ctx, p, timeout)...)
 	}
-	for _, d := range p.Sources.Downloaders {
-		rows, _ := probeDevice(ctx, d, p.Vault)
-		checks = append(checks, rows...)
-	}
-	for _, d := range p.Sources.Drives {
-		if !d.Disabled && d.Official {
-			checks = append(checks, checkDrive(ctx, d, p.Vault))
+	if scope.Playback {
+		before := len(checks)
+		for _, site := range p.Sources.CMS {
+			if !site.Alive {
+				continue
+			}
+			reachable := false
+			for _, row := range checkCMSSource(ctx, site, timeout) {
+				reachable = reachable || row.OK
+			}
+			checks = append(checks, checkResult("cms", site.Key, "cms_unavailable", reachable))
+		}
+		if len(checks) == before {
+			checks = append(checks, checkResult("cms", "", "cms_required", false))
 		}
 	}
-	for _, site := range p.Sources.CMS {
-		if !site.Alive {
-			continue
-		}
-		reachable := false
-		for _, row := range checkCMSSource(ctx, site, timeout) {
-			reachable = reachable || row.OK
-		}
-		checks = append(checks, checkResult("cms", site.Key, "cms_unavailable", reachable))
-	}
-	for _, i := range p.Sources.Indexers {
-		if i.Disabled {
-			continue
-		}
-		result := checkIndex(ctx, i, p.Vault, timeout)
-		checks = append(checks, checkResult("indexer", i.ID, "search_failed", result.OK))
-	}
-	if base := fntvBase("", p.Sources); base != "" {
+	if scope.Library {
+		base := fntvBase("", p.Sources)
 		cfg, err := fntvWithCredentials(p.Vault, p.Sources, base)
-		if err == nil && (cfg.Token == "" || cfg.Signing == nil || cfg.Signing.APIKey == "" || cfg.Signing.Salt == "") {
+		if err == nil && (base == "" || cfg.Token == "" || cfg.Signing == nil || cfg.Signing.APIKey == "" || cfg.Signing.Salt == "") {
 			err = setup.ErrInvalid
 		}
 		if err == nil {
@@ -207,7 +204,7 @@ func connectionChecks(ctx context.Context, p *setup.Plan, draft setup.Draft) []s
 		}
 		checks = append(checks, checkResult("fntv", "", "library_authorization_required", err == nil))
 	}
-	if draft.Metadata != nil && !draft.Metadata.Revoke {
+	if scope.Metadata {
 		key, err := p.Vault.Value("tmdb", p.Sources.TMDBCredential, "api_key", "TMDB_API_KEY")
 		if err == nil && key != "" {
 			probe, cancel := context.WithTimeout(ctx, timeout)
@@ -215,6 +212,38 @@ func connectionChecks(ctx context.Context, p *setup.Plan, draft setup.Draft) []s
 			cancel()
 		}
 		checks = append(checks, checkResult("metadata", "", "metadata_key_unavailable", err == nil && key != ""))
+	}
+	return checks
+}
+
+func saveConnectionChecks(ctx context.Context, p *setup.Plan, timeout time.Duration) []setupCheck {
+	var checks []setupCheck
+	if p.Sources.BuiltinSearch {
+		probe := probeSearch(ctx, p.Sources, 12*time.Second)
+		check := checkResult("search", probe.Site, probe.Error, probe.OK)
+		if probe.OK && probe.Search.Partial {
+			check = pendingCheck("search", probe.Site, "search_partial")
+		}
+		checks = append(checks, check)
+	}
+	for _, d := range p.Sources.Downloaders {
+		if d.Drain {
+			continue
+		}
+		rows, _ := probeDevice(ctx, d, p.Vault)
+		checks = append(checks, rows...)
+	}
+	for _, d := range p.Sources.Drives {
+		if !d.Disabled && d.Official {
+			checks = append(checks, checkDrive(ctx, d, p.Vault))
+		}
+	}
+	for _, i := range p.Sources.Indexers {
+		if i.Disabled {
+			continue
+		}
+		result := checkIndex(ctx, i, p.Vault, timeout)
+		checks = append(checks, checkResult("indexer", i.ID, "search_failed", result.OK))
 	}
 	return checks
 }

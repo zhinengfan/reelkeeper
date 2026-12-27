@@ -256,6 +256,9 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 		}
 		return a.driveAuth(ctx, base, report, *d.DriveAuth, op, rec)
 	}
+	if (op == "test") != (d.Test != nil) {
+		return nil, panel.ErrInvalid
+	}
 	if d.Takeover != "" {
 		if !reflect.DeepEqual(d, setup.Draft{Takeover: d.Takeover}) {
 			return nil, panel.ErrInvalid
@@ -275,9 +278,9 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 	report.ChangedRules, report.ProtectedRules = p.ChangedRules, p.ProtectedRules
 	report.Stages = saveIntervals(p.Sources, a.saves.opts)
 	if op == "test" {
-		report.Checks = storageChecks(ctx, a.dir, a.saves.opts, p.Sources, d.TestPaths)
-		report.Checks = append(report.Checks, connectionChecks(ctx, p, d)...)
-		if d.Saving != nil && d.Saving.Follow {
+		report.Checks = storageChecks(ctx, a.dir, a.saves.opts, p.Sources, *d.Test)
+		report.Checks = append(report.Checks, connectionChecks(ctx, p, *d.Test)...)
+		if d.Test.Library && d.Saving != nil && d.Saving.Follow {
 			snap, err := readAccount(ctx, p)
 			report.Checks = append(report.Checks, checkResult("favorites", "", setupIssue(err), err == nil))
 			if err == nil {

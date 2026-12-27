@@ -91,7 +91,7 @@
       <div id="editor">
         <section>
           <h1 tabindex="-1">想怎么用 ReelKeeper？</h1>
-          <p>可以多选。这里的选择只展开相关设置，不会停用已有服务。</p>
+          <p>可多选。选择决定展开的设置和测试范围，不会停用已有服务。</p>
           <div class="choices">
             <label>
               <input type="checkbox" id="watch">
@@ -109,7 +109,7 @@
           <details id="media">
             <summary>媒体目录 <span>展开填写</span></summary>
             <label>媒体库根目录
-              <input name="media_root" data-path autocomplete="off" placeholder="/media/library">
+              <input name="media_root" data-path autocomplete="off" placeholder="/data/media">
             </label>
             <p class="hint">填写 ReelKeeper 能访问的绝对路径。请与配置目录、下载目录分开。</p>
           </details>
@@ -248,8 +248,9 @@
           <h1 tabindex="-1">测试与应用</h1>
           <div id="pending"></div>
           <div class="test-area">
-            <p>测试会连接已配置的服务并检查目录，不会提交下载。未确认或受阻的项目不影响保存其他设置。</p>
-            <label class="check"><input type="checkbox" id="test-paths">本次允许在专用测试目录创建并清理文件，检查硬链接、锁和扩展属性</label>
+            <p id="test-scope"></p>
+            <p class="hint">在第一步选择用途。展开作品识别或飞牛影视可单独检查授权。测试不会提交下载。</p>
+            <label class="check"><input type="checkbox" id="test-paths"><span id="write-scope"></span></label>
             <div class="actions">
               <button id="test">测试连接与环境</button>
               <button class="primary" id="preview">预览更改</button>

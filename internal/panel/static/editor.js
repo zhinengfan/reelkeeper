@@ -132,7 +132,7 @@ function validate(control) {
     fail(control, "ID 用字母或数字开头，只含字母、数字、点、下划线和短横线，最多 64 位。");
   }
   if (control.hasAttribute("data-path") && !absolutePath(value)) {
-    fail(control, "请填绝对目录，例如 /media/library。不要用根目录、相对路径或结尾的斜线。");
+    fail(control, "请填绝对目录，例如 /data/media。不要用根目录、相对路径或结尾的斜线。");
   }
   if (control.type === "url") {
     let url;

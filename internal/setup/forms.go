@@ -28,9 +28,17 @@ type Draft struct {
 	BuiltinSearch       *bool                     `json:"builtin_search,omitempty"`
 	Schedule            *Schedule                 `json:"schedule,omitempty"`
 	Saving              *Saving                   `json:"saving,omitempty"`
-	TestPaths           bool                      `json:"test_paths,omitempty"`
+	Test                *TestScope                `json:"test,omitempty"`
 	ConfirmRoutes       bool                      `json:"confirm_routes,omitempty"`
 	Takeover            string                    `json:"takeover,omitempty"`
+}
+
+type TestScope struct {
+	Playback   bool `json:"playback"`
+	Save       bool `json:"save"`
+	Library    bool `json:"library"`
+	Metadata   bool `json:"metadata"`
+	WritePaths bool `json:"write_paths"`
 }
 
 type CMS struct {

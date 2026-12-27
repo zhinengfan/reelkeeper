@@ -93,6 +93,7 @@ const reasons = {
   search_worker_missing: "内置搜索组件不可用，请检查安装。",
   search_worker_busy: "已有搜索在进行，请稍后重试。",
   search_timeout: "搜索超时，请稍后重试。",
+  cms_required: "在线播放需要至少一个已启用的 CMS 片源。请在资源与账号中添加或启用。",
   cms_unavailable: "片源不可用，请检查服务地址与访问权限。",
   library_authorization_required: "请检查飞牛影视地址、登录令牌和两项签名凭据。",
   metadata_key_unavailable: "无法查询作品资料，请检查 API 密钥和网络。",

@@ -175,6 +175,30 @@ function dirty() {
   return readDraft && Object.keys(readDraft()).length > 0;
 }
 
+function testScope(draft) {
+  const save = $("#keep").checked;
+  const follow = $("#saving [name=follow]").checked;
+  return {
+    playback: $("#watch").checked,
+    save,
+    library: !draft.library?.revoke && (!!draft.library || $("#library").open || (save && follow)),
+    metadata: !draft.metadata?.revoke && (!!draft.metadata || $("#metadata").open)
+  };
+}
+
+function showTestScope() {
+  const scope = testScope(readDraft());
+  const names = ["快照目录"];
+  if (scope.playback || scope.save) names.push("媒体目录");
+  if (scope.playback) names.push("在线播放");
+  if (scope.save) names.push("本地保存");
+  if (scope.library) names.push("飞牛影视");
+  if (scope.metadata) names.push("TMDB");
+  $("#test-scope").textContent = "本次将检查" + names.join("、") + "。";
+  $("#write-scope").textContent = "本次允许在专用目录创建并清理测试文件，检查" +
+    (scope.save ? "硬链接、锁和扩展属性" : "锁和扩展属性");
+}
+
 function updatePending() {
   const draft = readDraft();
   const keys = Object.keys(draft);
@@ -186,6 +210,7 @@ function updatePending() {
 
 function go(index) {
   step = index;
+  if (step === 3) showTestScope();
   workspace.querySelectorAll("#editor > section").forEach((box, i) => { box.hidden = i !== index; });
   workspace.querySelectorAll("nav button").forEach((node, i) => {
     if (i === index) node.setAttribute("aria-current", "step");
@@ -244,7 +269,7 @@ function mount(data, index) {
     if (binding) drive.open(binding);
   });
   $("#editor").onchange = event => {
-    if (!["watch", "keep", "selected", "test-paths"].includes(event.target.id) &&
+    if (!["selected", "test-paths"].includes(event.target.id) &&
         event.target.matches("select, [type=checkbox], [type=radio]")) changed();
   };
   $("#editor").oninput = event => {
@@ -309,11 +334,9 @@ function checkDraft(test) {
       }, review && "已核对受影响的规则，同意调整保存顺序");
     });
   }
-  if ($("#test-paths").checked) draft.test_paths = true;
+  draft.test = testScope(draft);
+  draft.test.write_paths = $("#test-paths").checked;
   $("#test-paths").checked = false;
-  if (!draft.metadata && [status.configured, status.managed].some(keys => keys?.includes("metadata.api_key"))) {
-    draft.metadata = {};
-  }
   $("#checks").replaceChildren();
   return perform("test", "正在测试连接与环境…", async () => {
     const report = await request("test", change(draft));
