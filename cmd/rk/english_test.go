@@ -60,6 +60,7 @@ var dataDeclarations = map[string][]string{
 	"internal/source/bt/media.go":         {"sampleMarkers", "sanitizeMediaName"},
 	"internal/source/bt/release_facts.go": {"trimReleaseSeparators"},
 	"internal/source/pan/download.go":     {"sanitizeMediaName"},
+	"internal/source/drive/quark.go":      {"quarkAuthMarkers"},
 	"internal/store/schema.go":            {"schemaStatements"},
 }
 

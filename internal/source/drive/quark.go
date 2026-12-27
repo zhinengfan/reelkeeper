@@ -15,6 +15,8 @@ import (
 // auth.md, file-share.md, file-saveas.md, file-ops.md and file-read.md.
 const quarkSkill = "1.0.26"
 
+var quarkAuthMarkers = [...]string{"未授权", "认证", "token"}
+
 func quarkProgress(line []byte) bool {
 	var msg struct {
 		Action, Type string
@@ -52,9 +54,13 @@ func quarkResult(out officialOutput, action string, dest any) error {
 					return nil
 				}
 			}
-			if *msg.Code < 0 && (strings.Contains(msg.Msg, "未授权") || strings.Contains(msg.Msg, "认证") ||
-				strings.Contains(strings.ToLower(msg.Msg), "token")) {
-				return ErrOfficialAuth
+			if *msg.Code < 0 {
+				message := strings.ToLower(msg.Msg)
+				for _, marker := range quarkAuthMarkers {
+					if strings.Contains(message, marker) {
+						return ErrOfficialAuth
+					}
+				}
 			}
 			return officialToolError(out)
 		}
