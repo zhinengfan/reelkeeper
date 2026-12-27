@@ -251,3 +251,60 @@ func TestAddingAfterPublicationRetainsCompletedSiblings(t *testing.T) {
 		}
 	}
 }
+
+type delayedSelection struct {
+	*selectAdapter
+	stale      []ExternalFile
+	rejections int
+}
+
+func (a *delayedSelection) SetFilePriority(ctx context.Context, h ExternalHandle, ids []int, priority int) error {
+	if a.writes > 0 {
+		a.rejections++
+		return bt.ErrCommandNotSent
+	}
+	a.stale = slices.Clone(a.fileMap[h.ID])
+	return a.selectAdapter.SetFilePriority(ctx, h, ids, priority)
+}
+
+func (a *delayedSelection) ListFiles(ctx context.Context, h ExternalHandle) ([]ExternalFile, error) {
+	if a.stale != nil {
+		files := a.stale
+		a.stale = nil
+		return files, nil
+	}
+	return a.selectAdapter.ListFiles(ctx, h)
+}
+
+func TestDelayedSelectionWithdrawal(t *testing.T) {
+	f, a := packFixture(t)
+	h := a.addPack(t, f, "A", 11, 14)
+	f.policy.cfg.MaxAttempts = 2
+	f.policy.cfg.PollInterval = time.Minute
+	f.cfg.Now = func() time.Time { return f.now }
+	d := &delayedSelection{selectAdapter: a}
+	f.cfg.Adapter = d
+	ids := packJobs(t, f, 12)
+	packStep(t, f, ids, 0)
+	j := packStep(t, f, ids, 0)
+	if j.State != registry.JobWaiting || strValue(j.ResumeState) != "searching" || d.rejections != 1 {
+		t.Fatalf("fallback=%s resume=%s withdrawals=%d", j.State, strValue(j.ResumeState), d.rejections)
+	}
+	for _, advance := range []time.Duration{0, time.Minute, time.Hour, time.Hour} {
+		f.now = f.now.Add(advance)
+		r := f.reopen(t)
+		if report, err := r.Recover(f.ctx); err != nil || len(report.Errors) > 0 {
+			t.Fatal(report.Errors, err)
+		}
+		if advance == 0 && d.rejections != 1 {
+			t.Fatal("retried the withdrawal before backoff expired")
+		}
+	}
+	receipt, err := f.runner(t).latestAttempt(f.ctx, j.ID)
+	if err != nil || receipt.SubmissionState != registry.SubmissionConfirmed || receipt.Rechecks != 2 || strValue(receipt.FailureClass) != "selection_pending" {
+		t.Fatalf("add=%s checks=%d hold=%s err=%v", receipt.SubmissionState, receipt.Rechecks, strValue(receipt.FailureClass), err)
+	}
+	if d.rejections != 2 || a.starts != 0 || a.submit != 1 || !torrentStopped(a.states[h].State) {
+		t.Fatalf("withdrawals=%d starts=%d adds=%d", d.rejections, a.starts, a.submit)
+	}
+}

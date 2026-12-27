@@ -488,12 +488,23 @@ func TestReadbackFailureCanUseAnotherPack(t *testing.T) {
 	if j.State != registry.JobWaiting || a.starts != 0 || j.ResumeState == nil || *j.ResumeState != "searching" {
 		t.Fatalf("failed confirmation did not switch: %+v", j)
 	}
-	f.cfg.Now = func() time.Time { return time.Unix(*j.NextAttemptAt, 0) }
+	rejected, err := f.runner(t).latestAttempt(f.ctx, j.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	due := time.Unix(*j.NextAttemptAt, 0)
+	f.cfg.Now = func() time.Time { return due }
 	a.ignore = false
 	packStep(t, f, ids, 0)
 	j = packStep(t, f, ids, 0)
 	if j.State != registry.JobDownloading || a.starts != 1 || a.submit != 2 || a.states[first].State != "stoppedDL" || !slices.Equal(a.selected(other), []int{12}) {
 		t.Fatalf("unsafe fallback job=%s starts=%d adds=%d selected=%v", j.State, a.starts, a.submit, a.selected(other))
+	}
+	a.fileMap[other][2].Progress = 1 // E12 in reversed file order
+	j = f.runUntil(t, f.runner(t), registry.JobCompleted, 9)
+	delete(a.states, first)
+	if err := f.st.ResolveSubmission(f.ctx, rejected.ID, j.Version, "ended"); err != nil {
+		t.Fatalf("cannot retire the stopped pack after replacement: %v", err)
 	}
 }
 

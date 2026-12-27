@@ -292,9 +292,15 @@ func (t *transfer) checkSpace(ctx context.Context, files []ExternalFile) error {
 	return nil
 }
 
-func (t *transfer) stoppedBeforeFirstStart(state ExternalState) bool {
-	return t != nil && t.row.Ownership == registry.TorrentOwnershipUnresolved &&
-		t.row.SelectionState == "staged" && torrentStopped(state.State) && t.owns(state)
+func (t *transfer) mayAbandonStagedSelection(state ExternalState) bool {
+	if t == nil || t.row.SelectionState != "staged" || !torrentStopped(state.State) || !t.owns(state) {
+		return false
+	}
+	// Once the add is confirmed, only finish a rejection already in progress.
+	// A later mismatch can be a manual edit in the downloader.
+	return t.row.Ownership == registry.TorrentOwnershipUnresolved || slices.ContainsFunc(t.bindings, func(b store.TorrentBinding) bool {
+		return b.SelectionPending && b.LedgerState == registry.AttemptEpisodeRejected
+	})
 }
 
 func (t *transfer) commandPending() bool {
@@ -345,10 +351,13 @@ func (r *Runner) confirmSelected(ctx context.Context, job registry.DownloadJob, 
 	}
 	// Only a proven stopped, never-started add can be abandoned. A lost
 	// start reply or a manual pause needs reconciliation, not a second add.
-	if t.stoppedBeforeFirstStart(state) &&
+	if t.mayAbandonStagedSelection(state) &&
 		(errors.Is(err, invalidSelection) || errors.Is(err, changedSelection) || errors.Is(err, unconfirmed) || errors.Is(err, selectionError("file_selection_unavailable"))) {
 		observed, inspectErr := t.inspect(ctx)
 		if inspectErr == nil && torrentStopped(observed.State) {
+			if err := t.confirmAdd(ctx, observed, false); err != nil {
+				return job, "confirm", err
+			}
 			return r.rejectFile(ctx, job, attempt, registry.DownloadAttemptEpisode{}, reason, true)
 		}
 	}
@@ -469,7 +478,7 @@ func (r *Runner) probeSharedAdd(ctx context.Context, job registry.DownloadJob, a
 
 func (t *transfer) unconfirmedAdd() int64 {
 	for _, b := range t.bindings {
-		if b.LedgerState != registry.AttemptEpisodeRejected && (b.SubmissionState == registry.SubmissionSubmitted || b.SubmissionState == registry.SubmissionUnknown) {
+		if b.SubmissionState == registry.SubmissionSubmitted || b.SubmissionState == registry.SubmissionUnknown {
 			return b.AttemptID
 		}
 	}
@@ -546,7 +555,7 @@ func (t *transfer) withdraw(ctx context.Context) error {
 		}
 		return ErrSelectionPending
 	}
-	if !t.stoppedBeforeFirstStart(state) || !(errors.Is(err, changedSelection) || errors.Is(err, invalidSelection)) {
+	if !t.mayAbandonStagedSelection(state) || !(errors.Is(err, changedSelection) || errors.Is(err, invalidSelection)) {
 		return err
 	}
 	for _, b := range t.bindings {

@@ -158,9 +158,9 @@ func (s *Store) PendingSelections(ctx context.Context, kind, instance string, ma
 	rows, err := s.db.QueryContext(ctx, `SELECT a.external_id FROM download_attempt a
  WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND a.failure_class='selection_pending' AND a.external_id IS NOT NULL
  AND NOT EXISTS (
-  SELECT 1 FROM download_attempt pending JOIN download_attempt_episode e ON e.attempt_id=pending.id
+  SELECT 1 FROM download_attempt pending
   WHERE pending.downloader_kind=a.downloader_kind AND pending.downloader_instance_id=a.downloader_instance_id
-   AND pending.external_id=a.external_id AND pending.submission_state IN ('submitted','unknown') AND e.state!='rejected')
+   AND pending.external_id=a.external_id AND pending.submission_state IN ('submitted','unknown'))
  GROUP BY a.external_id HAVING MAX(a.rechecks) < ? ORDER BY a.external_id`, kind, instance, maxChecks)
 	if err != nil {
 		return nil, err
@@ -178,11 +178,9 @@ func (s *Store) PendingSelections(ctx context.Context, kind, instance string, ma
 }
 
 func (s *Store) FinishSelection(ctx context.Context, t registry.DownloadTorrent) error {
-	_, err := s.db.ExecContext(ctx, `UPDATE download_attempt AS a SET failure_class=NULL,
- submission_state=CASE WHEN a.submission_state IN ('submitted','unknown') AND EXISTS (
- SELECT 1 FROM download_attempt_episode e WHERE e.attempt_id=a.id AND e.state='rejected'
- ) THEN 'failed' ELSE a.submission_state END
- WHERE downloader_kind=? AND downloader_instance_id=? AND external_id=? AND failure_class='selection_pending'`, t.DownloaderKind, t.DownloaderInstanceID, t.Infohash)
+	_, err := s.db.ExecContext(ctx, `UPDATE download_attempt SET failure_class=NULL
+ WHERE downloader_kind=? AND downloader_instance_id=? AND external_id=? AND failure_class='selection_pending'
+ AND submission_state IN ('pending','confirmed')`, t.DownloaderKind, t.DownloaderInstanceID, t.Infohash)
 	return err
 }
 
