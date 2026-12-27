@@ -5,6 +5,7 @@ package pan
 import (
 	"bytes"
 	"context"
+	"encoding/json"
 	"errors"
 	"flag"
 	"fmt"
@@ -28,6 +29,46 @@ import (
 )
 
 var offlineChild = flag.String("pan-fixture", "", "path to the offline search test executable")
+
+var installedChild = flag.String("pan-installed", "", "path to the bundled search executable")
+
+func TestInstalledPanSearchCatalog(t *testing.T) {
+	if *installedChild == "" {
+		t.Skip("run scripts/check-pansearch-linux.sh")
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), panwire.RoundTimeout)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, *installedChild, "--check")
+	cmd.Env = []string{}
+	raw, err := cmd.Output()
+	if err != nil {
+		t.Fatalf("bundled registry check: %v", err)
+	}
+	var got struct {
+		Commit, Protocol  string
+		Plugins, Channels int
+	}
+	if json.Unmarshal(raw, &got) != nil {
+		t.Fatal("invalid bundled registry response")
+	}
+	commit, rows := panwire.Catalog()
+	plugins, channels := 0, 0
+	for _, row := range rows {
+		if !row.Selectable() {
+			continue
+		}
+		if strings.HasPrefix(row.ID, "plugin:") {
+			plugins++
+		} else {
+			channels++
+		}
+	}
+	if commit == "" || got.Commit != commit || got.Protocol != panwire.Protocol() ||
+		got.Plugins != plugins || got.Channels != channels {
+		t.Fatal("installed search child and rk disagree on the upstream revision, protocol or selected registry")
+	}
+	t.Logf("commit=%s protocol=%s plugins=%d channels=%d", commit, got.Protocol, plugins, channels)
+}
 
 func TestPlaybackDuringPanSearch(t *testing.T) {
 	if *offlineChild == "" {

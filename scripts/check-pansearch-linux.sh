@@ -40,4 +40,5 @@ docker run "${limits[@]}" -e GOMAXPROCS=2 -v "$work/check:/check:ro" \
   -test.run '^TestFFmpegDriveHandoff$'
 docker run "${limits[@]}" -e GOMAXPROCS=2 -v "$work/check:/check:ro" \
   --entrypoint /check/playback "$name:full" -test.timeout=120s -test.v \
-  -test.run '^TestPlaybackDuringPanSearch$' -pan-fixture /check/rk-pansearch-fixture
+  -test.run '^Test(InstalledPanSearchCatalog|PlaybackDuringPanSearch)$' \
+  -pan-installed /usr/local/bin/rk-pansearch -pan-fixture /check/rk-pansearch-fixture
