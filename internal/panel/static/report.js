@@ -228,6 +228,7 @@ export function runtime(status) {
 }
 
 const healthStates = {
+  setup_required: "待初始化",
   ok: "正常", idle: "暂无待办", disabled: "已关闭", unknown: "待检查", stale: "已过期", degraded: "有异常",
   failed: "失败", unavailable: "不可用", missing: "暂无快照", unauthorized: "未授权", incomplete: "检查不完整",
   no_results: "无结果", timeout: "超时", missing_metadata: "缺少资料", capacity: "容量不足",
@@ -250,7 +251,7 @@ const nextSteps = {
 function healthBadge(state) {
   const label = Object.hasOwn(healthStates, state) ? healthStates[state] : "待核对";
   if (state === "ok" || state === "idle") return badge(label, "ok");
-  if (state === "disabled" || state === "no_results") return badge(label, "off");
+  if (state === "setup_required" || state === "disabled" || state === "no_results") return badge(label, "off");
   return badge(label, ["failed", "unauthorized", "verification_failed", "registration_failed"].includes(state) ? "blocked" : "pending");
 }
 
@@ -300,6 +301,10 @@ function snapshotHealth(box, s) {
 
 function businessHealth(box, health) {
   box.append(element("h2", "row", "业务健康", healthBadge(health.state)));
+  if (health.state === "setup_required") {
+    box.append(hint("首次配置完成并建立登记库后，服务会自动创建第一份快照。"));
+    return;
+  }
   const warnings = new Set(health.warnings || []);
   warnings.delete(health.snapshot?.capacity_reason);
   if (warnings.size) box.append(element("p", "issue", [...warnings].map(reason).join("")));

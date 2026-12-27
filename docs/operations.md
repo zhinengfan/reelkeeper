@@ -27,6 +27,7 @@ rk db snapshot --json
 
 运行 `rk status --json`，查看 `business_health`。即使关闭面板，也能从本地读取这些记录。`/health` 返回 HTTP 200 只表示进程存活。
 
+- `setup_required` 表示首次启动，登记库尚未建立。完成配置后，登记库就绪时会自动备份。已有数据库、快照、配置或检查历史的目录仍会报告登记库异常。
 - `stages` 按阶段、来源和账号列出最近尝试、最近成功、最近一次完整检查、连续失败次数和恢复时间。`idle` 表示检查完整且没有新待办。超过两个检查周期没有更新时，`stale` 为 `true`。缺少周期的历史来源探测按默认 15 分钟计算。
 - `oldest_waiting` 给出最早创建的等待任务。`next_retry_at` 给出等待队列中最早的重试时间。时间戳使用 Unix 秒。
 - `snapshot` 显示副本数量、最近成功时间和副本年龄。出现 `inventory_error` 时无法确认数量。`missing` 表示当前没有副本，`first_copy_failed` 表示还没成功创建第一份，`overdue` 表示最近一次成功已超过 24 小时。创建失败后查看 `reason`、`next_step` 和 `next_retry_at`。登记库不可用时命令仍返回非零退出码。

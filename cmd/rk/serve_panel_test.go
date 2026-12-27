@@ -133,6 +133,9 @@ func TestServeFirstSetupAndReopen(t *testing.T) {
 	pair()
 	var initial setupStatus
 	request("status", nil, 200, &initial)
+	if h := initial.BusinessHealth; h.State != "setup_required" || h.Snapshot.LastAttemptAt != 0 || len(h.Warnings) != 0 {
+		t.Fatalf("initial setup reported a registry fault: %+v", h)
+	}
 	change := panel.Change[setup.Draft]{RequestID: "first-setup", BaseRevision: initial.Revision, Draft: &setup.Draft{
 		CMS:      []setup.CMS{{ID: "local", URL: upstream.URL + "/api.php/provide/vod/"}},
 		ServeURL: "http://player.invalid:7570", MediaRoot: filepath.Join(parent, "media"),
@@ -154,12 +157,18 @@ func TestServeFirstSetupAndReopen(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		if view.RunningRevision == applied.Revision && view.Revision == applied.Revision {
-			break
+		if view.RunningRevision == applied.Revision && view.Revision == applied.Revision && view.BusinessHealth != nil {
+			snap := view.BusinessHealth.Snapshot
+			if snap.State == "failed" {
+				t.Fatalf("first backup failed: %+v", snap)
+			}
+			if snap.State == "ok" && snap.Count == 1 {
+				break
+			}
 		}
 		select {
 		case <-ctx.Done():
-			t.Fatal("service failed to activate the saved configuration")
+			t.Fatal("service failed to activate the saved configuration and back up the new registry")
 		case <-time.After(10 * time.Millisecond):
 		}
 	}

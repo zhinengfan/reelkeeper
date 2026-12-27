@@ -276,3 +276,23 @@ func TestSnapshotStatusDetectsChangedCopy(t *testing.T) {
 		t.Fatal("missing previous success or current failure", s)
 	}
 }
+
+func TestFirstSetupCannotHideRegistryLoss(t *testing.T) {
+	for _, name := range []string{"sources.yaml", "registry.db-wal", "db-snapshots", "downloads"} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, name)
+			if filepath.Ext(name) == "" {
+				if err := os.Mkdir(path, 0700); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.WriteFile(path, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			h := readBusinessHealth(context.Background(), dir, time.Now())
+			if h.State != "degraded" || !slices.Contains(h.Warnings, "registry_unavailable") {
+				t.Fatalf("history at %s treated as fresh: %+v", name, h)
+			}
+		})
+	}
+}

@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"errors"
+	"os"
 	"path/filepath"
 	"slices"
 	"time"
@@ -55,8 +56,39 @@ func readBusinessHealth(ctx context.Context, dir string, now time.Time) health.R
 	return result
 }
 
+// Only the control sockets and disabled timer history may exist before setup.
+// Even an empty backup directory is enough to warrant a missing-registry alarm.
+func awaitingSetup(dir string, h healthHistory) bool {
+	if h.Snapshot.LastAttemptAt != 0 || len(h.VerifiedFiles) > 0 {
+		return false
+	}
+	for _, row := range h.Stages {
+		if row.State != "disabled" || row.LastAttemptAt != 0 {
+			return false
+		}
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return false
+	}
+	for _, entry := range entries {
+		switch entry.Name() {
+		case "agent", "control", "runtime-health":
+			if !entry.IsDir() {
+				return false
+			}
+		default:
+			return false
+		}
+	}
+	return true
+}
+
 func collectBusinessHealth(ctx context.Context, db *sql.DB, dir string, now time.Time, probes map[string][]statusProbe) health.Report {
 	h, err := loadHealth(dir)
+	if db == nil && err == nil && awaitingSetup(dir, h) {
+		return health.Report{State: "setup_required", Stages: h.Stages, Snapshot: health.Snapshot{State: "setup_required"}}
+	}
 	b := health.Report{Stages: h.Stages, Snapshot: readSnapshotHealth(ctx, db, dir, now, h)}
 	if err != nil {
 		b.Warnings = append(b.Warnings, "health_history_unavailable")

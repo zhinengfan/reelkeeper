@@ -6,6 +6,7 @@ import (
 	"errors"
 	"log"
 	"os"
+	"path/filepath"
 	"syscall"
 	"time"
 
@@ -199,6 +200,19 @@ func startSnapshotLoop(ctx context.Context, dir string) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
+		if h, err := loadHealth(dir); err == nil && awaitingSetup(dir, h) {
+			path := filepath.Join(dir, "registry.db")
+			for {
+				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+					break
+				}
+				select {
+				case <-ctx.Done():
+					return
+				case <-time.After(2 * time.Second):
+				}
+			}
+		}
 		s := snapshotScheduler{dir: dir}
 		for ctx.Err() == nil {
 			next := s.run(ctx, time.Now)
