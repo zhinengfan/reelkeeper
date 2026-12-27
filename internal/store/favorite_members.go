@@ -266,6 +266,7 @@ func applyFavorites(ctx context.Context, tx *sql.Tx, state registry.FavoriteSync
 			result.Pending++
 		}
 		if !reflect.DeepEqual(previous[m.EntryID], m) {
+			result.membersChanged = true
 			if err := putFavoriteMember(ctx, tx, m); err != nil {
 				return false, err
 			}
@@ -273,6 +274,7 @@ func applyFavorites(ctx context.Context, tx *sql.Tx, state registry.FavoriteSync
 		delete(previous, m.EntryID)
 	}
 	for id := range previous {
+		result.membersChanged = true
 		if _, err := tx.ExecContext(ctx, `DELETE FROM favorite_member WHERE generation=? AND entry_id=?`, state.Generation, id); err != nil {
 			return false, err
 		}

@@ -105,7 +105,7 @@ func (s *Store) episodeGrant(ctx context.Context, tx *sql.Tx, key registry.Episo
 		if err != nil {
 			return d, err
 		}
-		if *intent.FavoriteGeneration != state.Generation || !s.favorites.trusted(state) {
+		if *intent.FavoriteGeneration != state.Generation || s.favorites.trustedSince(state) == 0 {
 			d.Reason = FavoriteSyncRequired
 			if state.Reason != "" {
 				d.Reason = state.Reason

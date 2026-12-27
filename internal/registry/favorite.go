@@ -66,16 +66,18 @@ type FavoriteVersion struct {
 }
 
 type FavoriteSync struct {
-	Generation  int64          `db:"generation"`
-	ServerID    string         `db:"server_id"`
-	SubjectID   string         `db:"subject_id"`
-	Policy      FavoritePolicy `db:"policy"`
-	Revision    int64          `db:"revision"`
-	Completed   int64          `db:"completed"`
-	Reason      string         `db:"reason"`
-	LastAttempt int64          `db:"last_attempt"`
-	LastSuccess int64          `db:"last_success"`
-	ClosedAt    *int64         `db:"closed_at"`
+	// First verified revision of the current, unchanged membership in this process.
+	TrustedSince int64          `db:"-" json:"-"`
+	Generation   int64          `db:"generation"`
+	ServerID     string         `db:"server_id"`
+	SubjectID    string         `db:"subject_id"`
+	Policy       FavoritePolicy `db:"policy"`
+	Revision     int64          `db:"revision"`
+	Completed    int64          `db:"completed"`
+	Reason       string         `db:"reason"`
+	LastAttempt  int64          `db:"last_attempt"`
+	LastSuccess  int64          `db:"last_success"`
+	ClosedAt     *int64         `db:"closed_at"`
 }
 
 func (s FavoriteSync) Version() FavoriteVersion {

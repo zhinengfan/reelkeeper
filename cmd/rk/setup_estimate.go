@@ -31,7 +31,7 @@ type followEstimate struct {
 	Blocked     map[string]int `json:"blocked"`
 }
 
-func (a *setupApplication) estimateTakeover(ctx context.Context, st *store.Store, base *rules.Snapshot, p store.FavoritePreview) (*followEstimate, string, error) {
+func (a *setupApplication) estimateTakeover(ctx context.Context, st *store.Store, base *rules.Snapshot, p store.FavoritePreview, trustedSince int64) (*followEstimate, string, error) {
 	raw := base.Files[rules.SourcesFile]
 	doc, err := config.ParseSources(raw)
 	if err != nil || !doc.SyncUserStateEnabled() || resolveSourcesPath(a.saves.global, a.saves.opts.sources) != filepath.Join(a.dir, rules.SourcesFile) {
@@ -90,7 +90,9 @@ func (a *setupApplication) estimateTakeover(ctx context.Context, st *store.Store
 	}
 	e.Unknown += len(unknown)
 	e.Episodes = len(keys)
-	// Counts alone cannot distinguish a swap of two eligible episodes.
+	// Only the review digest spans identical polls. ConfirmFavoriteTakeover
+	// checks the latest revision and the actual members again.
+	p.Version.Revision = trustedSince
 	b, err := json.Marshal(struct {
 		Revision  string
 		MediaRoot string

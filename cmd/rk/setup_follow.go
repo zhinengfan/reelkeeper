@@ -17,14 +17,16 @@ import (
 )
 
 type followView struct {
-	Reason      string               `json:"reason,omitempty"`
-	Count       int                  `json:"count"`
-	Ignored     int                  `json:"ignored"`
-	Unmatched   int                  `json:"unmatched"`
-	LastSuccess int64                `json:"last_success,omitempty"`
-	Takeover    string               `json:"takeover,omitempty"`
-	Plans       []store.FavoritePlan `json:"plans,omitempty"`
-	Estimate    *followEstimate      `json:"estimate,omitempty"`
+	reviewVersion registry.FavoriteVersion
+	trustedSince  int64
+	Reason        string               `json:"reason,omitempty"`
+	Count         int                  `json:"count"`
+	Ignored       int                  `json:"ignored"`
+	Unmatched     int                  `json:"unmatched"`
+	LastSuccess   int64                `json:"last_success,omitempty"`
+	Takeover      string               `json:"takeover,omitempty"`
+	Plans         []store.FavoritePlan `json:"plans,omitempty"`
+	Estimate      *followEstimate      `json:"estimate,omitempty"`
 }
 
 func readAccount(ctx context.Context, p *setup.Plan) (registry.FavoriteSnapshot, error) {
@@ -122,7 +124,8 @@ func (a *setupApplication) favoriteStatus(ctx context.Context) *followView {
 		if err != nil {
 			return err
 		}
-		v.Estimate, v.Takeover, err = a.estimateTakeover(ctx, st, base, p)
+		v.reviewVersion, v.trustedSince = p.Version, state.TrustedSince
+		v.Estimate, v.Takeover, err = a.estimateTakeover(ctx, st, base, p, v.trustedSince)
 		if err != nil {
 			v.Reason = setupIssue(err)
 			return nil
@@ -174,11 +177,11 @@ func (a *setupApplication) takeover(ctx context.Context, base *rules.Snapshot, r
 	}
 	defer st.Close()
 	p, err := st.PreviewFavoriteTakeover(ctx)
-	if err != nil {
+	if err != nil || p.Version != v.reviewVersion {
 		return nil, panel.ErrConflict
 	}
 	stillCurrent := func() bool {
-		_, digest, err := a.estimateTakeover(ctx, st, current, p)
+		_, digest, err := a.estimateTakeover(ctx, st, current, p, v.trustedSince)
 		return err == nil && digest == id
 	}
 	if !stillCurrent() {

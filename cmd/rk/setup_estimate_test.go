@@ -414,3 +414,63 @@ func TestFavoriteEstimateCountsOnlyNewlyAllowedSeasons(t *testing.T) {
 		t.Fatal("counted pre-existing season or manual decisions as new takeover work")
 	}
 }
+
+func TestFavoriteEstimateRemainsValidAcrossRoutineSync(t *testing.T) {
+	ctx := context.Background()
+	a, st, _, reads := estimateFixture(t, nil)
+	view := adminStatus(t, a).Favorites
+	initial, err := st.FavoriteStatus(ctx)
+	if err != nil || view == nil || view.Takeover == "" {
+		t.Fatal("no verified estimate", err)
+	}
+	c := changeSetup(t, a, "after-sync", setup.Draft{Takeover: view.Takeover})
+	for range 3 {
+		if _, err = st.ReconcileFavorites(ctx, estimateFeed); err != nil {
+			t.Fatal(err)
+		}
+		raw, err := a.AdminPreview(ctx, c)
+		if err != nil || raw.(setupReport).Favorites.Takeover != view.Takeover || reads.Load() != 1 {
+			t.Fatal("unchanged poll expired the review or contacted the library", err)
+		}
+	}
+	after, err := st.FavoriteStatus(ctx)
+	if err != nil || after.Revision <= initial.Revision {
+		t.Fatal("poll did not advance", err)
+	}
+	applySetup(t, a, c)
+	if plans, err := st.ListSaveIntents(ctx, 52, true); err != nil || len(plans) != 1 || reads.Load() != 2 {
+		t.Fatal("confirmation missed the live check", err)
+	}
+}
+
+func TestFavoriteEstimateExpiresWhenTrustOrMembersChange(t *testing.T) {
+	for _, kind := range []string{"outage", "membership"} {
+		t.Run(kind, func(t *testing.T) {
+			ctx := context.Background()
+			a, st, _, reads := estimateFixture(t, nil)
+			before := adminStatus(t, a).Favorites.Takeover
+			_, err := st.ReconcileFavorites(ctx, func(ctx context.Context) (registry.FavoriteSnapshot, error) {
+				if kind == "outage" {
+					return registry.FavoriteSnapshot{}, store.ErrFavoriteUnavailable
+				}
+				snap, _ := estimateFeed(ctx)
+				snap.Entries = append(snap.Entries, registry.FavoriteEntry{EntryID: "temporary", MediaType: "tv"})
+				snap.Total++
+				return snap, nil
+			})
+			if kind == "outage" && !errors.Is(err, store.ErrFavoriteUnavailable) || kind == "membership" && err != nil {
+				t.Fatal(err)
+			}
+			if _, err = st.ReconcileFavorites(ctx, estimateFeed); err != nil {
+				t.Fatal(err)
+			}
+			fresh := adminStatus(t, a).Favorites.Takeover
+			if fresh == "" || fresh == before {
+				t.Fatal("stale review survived a break in continuity")
+			}
+			if _, err = a.AdminApply(ctx, changeSetup(t, a, "old", setup.Draft{Takeover: before})); !errors.Is(err, panel.ErrConflict) || reads.Load() != 1 {
+				t.Fatal("stale takeover reached the service", err)
+			}
+		})
+	}
+}

@@ -32,19 +32,25 @@ var (
 // preserves the baseline but cannot inherit proof of a live login.
 type favoriteSession struct {
 	mu    sync.Mutex
-	proof atomic.Pointer[registry.FavoriteVersion]
+	proof atomic.Pointer[favoriteProof]
+}
+
+type favoriteProof struct {
+	version registry.FavoriteVersion
+	since   int64
 }
 
 type FavoriteReader func(context.Context) (registry.FavoriteSnapshot, error)
 
 type FavoriteResult struct {
-	Version       registry.FavoriteVersion `json:"version"`
-	Reason        string                   `json:"reason,omitempty"`
-	Count         int                      `json:"count"`
-	Pending       int                      `json:"pending"`
-	Created       int                      `json:"created"`
-	Ended         int                      `json:"ended"`
-	ChangedTitles []int64                  `json:"changed_titles,omitempty"`
+	Version        registry.FavoriteVersion `json:"version"`
+	Reason         string                   `json:"reason,omitempty"`
+	Count          int                      `json:"count"`
+	Pending        int                      `json:"pending"`
+	Created        int                      `json:"created"`
+	Ended          int                      `json:"ended"`
+	ChangedTitles  []int64                  `json:"changed_titles,omitempty"`
+	membersChanged bool
 }
 
 type FavoritePlan struct {
@@ -112,15 +118,21 @@ func (s *Store) FavoriteStatus(ctx context.Context) (registry.FavoriteSync, erro
 		return registry.FavoriteSync{Reason: FavoriteDisabled}, err
 	}
 	state, err := currentFavorite(ctx, s.db)
-	if err == nil && state.Reason == "" && !s.favorites.trusted(state) {
-		state.Reason = FavoriteSyncRequired
+	if err == nil && state.Reason == "" {
+		state.TrustedSince = s.favorites.trustedSince(state)
+		if state.TrustedSince == 0 {
+			state.Reason = FavoriteSyncRequired
+		}
 	}
 	return state, err
 }
 
-func (f *favoriteSession) trusted(state registry.FavoriteSync) bool {
+func (f *favoriteSession) trustedSince(state registry.FavoriteSync) int64 {
 	v := f.proof.Load()
-	return v != nil && state.Reason == "" && state.Completed > 0 && state.Completed == state.Revision && *v == state.Version()
+	if v != nil && state.Reason == "" && state.Completed > 0 && state.Completed == state.Revision && v.version == state.Version() {
+		return v.since
+	}
+	return 0
 }
 
 // EnableFavoriteFollow is an explicit owner action. Retrying the same
@@ -318,8 +330,11 @@ WHERE generation=? AND revision=? AND closed_at IS NULL`, result.Reason, result.
 		}
 		return result, err
 	}
-	proof := result.Version
-	s.favorites.proof.Store(&proof)
+	since := state.TrustedSince
+	if since == 0 || result.membersChanged || len(result.ChangedTitles) > 0 {
+		since = result.Version.Revision
+	}
+	s.favorites.proof.Store(&favoriteProof{version: result.Version, since: since})
 	if conflict {
 		return result, ErrVersionConflict
 	}
