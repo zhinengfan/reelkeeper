@@ -40,6 +40,17 @@ func (s *saveStatus) applyPolicy(policy rules.DownloadRules) {
 	}
 }
 
+func (s *saveStatus) blockDownload(err error) {
+	reason := "download_config_invalid"
+	if errors.Is(err, errNoBTSource) {
+		reason = "downloader_required"
+	}
+	s.Download.block(reason)
+	if s.Plan.Interval > 0 {
+		s.Plan.block(reason)
+	}
+}
+
 func (s *stageStatus) block(reason string) {
 	s.Interval, s.Seconds, s.Reason, s.Next, s.Running = 0, 0, reason, 0, false
 }
@@ -374,15 +385,8 @@ func (c *saveController) build(ctx context.Context) *saveCycle {
 		SavePath: opts.downloadSavePath, Category: opts.downloadCategory,
 	})
 	if err != nil {
-		reason := "download_config_invalid"
-		if errors.Is(err, errNoBTSource) {
-			reason = "downloader_required"
-		}
-		cycle.status.Download.block(reason)
-		if cycle.status.Plan.Interval > 0 {
-			cycle.status.Plan.block(reason)
-		}
-		log.Printf("rk serve: save execution unavailable (%s)", reason)
+		cycle.status.blockDownload(err)
+		log.Printf("rk serve: save execution unavailable (%s)", cycle.status.Download.Reason)
 		return cycle
 	}
 	cycle.ops = runner

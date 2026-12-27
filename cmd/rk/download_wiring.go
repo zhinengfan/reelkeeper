@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"path/filepath"
+	"slices"
 	"strings"
 	"time"
 
@@ -51,6 +52,21 @@ type downloadWiringResult struct {
 	Summary    string
 }
 
+func downloadDestination(sources *config.Sources, mediaRoot string) (string, error) {
+	if len(sources.BT) == 0 && len(sources.Downloaders) == 0 &&
+		!slices.ContainsFunc(sources.Drives, func(d config.Drive) bool { return !d.Disabled }) {
+		return "", errNoBTSource
+	}
+	mediaRoot = strings.TrimSpace(mediaRoot)
+	if mediaRoot == "" {
+		mediaRoot = strings.TrimSpace(sources.FNTv.MediaRoot)
+	}
+	if !filepath.IsAbs(mediaRoot) {
+		return "", errors.New("download wiring: media root must be an absolute path (--media-root or fntv.media_root)")
+	}
+	return filepath.Clean(mediaRoot), nil
+}
+
 func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWiringResult, error) {
 	var result downloadWiringResult
 	if deps.Policy == nil || deps.Store == nil {
@@ -61,18 +77,10 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 	if err != nil {
 		return nil, result, invalidArgument("download wiring: %s: %w", sourcesPath, err)
 	}
-	if len(sources.BT) == 0 && len(sources.Downloaders) == 0 && len(sources.Drives) == 0 {
-		return nil, result, errNoBTSource
+	mediaRoot, err := downloadDestination(sources, deps.MediaRoot)
+	if err != nil {
+		return nil, result, err
 	}
-
-	mediaRoot := strings.TrimSpace(deps.MediaRoot)
-	if mediaRoot == "" {
-		mediaRoot = strings.TrimSpace(sources.FNTv.MediaRoot)
-	}
-	if mediaRoot == "" || !filepath.IsAbs(mediaRoot) {
-		return nil, result, errors.New("download wiring: media root must be an absolute path (--media-root or fntv.media_root)")
-	}
-	mediaRoot = filepath.Clean(mediaRoot)
 
 	timeout := deps.Timeout
 	if timeout <= 0 {

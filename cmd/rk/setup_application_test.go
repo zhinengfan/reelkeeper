@@ -316,3 +316,50 @@ func TestSetupImmediateCheck(t *testing.T) {
 		t.Fatal("scheduled against an outdated configuration", err)
 	}
 }
+
+func TestAdminPreviewRequiresActiveDestination(t *testing.T) {
+	ctx := context.Background()
+	for _, tc := range []struct {
+		name         string
+		intent       bool
+		disableDrive bool
+	}{
+		{name: "manual"},
+		{name: "scheduled", intent: true},
+		{name: "disabled_drive", intent: true, disableDrive: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			a := fixtureSetup(t)
+			draft := setup.Draft{
+				MediaRoot: t.TempDir(),
+				Saving:    &setup.Saving{Manual: true, Intent: tc.intent, Kinds: []string{"pan"}, Preferred: "2160p", Minimum: "1080p"},
+				Schedule:  &setup.Schedule{Enabled: true, TimeZone: "UTC"},
+			}
+			if tc.disableDrive {
+				draft.Drives = []setup.Drive{{ID: "disk", Provider: "aliyun", Root: t.TempDir(), Disabled: true}}
+			}
+			change := changeSetup(t, a, "preview", draft)
+			raw, err := a.AdminPreview(ctx, change)
+			if err != nil || raw.(setupReport).Reason != "" {
+				t.Fatal("preview failed", err, raw)
+			}
+			preview := raw.(setupReport).Stages
+			if files, err := os.ReadDir(a.dir); err != nil || len(files) != 0 {
+				t.Fatal("preview touched the config directory", err)
+			}
+			applySetup(t, a, change)
+			cycle := a.saves.build(ctx)
+			defer cycle.stack.Close()
+			actual := cycle.status
+			wantPlan := "downloader_required"
+			if !tc.intent {
+				wantPlan = "download_auto_disabled"
+			}
+			if preview.Plan != actual.Plan || preview.Download != actual.Download ||
+				preview.Download.Reason != "downloader_required" || preview.Plan.Reason != wantPlan ||
+				preview.Download.Seconds != 0 || preview.Plan.Seconds != 0 {
+				t.Errorf("preview=%+v actual=%+v", preview, actual)
+			}
+		})
+	}
+}

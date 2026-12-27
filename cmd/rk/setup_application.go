@@ -188,6 +188,11 @@ func (a *setupApplication) prepare(base *rules.Snapshot, d setup.Draft) (*setup.
 			return err
 		}
 		stages.applyPolicy(policy.DownloadConfig())
+		if stages.Download.Interval > 0 {
+			if _, err := downloadDestination(plan.Sources, a.saves.opts.autoMediaRoot); err != nil {
+				stages.blockDownload(err)
+			}
+		}
 		return nil
 	})
 	if err != nil {
