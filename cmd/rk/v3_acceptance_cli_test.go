@@ -393,3 +393,59 @@ func TestV3AcceptanceUnavailableDefault(t *testing.T) {
 		t.Fatal("new tasks did not return to the configured default")
 	}
 }
+
+func TestV3AcceptanceEndRejectedTorrentAfterFallback(t *testing.T) {
+	rel := v3TorrentWithVideo("2160p", "S02E02 720p\n", 1, 2, 3)
+	f := newV3Run(t, false, rel)
+	f.follow(t, 2)
+	good := f.deliver(t, "quark", 2, "1080p", "1080p")
+	f.plan(t, 2)
+	running := f.until(t, map[int]registry.JobState{2: registry.JobDownloading})[2]
+	old, _ := f.attempt(t, running)
+	f.a.finish(t, rel, 1)
+	done := f.until(t, map[int]registry.JobState{2: registry.JobCompleted})[2]
+	attempts, err := f.stack.store.ListAttempts(f.ctx, done.ID)
+	if err != nil || len(attempts) != 2 || attempts[1].ID != old.ID {
+		t.Fatalf("missing earlier attempt: %v", err)
+	}
+	current := attempts[0]
+	rejected, err := f.stack.store.ListAttemptEpisodes(f.ctx, old.ID)
+	if err != nil || len(rejected) != 1 || rejected[0].State != registry.AttemptEpisodeRejected ||
+		current.DownloaderKind != "pan" || done.AttemptNo != old.Generation+1 {
+		t.Fatalf("expected a rejected BT file followed by a drive handoff: %v", err)
+	}
+	resolve := func(id, version int64, outcome string) error {
+		return f.downloadCLI(t, "resolve", "--attempt", fmt.Sprint(id), "--if-version", fmt.Sprint(version), "--outcome", outcome)
+	}
+	f.a.mu.Lock()
+	f.a.transfers[rel.hash].state = ""
+	f.a.mu.Unlock()
+	if resolve(old.ID, running.Version, "ended") == nil || resolve(old.ID, done.Version, "not_sent") == nil ||
+		resolve(current.ID, done.Version, "ended") == nil ||
+		!errors.Is(f.stack.store.CheckTorrentInstance(f.ctx, "b", rel.hash), store.ErrExists) {
+		t.Fatal("wrong version, outcome or channel released a receipt")
+	}
+	if err := resolve(old.ID, done.Version, "ended"); err != nil {
+		t.Fatal(err)
+	}
+	ended, err := f.stack.store.GetAttempt(f.ctx, old.ID)
+	if err != nil || ended.SubmissionState != registry.SubmissionConfirmed || derefString(ended.FailureClass) != "operator_ended" {
+		t.Fatalf("missing original receipt or operator decision: %v", err)
+	}
+	ledger, err := f.stack.store.ListAttemptEpisodes(f.ctx, old.ID)
+	if err != nil || !reflect.DeepEqual(ledger, rejected) {
+		t.Fatalf("rejection evidence changed: %v", err)
+	}
+	f.rules(t, v3Rules("bt", "1080p"))
+	f.open(t, "b")
+	f.sync(t)
+	f.episode(t, 3, strPtr("20240101"))
+	f.plan(t, 3)
+	jobs := f.until(t, map[int]registry.JobState{2: registry.JobCompleted, 3: registry.JobDownloading})
+	f.b.checkStart(t, rel, 2)
+	after, err := f.stack.store.GetAttempt(f.ctx, current.ID)
+	if err != nil || !reflect.DeepEqual(current, after) || !reflect.DeepEqual(done, jobs[2]) {
+		t.Fatal("ending the rejected attempt modified the replacement")
+	}
+	f.library(t, map[string]string{"Harbor Lights S02E02.1080p.mp4": good}, 1)
+}

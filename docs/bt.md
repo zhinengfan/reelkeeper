@@ -216,7 +216,7 @@ rk download list --tmdb 123 --json
 
 只有管理员掌握独立证据时才可使用 `rk download resolve --attempt 9 --if-version 3 --outcome not_sent`，替换为实际尝试编号和任务版本。`not_sent` 表示确认从未发出，`ended` 表示确认外部动作已经结束。这会释放对应占位，不会停止外部任务或删除文件。证据不足时保持等待。
 
-已入库的 BT 合集即使在原机上查不到，也仍绑定原机。确认原机任务已结束并移除后，按每集当前的尝试编号和版本分别执行 `rk download resolve --attempt 9 --if-version 3 --outcome ended`。同一包中仍有任务在跑、回执待核对或文件待登记时，请先处理这些任务。解除最后一条绑定后，新集才可在另一台下载器使用同一个包。已完成任务的回执、正片和登记都会保留。
+已入库剧集用过的 BT 合集即使在原机上查不到，也仍绑定原机。确认原机任务已结束并移除后，用每集对应的 BT 尝试编号和任务当前版本分别执行 `rk download resolve --attempt 9 --if-version 3 --outcome ended`。如果这集的 BT 文件验片失败，后来从网盘补齐，`--attempt` 仍填原来的 BT 尝试编号。同一包中仍有任务在跑、回执待核对或文件待登记时，请先处理这些任务。解除最后一条绑定后，新集才可在另一台下载器使用同一个包。已完成任务的回执、正片和登记都会保留。
 
 处理跟随收藏的任务时，单独运行 `rk download run --once`、`rk download reconcile` 或 `rk download retry` 会向飞牛重新核对收藏。无法确认账号或清单时，跟随任务暂停派发，独立的手动任务仍可继续。查询、取消和核对回执无需刷新收藏。
 

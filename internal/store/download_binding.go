@@ -156,17 +156,21 @@ WHERE attempt_id=? AND state IN ('submitted','unknown')`, a.ID); err != nil {
 
 func requireCompletedTorrent(ctx context.Context, tx *sql.Tx, j registry.DownloadJob, a registry.DownloadAttempt) error {
 	if a.DownloaderKind != "bt" || a.DownloaderInstanceID == "" || a.ExternalID == nil || *a.ExternalID == "" ||
-		a.Generation != j.AttemptNo || a.SubmissionState != registry.SubmissionConfirmed || a.FailureClass != nil {
+		a.Generation > j.AttemptNo || a.SubmissionState != registry.SubmissionConfirmed || a.FailureClass != nil {
 		return ErrInvalidTransition
 	}
 	var ready bool
 	err := tx.QueryRowContext(ctx, `SELECT
  EXISTS(SELECT 1 FROM download_torrent WHERE downloader_kind='bt' AND downloader_instance_id=? AND infohash=?
  AND ownership='managed' AND selection_state IN ('','running','stopped'))
- AND EXISTS(SELECT 1 FROM library_ingest WHERE attempt_id=? AND state='committed' AND tmdb_id=? AND season=? AND episode=?)
+ AND EXISTS(SELECT 1 FROM library_ingest i JOIN download_attempt current ON current.id=i.attempt_id
+ WHERE current.job_id=? AND current.generation=? AND i.state='committed' AND i.tmdb_id=? AND i.season=? AND i.episode=?
+ AND (current.id=? OR EXISTS(SELECT 1 FROM download_attempt_episode e
+ WHERE e.attempt_id=? AND e.season=i.season AND e.episode=i.episode AND e.state='rejected')))
  AND NOT EXISTS(SELECT 1 FROM download_attempt a JOIN download_job j ON j.id=a.job_id
  WHERE a.downloader_kind='bt' AND a.external_id=? AND `+openTorrentWork+`)`,
-		a.DownloaderInstanceID, a.ExternalID, a.ID, j.TMDBID, j.Season, j.Episode, a.ExternalID).Scan(&ready)
+		a.DownloaderInstanceID, a.ExternalID, j.ID, j.AttemptNo, j.TMDBID, j.Season, j.Episode,
+		a.ID, a.ID, a.ExternalID).Scan(&ready)
 	if err != nil {
 		return err
 	}
