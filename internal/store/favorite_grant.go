@@ -165,21 +165,6 @@ func (s *Store) FavoriteRetention(ctx context.Context, artifactID int64) (regist
 	return r, err
 }
 
-// ReleaseFavoriteRetention requires the task ID as well as the artifact ID:
-// an upgrade can replace the bytes without changing the artifact ID.
-func (s *Store) ReleaseFavoriteRetention(ctx context.Context, artifactID, expectedTaskID int64) error {
-	res, err := s.db.ExecContext(ctx, `DELETE FROM artifact_retention WHERE artifact_id=?
-AND EXISTS(SELECT 1 FROM artifact WHERE id=artifact_id AND task_id=?)`, artifactID, expectedTaskID)
-	if err != nil {
-		return err
-	}
-	n, err := res.RowsAffected()
-	if err == nil && n == 0 {
-		return ErrVersionConflict
-	}
-	return err
-}
-
 // SaveProtected checks a single coordinate, or the whole title for (0, 0).
 // Destructive operations repeat this check under the writer reservation.
 func (s *Store) SaveProtected(ctx context.Context, tmdbID int64, season, episode int) (bool, error) {
@@ -187,6 +172,16 @@ func (s *Store) SaveProtected(ctx context.Context, tmdbID int64, season, episode
 }
 
 func saveProtected(ctx context.Context, q queryer, id int64, season, episode int) (bool, error) {
+	return saveProtectedExcept(ctx, q, id, season, episode, nil)
+}
+
+const registeredArtifact = `EXISTS(
+   SELECT 1 FROM download_job j JOIN download_attempt d ON d.job_id=j.id
+   JOIN download_attempt_episode e ON e.attempt_id=d.id AND e.artifact_id=a.id
+   WHERE j.id=a.task_id AND j.tmdb_id=a.tmdb_id AND e.state='registered'
+     AND e.season=a.season AND e.episode=a.episode AND e.library_path=a.path)`
+
+func saveProtectedExcept(ctx context.Context, q queryer, id int64, season, episode int, ignoreRetention *int64) (bool, error) {
 	intents, err := listTitleSaveIntents(ctx, q, id)
 	if err != nil {
 		return false, err
@@ -209,12 +204,8 @@ OR EXISTS(SELECT 1 FROM download_job j JOIN download_attempt d ON d.job_id=j.id
  AND d.submission_state IN ('submitted','unknown'))
 OR EXISTS(SELECT 1 FROM artifact a WHERE a.tmdb_id=?1
  AND (?4 OR a.season IS NULL OR a.episode IS NULL OR (a.season=?2 AND a.episode=?3))
- AND (EXISTS(SELECT 1 FROM artifact_retention r WHERE r.artifact_id=a.id)
- OR (a.task_id IS NOT NULL AND NOT EXISTS(
-   SELECT 1 FROM download_job j JOIN download_attempt d ON d.job_id=j.id
-   JOIN download_attempt_episode e ON e.attempt_id=d.id AND e.artifact_id=a.id
-   WHERE j.id=a.task_id AND j.tmdb_id=a.tmdb_id AND e.state='registered'
-     AND e.season=a.season AND e.episode=a.episode AND e.library_path=a.path))))`, id, season, episode, whole).Scan(&protected)
+ AND (EXISTS(SELECT 1 FROM artifact_retention r WHERE r.artifact_id=a.id AND r.artifact_id IS NOT ?5)
+ OR (a.task_id IS NOT NULL AND NOT `+registeredArtifact+`)))`, id, season, episode, whole, ignoreRetention).Scan(&protected)
 	return protected, err
 }
 

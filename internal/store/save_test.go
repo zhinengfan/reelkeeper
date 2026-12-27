@@ -227,6 +227,49 @@ func TestSaveIntentFollowFavoriteRejected(t *testing.T) {
 	}
 }
 
+func TestSaveOffTitleRechecksManualDecisions(t *testing.T) {
+	s, ctx := newStore(t)
+	follow := followNew(t, s, 8605)
+	key := follow.Key()
+	preview, err := s.PreviewSaveOff(ctx, key)
+	if err != nil || preview != follow.ID {
+		t.Fatalf("missing takeover in preview: %d %v", preview, err)
+	}
+	paused, err := s.PauseSaveIntent(ctx, follow.ID, follow.Revision)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateSaveOff(ctx, key); !errors.Is(err, store.ErrExists) {
+		t.Fatalf("replaced a pause made after preview: %v", err)
+	}
+	if d := favoriteDecision(t, s, 8605, 2, 1, "intent_paused"); d.Intent.ID != paused.ID || d.Intent.Revision != paused.Revision {
+		t.Fatal("changed pause")
+	}
+	if _, err := s.CancelSaveIntent(ctx, paused.ID, paused.Revision); err != nil {
+		t.Fatal(err)
+	}
+	syncList(t, s)
+	syncList(t, s, favorite(8605, "new"))
+	active := favoriteDecision(t, s, 8605, 2, 1, "").Intent
+	off, err := s.CreateSaveOff(ctx, key)
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, err := s.GetSaveIntent(ctx, active.ID)
+	if err != nil || old.EndReason != "manual_takeover" || old.State != "canceled" || old.Revision != active.Revision+1 {
+		t.Fatalf("old follow: %+v %v", old, err)
+	}
+	syncList(t, s)
+	syncList(t, s, favorite(8605, "new"))
+	if d := favoriteDecision(t, s, 8605, 2, 1, "intent_off"); d.Intent.ID != off.ID || d.Intent.Revision != off.Revision {
+		t.Fatal("refollow changed the block")
+	}
+	if _, err := s.CancelSaveIntent(ctx, off.ID, off.Revision+1); !errors.Is(err, store.ErrVersionConflict) {
+		t.Fatalf("stale cancellation: %v", err)
+	}
+	favoriteDecision(t, s, 8605, 2, 1, "intent_off")
+}
+
 // TestExclusionAddRestoreList: adding is idempotent while active, restore keeps
 // the row as history, and a restored coordinate may be added again as a new row.
 func TestExclusionAddRestoreList(t *testing.T) {

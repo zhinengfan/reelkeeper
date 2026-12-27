@@ -57,19 +57,24 @@ func (rt *saveRuntime) shutdown() {
 	}
 }
 
-// newLibrarySaveCmd builds the "rk library save" subcommands under the
-// existing library group. It takes global so --config/--json are honoured
-// exactly like the other rk commands.
+const favoriteSaveHelp = "Following favorites is off by default. After authorization, only new favorites are followed.\n" +
+	"Existing favorites require separate confirmation in setup."
+
 func newLibrarySaveCmd(global *globalOptions) *cobra.Command {
 	opts := &saveOptions{}
 	cmd := &cobra.Command{
 		Use:   "save",
-		Short: "Manage explicit local save requests",
-		Long: "Only enable authorizes the planner to create download tasks. Favorites affect priority only.\n" +
-			"Pause and cancel stop new tasks and keep local files. List and status are read-only.",
+		Short: "Manage local save plans and favorite retention",
+		Long: favoriteSaveHelp + "\n\n" +
+			"Manual decisions take priority over following favorites. The most specific manual decision wins.\n" +
+			"Use enable to save, pause to hold a plan, cancel to end it, or off to block future automatic saves.\n" +
+			"Removing a favorite keeps its saved files protected. Use release to review that protection.\n" +
+			"Off and release are local admin commands. Both preview changes until you add --apply.",
 	}
 	cmd.AddCommand(
 		newSaveEnableCmd(global, opts),
+		newSaveOffCmd(global),
+		newSaveReleaseCmd(global),
 		newSavePauseCmd(global, opts),
 		newSaveCancelCmd(global, opts),
 		newSaveListCmd(global, opts),
@@ -105,6 +110,7 @@ func newSaveEnableCmd(global *globalOptions, opts *saveOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "enable",
 		Short: "Enable local saving on the next planning cycle",
+		Long:  "Create a manual save plan. Removing a favorite leaves this plan in place.\n" + favoriteSaveHelp,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			intent, err := buildSaveIntent(opts)
 			if err != nil {
@@ -118,27 +124,24 @@ func newSaveEnableCmd(global *globalOptions, opts *saveOptions) *cobra.Command {
 			return executeSaveEnable(cmd, rt, global, intent)
 		},
 	}
+	addSaveTargetFlags(cmd, opts)
+	cmd.Flags().StringVar(&opts.quality, "quality", defaultSaveQuality, "Target resolution, e.g. 720p, 1080p or 2160p")
+	cmd.Flags().StringVar(&opts.mode, "mode", registry.SaveModeOn, "Manual saving only (on). Authorize favorite following in setup")
+	return cmd
+}
+
+func addSaveTargetFlags(cmd *cobra.Command, opts *saveOptions) {
 	cmd.Flags().Int64Var(&opts.tmdbID, "tmdb", 0, "Positive TMDB ID (required)")
 	cmd.Flags().StringVar(&opts.mediaType, "media-type", "tv", "tv or movie")
 	cmd.Flags().StringVar(&opts.scope, "scope", "", "title, season or episode (inferred from --season and --episode)")
 	cmd.Flags().IntVar(&opts.season, "season", 0, "Season number for season or episode scope")
 	cmd.Flags().IntVar(&opts.episode, "episode", 0, "Episode number for episode scope")
-	cmd.Flags().StringVar(&opts.quality, "quality", defaultSaveQuality, "Target resolution, e.g. 720p, 1080p or 2160p")
-	cmd.Flags().StringVar(&opts.mode, "mode", registry.SaveModeOn,
-		"Only on is supported. Favorites never trigger downloads")
-	return cmd
 }
 
-// buildSaveIntent validates the flags and returns the row to persist. It is
-// deliberately pure so the validation tests need no database at all.
 func buildSaveIntent(opts *saveOptions) (registry.LocalSaveIntent, error) {
-	var intent registry.LocalSaveIntent
-	if opts.tmdbID <= 0 {
-		return intent, errors.New("library save enable: --tmdb must be positive")
-	}
-	mediaType := strings.ToLower(strings.TrimSpace(opts.mediaType))
-	if mediaType != "tv" && mediaType != "movie" {
-		return intent, fmt.Errorf("library save enable: invalid --media-type %q (use tv or movie)", opts.mediaType)
+	intent, err := saveTarget(opts)
+	if err != nil {
+		return intent, fmt.Errorf("library save enable: %w", err)
 	}
 	mode := strings.ToLower(strings.TrimSpace(opts.mode))
 	if mode != registry.SaveModeOn {
@@ -148,6 +151,20 @@ func buildSaveIntent(opts *saveOptions) (registry.LocalSaveIntent, error) {
 	quality := strings.TrimSpace(opts.quality)
 	if quality == "" {
 		return intent, errors.New("library save enable: --quality cannot be empty")
+	}
+	intent.Mode, intent.TargetQuality = registry.SaveModeOn, quality
+	intent.State, intent.Revision = registry.SaveIntentActive, 1
+	return intent, registry.ValidSaveIntent(&intent)
+}
+
+func saveTarget(opts *saveOptions) (registry.LocalSaveIntent, error) {
+	var intent registry.LocalSaveIntent
+	if opts.tmdbID <= 0 {
+		return intent, errors.New("--tmdb must be positive")
+	}
+	mediaType := strings.ToLower(strings.TrimSpace(opts.mediaType))
+	if mediaType != "tv" && mediaType != "movie" {
+		return intent, errors.New("invalid --media-type (use tv or movie)")
 	}
 	scope := strings.ToLower(strings.TrimSpace(opts.scope))
 	if scope == "" {
@@ -161,41 +178,36 @@ func buildSaveIntent(opts *saveOptions) (registry.LocalSaveIntent, error) {
 		}
 	}
 	if opts.season < 0 || opts.episode < 0 {
-		return intent, errors.New("library save enable: --season and --episode cannot be negative")
+		return intent, errors.New("--season and --episode cannot be negative")
 	}
 	intent = registry.LocalSaveIntent{
 		TMDBID: opts.tmdbID, MediaType: mediaType, Scope: scope,
-		Mode: registry.SaveModeOn, TargetQuality: quality,
-		State: registry.SaveIntentActive, Revision: 1,
 	}
 	switch scope {
 	case registry.SaveScopeTitle:
 		if opts.season != 0 || opts.episode != 0 {
-			return intent, errors.New("library save enable: title scope excludes --season and --episode")
+			return intent, errors.New("title scope excludes --season and --episode")
 		}
 	case registry.SaveScopeSeason:
 		if opts.season <= 0 {
-			return intent, errors.New("library save enable: season scope requires a positive --season")
+			return intent, errors.New("season scope requires a positive --season")
 		}
 		if opts.episode != 0 {
-			return intent, errors.New("library save enable: season scope excludes --episode")
+			return intent, errors.New("season scope excludes --episode")
 		}
 		season := opts.season
 		intent.Season = &season
 	case registry.SaveScopeEpisode:
 		if opts.season <= 0 || opts.episode <= 0 {
-			return intent, errors.New("library save enable: episode scope requires positive --season and --episode")
+			return intent, errors.New("episode scope requires positive --season and --episode")
 		}
 		season, episode := opts.season, opts.episode
 		intent.Season, intent.Episode = &season, &episode
 	default:
-		return intent, fmt.Errorf("library save enable: invalid --scope %q (use title, season or episode)", opts.scope)
+		return intent, errors.New("invalid --scope (use title, season or episode)")
 	}
 	if mediaType == "movie" && scope != registry.SaveScopeTitle {
-		return intent, errors.New("library save enable: movies require title scope")
-	}
-	if err := registry.ValidSaveIntent(&intent); err != nil {
-		return intent, err
+		return intent, errors.New("movies require title scope")
 	}
 	return intent, nil
 }
@@ -218,7 +230,9 @@ func executeSaveEnable(cmd *cobra.Command, rt *saveRuntime, global *globalOption
 func newSavePauseCmd(global *globalOptions, opts *saveOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "pause",
-		Short: "Pause new tasks and keep local files",
+		Short: "Pause a plan and keep local files",
+		Long: "Hold this plan. Favorite sync will not resume it. Cancel the paused plan before replacing it.\n" +
+			"Use off for a persistent block on automatic saves. Already submitted downloads may continue.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return executeSaveTransition(cmd, global, opts, false)
 		},
@@ -230,7 +244,10 @@ func newSavePauseCmd(global *globalOptions, opts *saveOptions) *cobra.Command {
 func newSaveCancelCmd(global *globalOptions, opts *saveOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "cancel",
-		Short: "Cancel new tasks and keep local files and qB torrents",
+		Short: "End a save decision and keep local files",
+		Long: "End this decision. A broader plan or a later favorite may authorize new tasks.\n" +
+			"Use off to keep blocking automatic saves. Already submitted downloads may continue.\n" +
+			"Cancel keeps local files and their favorite retention.",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			return executeSaveTransition(cmd, global, opts, true)
 		},
@@ -282,7 +299,7 @@ func executeSaveTransition(cmd *cobra.Command, global *globalOptions, opts *save
 func newSaveListCmd(global *globalOptions, opts *saveOptions) *cobra.Command {
 	cmd := &cobra.Command{
 		Use:   "list",
-		Short: "List local save requests",
+		Short: "List save decisions, including persistent blocks",
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			rt, err := resolveSaveRuntime(global, true, "library save list")
 			if err != nil {
@@ -317,11 +334,12 @@ func executeSaveList(cmd *cobra.Command, rt *saveRuntime, global *globalOptions,
 		fmt.Fprintln(out, "library save list: no save requests")
 		return nil
 	}
-	fmt.Fprintln(out, "library save list: id tmdb scope mode state revision quality created updated")
+	fmt.Fprintln(out, "library save list: id tmdb scope mode state revision quality created updated media target")
 	for _, view := range views {
-		fmt.Fprintf(out, "  %d %d %s %s %s %d %s %s %s\n",
+		fmt.Fprintf(out, "  %d %d %s %s %s %d %s %s %s %s %s\n",
 			view.ID, view.TMDBID, view.Scope, view.Mode, view.State, view.Revision,
-			view.TargetQuality, formatUnix(view.CreatedAt), formatUnix(view.UpdatedAt))
+			orDash(view.TargetQuality), formatUnix(view.CreatedAt), formatUnix(view.UpdatedAt),
+			view.MediaType, jobScope(view.Season, view.Episode))
 	}
 	return nil
 }

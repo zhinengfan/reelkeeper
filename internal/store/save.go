@@ -39,6 +39,26 @@ func (s *Store) CreateSaveOff(ctx context.Context, key registry.SaveIntentKey) (
 	return s.createManualDecision(ctx, intent)
 }
 
+// PreviewSaveOff returns the ID of the follow plan this block would end, or zero.
+// A pause is a manual decision, even on a plan created by favorite sync.
+func (s *Store) PreviewSaveOff(ctx context.Context, key registry.SaveIntentKey) (int64, error) {
+	return checkSaveOff(ctx, s.db, key)
+}
+
+func checkSaveOff(ctx context.Context, q queryer, key registry.SaveIntentKey) (int64, error) {
+	rows, err := querySaveIntents(ctx, q, `tmdb_id=? AND media_type=? AND scope=?
+AND COALESCE(season,0)=? AND COALESCE(episode,0)=? AND state IN ('active','paused')`,
+		key.TMDBID, key.MediaType, key.Scope, key.Season, key.Episode)
+	if err != nil || len(rows) == 0 {
+		return 0, err
+	}
+	current := &rows[0]
+	if current.Scope == registry.SaveScopeTitle && current.Mode == registry.SaveModeFollowFavorite && current.State == registry.SaveIntentActive {
+		return current.ID, nil
+	}
+	return 0, fmt.Errorf("decision id=%d revision=%d %w at this scope", current.ID, current.Revision, ErrExists)
+}
+
 func (s *Store) createManualDecision(ctx context.Context, intent registry.LocalSaveIntent) (registry.LocalSaveIntent, error) {
 	if intent.FavoriteGeneration != nil || len(intent.AllowedSeasons) != 0 || intent.CanceledAt != nil || intent.EndReason != "" {
 		return registry.LocalSaveIntent{}, ErrInvalidTransition
@@ -69,6 +89,11 @@ func (s *Store) createManualDecision(ctx context.Context, intent registry.LocalS
 
 	var out registry.LocalSaveIntent
 	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
+		if intent.Mode == registry.SaveModeOff {
+			if _, err := checkSaveOff(ctx, tx, intent.Key()); err != nil {
+				return err
+			}
+		}
 		if intent.Scope == registry.SaveScopeTitle {
 			if err := retireFollowForManual(ctx, tx, intent.TMDBID, intent.MediaType, now); err != nil {
 				return err
