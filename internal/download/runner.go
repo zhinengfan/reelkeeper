@@ -15,6 +15,7 @@ import (
 )
 
 type Runner struct {
+	service  *dispatch
 	input    *StoredPayload
 	handoff  *StoredPayload
 	shareRef string

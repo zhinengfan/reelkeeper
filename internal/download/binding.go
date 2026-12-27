@@ -210,21 +210,29 @@ func (r *Runner) downloadFolder() *Drive {
 
 var errTarget = errors.New("configured downloader no longer matches the recorded instance, path or category")
 
-func (r *Runner) recoverSelections(ctx context.Context) []string {
+func (r *Runner) selectionRunners() []*Runner {
 	if len(r.cfg.Instances) == 0 {
 		if r.cfg.Adapter == nil {
 			return nil
 		}
-		return r.retrySelections(ctx)
+		return []*Runner{r}
 	}
 	ids := make([]string, 0, len(r.cfg.Instances))
 	for id := range r.cfg.Instances {
 		ids = append(ids, id)
 	}
 	sort.Strings(ids)
-	var failures []string
+	var runners []*Runner
 	for _, id := range ids {
 		bound, _ := r.withInstance(id)
+		runners = append(runners, bound)
+	}
+	return runners
+}
+
+func (r *Runner) recoverSelections(ctx context.Context) []string {
+	var failures []string
+	for _, bound := range r.selectionRunners() {
 		failures = append(failures, bound.retrySelections(ctx)...)
 	}
 	return failures
@@ -242,41 +250,51 @@ func (r *Runner) reconcileClosed(ctx context.Context, report *RecoveryReport) {
 		if budget == 0 || ctx.Err() != nil {
 			break
 		}
-		a, err := r.cfg.Store.GetAttempt(ctx, id)
+		job, a, due, err := r.closedProbe(ctx, id, now, cfg.MaxAttempts)
 		if err != nil {
 			report.Errors = append(report.Errors, err.Error())
 			continue
 		}
-		if a.Rechecks >= cfg.MaxAttempts || a.LastSeenAt != nil && time.Unix(*a.LastSeenAt, 0).Add(r.backoff(a.Rechecks)).After(now) {
+		if !due {
 			continue
 		}
-		job, err := r.cfg.Store.GetJob(ctx, a.JobID)
-		if err != nil {
-			report.Errors = append(report.Errors, err.Error())
-			continue
-		}
-		bound, err := r.forJob(ctx, job)
-		if err != nil || !bound.matchesAttemptTarget(a) {
-			report.Errors = append(report.Errors, errTarget.Error())
-			continue
-		}
-		budget--
-		if a.IsDelivery() {
-			if complete, err := bound.reconcileDelivery(ctx, job, a); err != nil {
-				report.Errors = append(report.Errors, err.Error())
-			} else if complete {
-				report.Reconciled++
-			}
-			continue
-		}
-		state, owned, err := bound.inspectQueuedOwnership(ctx, a)
-		if err != nil {
-			report.Errors = append(report.Errors, err.Error())
-		}
-		if err := r.cfg.Store.RecordClosedProbe(ctx, a, now.Unix(), owned && state.Complete); err != nil {
-			report.Errors = append(report.Errors, err.Error())
-		} else if owned && state.Complete {
-			report.Reconciled++
+		if r.reconcileAttempt(ctx, job, a, now, report) {
+			budget--
 		}
 	}
+}
+
+func (r *Runner) closedProbe(ctx context.Context, id int64, now time.Time, maxAttempts int) (registry.DownloadJob, registry.DownloadAttempt, bool, error) {
+	a, err := r.cfg.Store.GetAttempt(ctx, id)
+	if err != nil || a.Rechecks >= maxAttempts || a.LastSeenAt != nil && time.Unix(*a.LastSeenAt, 0).Add(r.backoff(a.Rechecks)).After(now) {
+		return registry.DownloadJob{}, a, false, err
+	}
+	job, err := r.cfg.Store.GetJob(ctx, a.JobID)
+	return job, a, err == nil, err
+}
+
+func (r *Runner) reconcileAttempt(ctx context.Context, job registry.DownloadJob, a registry.DownloadAttempt, now time.Time, report *RecoveryReport) bool {
+	bound, err := r.forJob(ctx, job)
+	if err != nil || !bound.matchesAttemptTarget(a) {
+		report.Errors = append(report.Errors, errTarget.Error())
+		return false
+	}
+	if a.IsDelivery() {
+		if complete, err := bound.reconcileDelivery(ctx, job, a); err != nil {
+			report.Errors = append(report.Errors, err.Error())
+		} else if complete {
+			report.Reconciled++
+		}
+		return true
+	}
+	state, owned, err := bound.inspectQueuedOwnership(ctx, a)
+	if err != nil {
+		report.Errors = append(report.Errors, err.Error())
+	}
+	if err := r.cfg.Store.RecordClosedProbe(ctx, a, now.Unix(), owned && state.Complete); err != nil {
+		report.Errors = append(report.Errors, err.Error())
+	} else if owned && state.Complete {
+		report.Reconciled++
+	}
+	return true
 }

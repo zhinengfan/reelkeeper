@@ -318,13 +318,24 @@ func (c *saveController) build() *saveCycle {
 }
 
 func (s *saveCycle) run(ctx context.Context, check <-chan struct{}, publish func(saveStatus)) {
+	slots := 1
+	if r, ok := s.ops.(*download.Runner); ok {
+		s.ops, slots = download.ForService(r)
+	}
 	type stage struct {
 		name  string
 		state *stageStatus
 		next  time.Time
 		run   func(context.Context) (int, string)
 	}
-	stages := []stage{
+	executor := &stage{name: "download", state: &s.status.Download, run: func(ctx context.Context) (int, string) {
+		result, err := s.ops.RunDue(ctx, 0)
+		if err != nil || len(result.Errors) > 0 {
+			return result.Advanced, "download_failed"
+		}
+		return result.Advanced, downloadIssue(result)
+	}}
+	stages := []*stage{
 		{name: "sync", state: &s.status.Sync, run: s.sync},
 		{name: "plan", state: &s.status.Plan, run: func(ctx context.Context) (int, string) {
 			result, err := s.reports.plan(ctx, s.ops, time.Now())
@@ -338,13 +349,7 @@ func (s *saveCycle) run(ctx context.Context, check <-chan struct{}, publish func
 			}
 			return len(result.Created), ""
 		}},
-		{name: "download", state: &s.status.Download, run: func(ctx context.Context) (int, string) {
-			result, err := s.ops.RunDue(ctx, 0)
-			if err != nil || len(result.Errors) > 0 {
-				return result.Advanced, "download_failed"
-			}
-			return result.Advanced, downloadIssue(result)
-		}},
+		executor,
 	}
 	round, _ := rklog.EnsureRound(ctx)
 	if ctx.Err() == nil && s.status.Download.Interval > 0 {
@@ -364,50 +369,112 @@ func (s *saveCycle) run(ctx context.Context, check <-chan struct{}, publish func
 			}
 		}
 	}
+	type downloadResult struct {
+		count  int
+		reason string
+	}
+	finished := make(chan downloadResult, slots)
+	running := 0
+	defer func() {
+		for running > 0 {
+			<-finished
+			running--
+		}
+	}()
+	complete := func(job *stage, count int, reason string) {
+		if ctx.Err() != nil {
+			return
+		}
+		state := job.state
+		now := time.Now()
+		state.Count, state.Reason, state.Last = count, reason, now.Unix()
+		state.Running = job == executor && running > 0
+		if job != executor {
+			job.next = now.Add(state.Interval)
+		}
+		if !job.next.IsZero() {
+			state.Next = job.next.Unix()
+		}
+		s.health.finish(job.name, *state)
+		publish(s.status)
+		if reason != "" {
+			log.Printf("rk serve: save round %s", reason)
+		}
+	}
+	takeCheck := func() bool {
+		select {
+		case <-check:
+			return true
+		default:
+			return false
+		}
+	}
 	force := true
 	for ctx.Err() == nil {
+		force = takeCheck() || force
+		now := time.Now()
+		again := false
 		var earliest time.Time
-		for i := range stages {
-			job := &stages[i]
+		for _, job := range stages {
 			state := job.state
 			if state.Interval <= 0 || job.run == nil || ctx.Err() != nil {
 				continue
 			}
-			if force || !time.Now().Before(job.next) {
+			if force || !now.Before(job.next) {
+				if job == executor && running == slots {
+					// Keep one due tick. Only a completion can free a slot.
+					job.next = time.Time{}
+					state.Next = 0
+					continue
+				}
 				state.Running = true
 				state.Next = 0
-				publish(s.status)
-				state.Count, state.Reason = job.run(round)
-				finished := time.Now()
-				state.Last, state.Running = finished.Unix(), false
-				job.next = finished.Add(state.Interval)
-				state.Next = job.next.Unix()
-				if ctx.Err() == nil {
-					s.health.finish(job.name, *state)
+				if job == executor {
+					job.next = time.Now().Add(state.Interval)
+					state.Next = job.next.Unix()
 				}
 				publish(s.status)
-				if state.Reason != "" {
-					log.Printf("rk serve: save round %s", state.Reason)
+				if job == executor {
+					// Finish a serial round before replaying a check from sync or plan.
+					again = slots == 1 && takeCheck()
+					running++
+					go func(ctx context.Context) {
+						count, reason := executor.run(ctx)
+						finished <- downloadResult{count, reason}
+					}(round)
+				} else {
+					count, reason := job.run(round)
+					complete(job, count, reason)
 				}
 			}
 			if earliest.IsZero() || job.next.Before(earliest) {
 				earliest = job.next
 			}
 		}
-		if earliest.IsZero() {
+		if earliest.IsZero() && running == 0 {
 			return
 		}
-		round, _ = rklog.EnsureRound(ctx)
-		force = false
-		timer := time.NewTimer(time.Until(earliest))
+		force = again
+		var timer <-chan time.Time
+		var wake *time.Timer
+		if !earliest.IsZero() {
+			wake = time.NewTimer(time.Until(earliest))
+			timer = wake.C
+		}
 		select {
 		case <-ctx.Done():
-			timer.Stop()
-			return
+		case result := <-finished:
+			running--
+			if running == 0 || result.count != 0 || result.reason != "" {
+				complete(executor, result.count, result.reason)
+			}
 		case <-check:
-			timer.Stop()
 			force = true
-		case <-timer.C:
+		case <-timer:
 		}
+		if wake != nil {
+			wake.Stop()
+		}
+		round, _ = rklog.EnsureRound(ctx)
 	}
 }

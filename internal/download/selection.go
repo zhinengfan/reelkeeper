@@ -376,16 +376,20 @@ func (r *Runner) retrySelections(ctx context.Context) []string {
 		if ctx.Err() != nil {
 			break
 		}
-		unlock, err := r.cfg.Locks.LockWork(ctx, transferLockKey(r.cfg.AdapterKind, r.cfg.AdapterInstanceID, hash))
-		if err == nil {
-			err = r.releaseSelection(ctx, hash)
-			unlock()
-		}
-		if err != nil {
+		if err := r.retrySelection(ctx, hash); err != nil {
 			failures = append(failures, selectionReason(err))
 		}
 	}
 	return failures
+}
+
+func (r *Runner) retrySelection(ctx context.Context, hash string) error {
+	unlock, err := r.cfg.Locks.LockWork(ctx, transferLockKey(r.cfg.AdapterKind, r.cfg.AdapterInstanceID, hash))
+	if err != nil {
+		return err
+	}
+	defer unlock()
+	return r.releaseSelection(ctx, hash)
 }
 
 func (r *Runner) rejectFile(ctx context.Context, job registry.DownloadJob, a registry.DownloadAttempt, ledger registry.DownloadAttemptEpisode, reason string, retry bool) (registry.DownloadJob, string, error) {
