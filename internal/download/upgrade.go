@@ -109,7 +109,7 @@ func (r *Runner) upgradeSource(ctx context.Context, title *registry.Title, coord
 			return nil, "", "local_changed", nil
 		}
 	}
-	valid, err := r.validUpgradePath(old)
+	valid, err := r.validIngestPath(old)
 	if err != nil {
 		return nil, "", "", err
 	}
@@ -182,7 +182,7 @@ func matchIngestFile(path string, ingest registry.LibraryIngest) (bool, error) {
 	return info.Mode().IsRegular() && ok && dev == uint64(ingest.StagedDev) && ino == uint64(ingest.StagedIno) && info.Size() == ingest.StagedBytes, nil
 }
 
-func (r *Runner) validUpgradePath(ingest registry.LibraryIngest) (bool, error) {
+func (r *Runner) validIngestPath(ingest registry.LibraryIngest) (bool, error) {
 	guard, err := libraryfile.NewRootGuard(r.cfg.MediaRoot)
 	if err != nil {
 		return false, err

@@ -357,7 +357,7 @@ func jobCoordinateKey(job registry.DownloadJob) string {
 	return fmt.Sprintf("%s:%d:%s", job.MediaType, job.TMDBID, job.TargetQuality)
 }
 
-func (r *Runner) localArtifactState(ctx context.Context, title *registry.Title, coord coordinate) (bool, *registry.Artifact, error) {
+func (r *Runner) localArtifactState(ctx context.Context, title *registry.Title, coord coordinate, publishedPath string) (bool, *registry.Artifact, error) {
 	artifacts, err := r.cfg.Store.ListArtifactsFiltered(ctx, store.ArtifactFilter{TMDBID: title.TMDBID})
 	if err != nil {
 		return false, nil, err
@@ -373,6 +373,10 @@ func (r *Runner) localArtifactState(ctx context.Context, title *registry.Title, 
 			kind = strings.ToLower(strings.TrimSpace(*artifact.Kind))
 		}
 		if kind == "" || kind == "strm" {
+			continue
+		}
+		if publishedPath != "" && *artifact.Path == publishedPath {
+			missing = artifact
 			continue
 		}
 		info, err := os.Lstat(*artifact.Path)
@@ -394,7 +398,7 @@ func (r *Runner) localArtifactState(ctx context.Context, title *registry.Title, 
 	}
 	prefix := fmt.Sprintf("%s S%02dE%02d.", libraryfile.SafeName(libraryfile.DisplayName(title)), coord.season, coord.episode)
 	for _, entry := range entries {
-		if strings.HasPrefix(entry.Name(), prefix) && bt.IsVideoPath(entry.Name()) && entry.Type().IsRegular() {
+		if filepath.Join(dir, entry.Name()) != publishedPath && strings.HasPrefix(entry.Name(), prefix) && bt.IsVideoPath(entry.Name()) && entry.Type().IsRegular() {
 			return true, nil, nil
 		}
 	}

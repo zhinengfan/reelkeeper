@@ -1269,7 +1269,7 @@ func TestCancellationStagesKeepExternalAndIngestedMedia(t *testing.T) {
 			}
 		})
 	}
-	t.Run("after publish commits", func(t *testing.T) {
+	t.Run("after publish holds for review", func(t *testing.T) {
 		f := newFixture(t)
 		strm := f.addStrm(t)
 		f.plan(t)
@@ -1293,8 +1293,15 @@ func TestCancellationStagesKeepExternalAndIngestedMedia(t *testing.T) {
 			t.Fatal(err)
 		}
 		artifacts, _ := f.st.ListArtifactsFiltered(f.ctx, store.ArtifactFilter{TMDBID: 101, Kind: "mp4"})
-		if len(artifacts) != 1 {
-			t.Fatal("published cancellation did not commit")
+		if len(artifacts) != 0 || f.scan.count() != 0 {
+			t.Fatal("canceled file was registered or scanned")
+		}
+		j, err := f.st.GetJob(f.ctx, job.ID)
+		if err != nil || j.State != registry.JobCanceled {
+			t.Fatalf("cancellation lost: %v %v", j.State, err)
+		}
+		if _, err := f.st.CreateJob(f.ctx, registry.DownloadJob{MediaType: "tv", TMDBID: 101, Season: intPtr(1), Episode: intPtr(1), Authorization: registry.JobAuthorizationManual, TargetQuality: "1080p"}); !errors.Is(err, store.ErrExists) {
+			t.Fatalf("published file did not reserve episode: %v", err)
 		}
 		got, _ := os.ReadFile(f.strmPath)
 		if string(got) != string(strm) {

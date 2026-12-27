@@ -272,13 +272,14 @@ func TestUpgradeRefusesChangedFilesAndPermissionAtCommit(t *testing.T) {
 				}
 			}
 			if change != "cancel" {
-				runUpgradeTo(t, f, "rolled_back")
+				runUpgradeTo(t, f, "registration_review")
 			}
-			if got := upgradeIngest(t, f); got.State != registry.IngestRolledBack || upgradeLedger(t, f, 1).State != registry.AttemptEpisodeRegistered {
+			if got := upgradeIngest(t, f); got.State != registry.IngestPublished || upgradeLedger(t, f, 1).State != registry.AttemptEpisodeRegistered ||
+				upgradeLedger(t, f, 2).ArtifactID != nil || f.scan.count() != 1 {
 				t.Fatalf("unexpected upgrade state: %+v", got)
 			}
-			if _, err := os.Lstat(next.FinalPath); !os.IsNotExist(err) {
-				t.Fatal("rejected publication still visible")
+			if upgradeBytes(t, next.FinalPath) != upgradeBody {
+				t.Fatal("unconfirmed publication was changed")
 			}
 			if foreign != "" && upgradeBytes(t, foreign) != owner {
 				t.Fatal("foreign file changed")
@@ -382,9 +383,9 @@ func TestUpgradeRechecksSaveIntentAfterPublication(t *testing.T) {
 				if _, err := f.st.PauseSaveIntent(f.ctx, intent.ID, intent.Revision); err != nil {
 					t.Fatal(err)
 				}
-				runUpgradeTo(t, f, "rolled_back")
-				if upgradeBytes(t, f.finalPath) != upgradeBytes(t, f.sourcePath) {
-					t.Fatal("paused upgrade changed the original")
+				runUpgradeTo(t, f, "registration_review")
+				if upgradeBytes(t, f.finalPath) != upgradeBytes(t, f.sourcePath) || upgradeBytes(t, upgradeIngest(t, f).FinalPath) != upgradeBody {
+					t.Fatal("paused upgrade lost a file")
 				}
 			} else {
 				runUpgradeTo(t, f, "completed")
@@ -450,7 +451,7 @@ func TestCancelAfterUpgradeCommitFinishesRegistration(t *testing.T) {
 func TestExplicitRetryAfterRollbackCreatesNewAttempt(t *testing.T) {
 	f := managedOriginal(t)
 	startManagedUpgrade(t, f)
-	runUpgradeTo(t, f, "published")
+	runUpgradeTo(t, f, "prepared")
 	f.policy.decisions[101] = rules.RouteDecision{Action: rules.ActionStream}
 	runUpgradeTo(t, f, "rolled_back")
 	delete(f.policy.decisions, 101)
@@ -498,7 +499,7 @@ func TestExplicitRetryAfterPackRollback(t *testing.T) {
 	h := a.addPack(t, f, "4K", 1, 2)
 	a.candidates[0].Title, a.candidates[0].Quality = "Test Show S01 Complete 2160p WEB-DL", "2160p"
 	a.fileMap[h][1].Progress = 1
-	runUpgradeTo(t, f, "published")
+	runUpgradeTo(t, f, "prepared")
 	f.policy.decisions[101] = rules.RouteDecision{Action: rules.ActionStream}
 	runUpgradeTo(t, f, "rolled_back")
 	delete(f.policy.decisions, 101)

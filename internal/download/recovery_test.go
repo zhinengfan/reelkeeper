@@ -184,7 +184,8 @@ func TestPublishedAdoptionAndForeignDestination(t *testing.T) {
 				t.Fatal("foreign destination was registered")
 			}
 			ingests, _ := f.st.ListIngests(f.ctx, store.IngestFilter{AttemptID: 1})
-			if len(ingests) != 1 || ingests[0].State != registry.IngestRollingBack {
+			job := f.jobs(t)[0]
+			if len(ingests) != 1 || ingests[0].State != registry.IngestPrepared || job.WaitReason == nil || *job.WaitReason != "registration_review" {
 				t.Fatalf("ingests=%+v", ingests)
 			}
 		})
@@ -305,5 +306,47 @@ func TestStagingCopiesInsteadOfLinkingQBFile(t *testing.T) {
 				t.Fatal(err)
 			}
 		})
+	}
+}
+
+type beforeRegistration struct {
+	Store
+	revoke func()
+}
+
+func (s beforeRegistration) CommitDownloadIngest(ctx context.Context, id, version int64) (registry.LibraryIngest, error) {
+	s.revoke()
+	return s.Store.CommitDownloadIngest(ctx, id, version)
+}
+
+func TestRegistrationChecksOriginalGrantInsideTransaction(t *testing.T) {
+	f := newFixture(t)
+	f.plan(t)
+	runUpgradeTo(t, f, "published")
+	job := f.jobs(t)[0]
+	r := f.runner(t)
+	calls := 0
+	r.cfg.Store = beforeRegistration{Store: f.st, revoke: func() {
+		calls++
+		if _, err := f.st.PauseSaveIntent(f.ctx, *job.IntentID, *job.IntentRevision); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	got, step, err := r.AdvanceJob(f.ctx, job.ID)
+	if err != nil || calls != 1 || step.Reason != "registration_review" || got.State != registry.JobWaiting {
+		t.Fatalf("registration after revocation: calls=%d step=%+v err=%v", calls, step, err)
+	}
+	for i := 0; i < 2; i++ {
+		if _, err := f.runner(t).Recover(f.ctx); err != nil {
+			t.Fatal(err)
+		}
+	}
+	rows, err := f.st.ListIngests(f.ctx, store.IngestFilter{AttemptID: 1})
+	if err != nil || len(rows) != 1 || rows[0].State != registry.IngestPublished || checkIngestBytes(f.finalPath, rows[0]) != nil {
+		t.Fatal("publication or evidence lost", err)
+	}
+	files, err := f.st.ListArtifactsFiltered(f.ctx, store.ArtifactFilter{TMDBID: 101, Kind: "mp4"})
+	if err != nil || len(files) != 0 || f.adapter.submit != 1 || f.scan.count() != 0 {
+		t.Fatalf("files=%d submits=%d scans=%d err=%v", len(files), f.adapter.submit, f.scan.count(), err)
 	}
 }

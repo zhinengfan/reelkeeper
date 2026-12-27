@@ -802,14 +802,14 @@ func TestRepeatCancelReportsPendingSelectionAfterCommit(t *testing.T) {
 	}
 }
 
-func TestRepeatCancelFinishesRegistrationWithoutDownloader(t *testing.T) {
+func TestRepeatCancelPreservesUnregisteredFileWithoutDownloader(t *testing.T) {
 	f, a := packFixture(t)
 	h := a.addPack(t, f, "B", 12, 14)
 	ids := packJobs(t, f, 13)
 	packStep(t, f, ids, 0)
 	packStep(t, f, ids, 0)
 	a.fileMap[h][1].Progress = 1
-	publishWithoutStagingLink(t, f)
+	published := publishWithoutStagingLink(t, f)
 	r := f.runner(t)
 	j := f.jobs(t)[0]
 	canceled, err := r.Cancel(f.ctx, j.ID, j.Version)
@@ -820,7 +820,10 @@ func TestRepeatCancelFinishesRegistrationWithoutDownloader(t *testing.T) {
 	if _, err := r.Cancel(f.ctx, canceled.ID, canceled.Version); err != nil {
 		t.Fatal(err)
 	}
-	if a.inspect != before || f.scan.count() != 1 || upgradeLedger(t, f, 1).ArtifactID == nil {
+	if err := checkIngestBytes(published.FinalPath, published); err != nil {
+		t.Fatal(err)
+	}
+	if a.inspect != before || f.scan.count() != 0 || upgradeLedger(t, f, 1).ArtifactID != nil {
 		t.Fatalf("extra inspections=%d scans=%d", a.inspect-before, f.scan.count())
 	}
 }

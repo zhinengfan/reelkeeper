@@ -50,12 +50,13 @@ func (r *Runner) route(ctx context.Context, policy rules.DownloadPolicy, title *
 }
 
 type gateInput struct {
-	coord   coordinate
-	job     *registry.DownloadJob
-	now     time.Time
-	episode *registry.Episode
-	intent  *registry.LocalSaveIntent
-	active  bool
+	publishedPath string
+	coord         coordinate
+	job           *registry.DownloadJob
+	now           time.Time
+	episode       *registry.Episode
+	intent        *registry.LocalSaveIntent
+	active        bool
 }
 
 type gateDecision struct {
@@ -163,7 +164,7 @@ func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gat
 	if in.active {
 		return deny("active_job")
 	}
-	local, missing, err := r.localArtifactState(ctx, auth.title, coord)
+	local, missing, err := r.localArtifactState(ctx, auth.title, coord, in.publishedPath)
 	if err != nil {
 		return result, err
 	}
@@ -207,6 +208,10 @@ func allowedKinds(kinds []string, d registry.SaveDecision) []string {
 }
 
 func (r *Runner) authorize(ctx context.Context, expected registry.DownloadJob) (jobAuthorization, error) {
+	return r.authorizeForPath(ctx, expected, "")
+}
+
+func (r *Runner) authorizeForPath(ctx context.Context, expected registry.DownloadJob, publishedPath string) (jobAuthorization, error) {
 	var denied jobAuthorization
 	job, err := r.cfg.Store.GetJob(ctx, expected.ID)
 	if err != nil {
@@ -238,7 +243,7 @@ func (r *Runner) authorize(ctx context.Context, expected registry.DownloadJob) (
 		}
 		return denied, fmt.Errorf("%w: %s", ErrAuthorization, proof.Reason)
 	}
-	in := gateInput{coord: coordinate{*job.Season, *job.Episode}, job: &job, now: r.now()}
+	in := gateInput{coord: coordinate{*job.Season, *job.Episode}, job: &job, now: r.now(), publishedPath: publishedPath}
 	grant := AuthGrant{Kind: job.Authorization, FollowFavorite: proof.Favorite != nil}
 	if job.Authorization == registry.JobAuthorizationIntent {
 		grant.IntentID, grant.IntentRevision = *job.IntentID, *job.IntentRevision

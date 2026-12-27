@@ -13,10 +13,7 @@ import (
 
 func (r *Runner) ingestFailure(ctx context.Context, job registry.DownloadJob, ingest registry.LibraryIngest, err error) (registry.DownloadJob, string, error) {
 	if errors.Is(err, errQualityChanged) || errors.Is(err, errQualityUnknown) {
-		if ingest.State == registry.IngestPrepared {
-			return r.holdQuality(ctx, job, err)
-		}
-		return r.rollbackIngest(ctx, job, ingest)
+		return r.holdQuality(ctx, job, err)
 	}
 	if deniedGrant(err) || errors.Is(err, errUpgradeChanged) {
 		return r.rollbackIngest(ctx, job, ingest)
@@ -88,7 +85,7 @@ func (r *Runner) upgradePredecessor(ctx context.Context, job registry.DownloadJo
 		return old, err
 	}
 	for _, row := range []registry.LibraryIngest{old, next} {
-		if valid, err := r.validUpgradePath(row); err != nil {
+		if valid, err := r.validIngestPath(row); err != nil {
 			return old, err
 		} else if !valid {
 			return old, errUpgradeChanged
@@ -172,7 +169,7 @@ func (r *Runner) retireUpgrade(ctx context.Context, job registry.DownloadJob, ne
 	if reason != "" || !registeredVideo(job, next, ledger, artifact) {
 		return errors.New("download: upgrade registration changed")
 	}
-	if valid, err := r.validUpgradePath(old); err != nil {
+	if valid, err := r.validIngestPath(old); err != nil {
 		return err
 	} else if !valid {
 		return errUpgradeChanged

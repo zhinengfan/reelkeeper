@@ -214,6 +214,14 @@ func (e event) forEpisode(number int, id, at int64) Entry {
 
 func (r Report) nextStep() string {
 	for _, job := range r.Jobs {
+		if job.WaitReason == "registration_review" || job.WaitReason == "registration_retry" {
+			return "check_registration"
+		}
+		for _, ingest := range job.Ingests {
+			if ingest.State == string(registry.IngestPublished) && job.State == "canceled" {
+				return "check_registration"
+			}
+		}
 		for _, a := range job.Attempts {
 			if a.FailureClass == "selection_pending" {
 				return "check_downloader"

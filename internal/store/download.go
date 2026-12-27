@@ -237,7 +237,8 @@ func (s *Store) TransitionJob(ctx context.Context, id, expectedVersion int64, ne
 			current.ResumeState != nil && *current.ResumeState == string(opts.ResumeState) && opts.RejectedAttempt == 0 && opts.AttemptNo == nil &&
 			(opts.WaitReason == "external_conflict" || opts.ResumeState == registry.JobQueued && opts.WaitReason == "add_unknown" ||
 				opts.WaitReason == "quality_policy_changed" || opts.WaitReason == "quality_unknown" ||
-				opts.WaitReason == FavoriteSyncRequired || opts.WaitReason == "episode_date_pending")
+				opts.WaitReason == FavoriteSyncRequired || opts.WaitReason == "episode_date_pending" ||
+				opts.ResumeState == registry.JobIngesting && (opts.WaitReason == "registration_review" || opts.WaitReason == "registration_retry"))
 		if !renew && !registry.ValidJobTransition(current.State, next) {
 			return fmt.Errorf("transition download job %d from %s to %s: %w",
 				id, current.State, next, ErrInvalidTransition)

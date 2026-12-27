@@ -496,6 +496,19 @@ func (s *Store) CommitDownloadIngest(ctx context.Context, ingestID, expectedVers
 		if err != nil {
 			return err
 		}
+		if job.State != registry.JobIngesting || attempt.Generation != job.AttemptNo ||
+			job.MediaType != ingest.MediaType || job.TMDBID != ingest.TMDBID ||
+			job.Season == nil || ingest.Season == nil || *job.Season != *ingest.Season ||
+			job.Episode == nil || ingest.Episode == nil || *job.Episode != *ingest.Episode {
+			return ErrRegistrationDenied
+		}
+		grant, err := s.jobGrant(ctx, tx, job, attempt.Channel())
+		if err != nil {
+			return err
+		}
+		if grant.Reason != "" {
+			return fmt.Errorf("%w: %s", ErrRegistrationDenied, grant.Reason)
+		}
 		var ledger registry.DownloadAttemptEpisode
 		err = tx.QueryRowContext(ctx, `SELECT attempt_id, season, episode, state, source_file_index, source_rel_path, library_path, bytes, sha256, artifact_id, error_class, updated_at, measured_quality FROM download_attempt_episode WHERE attempt_id = ? AND season IS ? AND episode IS ?`,
 			ingest.AttemptID, ingest.Season, ingest.Episode).

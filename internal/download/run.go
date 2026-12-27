@@ -433,7 +433,7 @@ func (r *Runner) resumeRecordedIngest(ctx context.Context, job registry.Download
 	if err != nil {
 		return err
 	}
-	if current.Version != prev.Version {
+	if current.Version != prev.Version || job.Paused() {
 		return nil
 	}
 	_, _, err = r.recoverIngest(ctx, job, attempt, current)

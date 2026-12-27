@@ -388,7 +388,7 @@ func (r *Runner) publishIngest(ctx context.Context, job registry.DownloadJob, at
 	if !finalExists && !os.IsNotExist(statErr) {
 		return job, "final_path", statErr
 	}
-	if !finalExists || job.UpgradeFrom != nil {
+	if !finalExists {
 		if err := checkIngestBytes(ingest.StagingPath, ingest); err != nil {
 			return r.ingestFailure(ctx, job, ingest, err)
 		}
@@ -424,12 +424,12 @@ func (r *Runner) publishIngest(ctx context.Context, job registry.DownloadJob, at
 	file, err := r.cfg.Library.Publish(ctx, source, ingest.FinalPath, prepared)
 	if err != nil {
 		if errors.Is(err, libraryfile.ErrDestinationExists) {
-			return r.rollbackIngest(ctx, job, ingest)
+			return r.holdRegistration(ctx, job, "destination_conflict")
 		}
 		return job, "publish", err
 	}
 	if file.Path != prepared.Path || file.Dev != prepared.Dev || file.Ino != prepared.Ino || file.Size != prepared.Size || !strings.EqualFold(file.SHA256, prepared.SHA256) {
-		return r.rollbackIngest(ctx, job, ingest)
+		return r.holdRegistration(ctx, job, "publication_mismatch")
 	}
 	published, err := r.cfg.Store.TransitionIngest(ctx, ingest.ID, ingest.Version, registry.IngestPublished, "")
 	if err != nil {
@@ -441,55 +441,96 @@ func (r *Runner) publishIngest(ctx context.Context, job registry.DownloadJob, at
 	return job, "published", nil
 }
 
-func (r *Runner) commitIngest(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, ingest registry.LibraryIngest) (registry.DownloadJob, string, error) {
-	if job.UpgradeFrom == nil {
-		if err := checkIngestBytes(ingest.FinalPath, ingest); err != nil {
-			return r.ingestFailure(ctx, job, ingest, err)
+func (r *Runner) holdRegistration(ctx context.Context, job registry.DownloadJob, detail string) (registry.DownloadJob, string, error) {
+	const reason = "registration_review"
+	if job.State.ClosesCoordinate() || job.Paused() || job.State == registry.JobWaiting && job.WaitReason != nil &&
+		*job.WaitReason == reason && job.NextAttemptAt != nil && *job.NextAttemptAt > r.now().Unix() {
+		return job, reason, nil
+	}
+	out, err := r.wait(ctx, job, reason, detail, r.now().Add(max(time.Minute, r.policyConfig().PollInterval)))
+	return out, reason, err
+}
+
+func (r *Runner) checkPublished(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, ingest registry.LibraryIngest) error {
+	if err := checkLinks(ingest, ingest.FinalPath); err != nil {
+		return err
+	}
+	// Recheck the grant before reading a potentially large file on every recovery pass.
+	if _, _, err := r.authorizeAttemptForPath(ctx, job, attempt, ingest.FinalPath); err != nil {
+		return err
+	}
+	if job.UpgradeFrom != nil {
+		old, err := r.verifyUpgradeFiles(ctx, job, ingest)
+		if err != nil {
+			return err
 		}
+		if err := checkLinks(old, old.FinalPath); err != nil {
+			return err
+		}
+	} else if err := checkIngestBytes(ingest.FinalPath, ingest); err != nil {
+		return err
+	}
+	return nil
+}
+
+func (r *Runner) commitIngest(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, ingest registry.LibraryIngest) (registry.DownloadJob, string, error) {
+	if job.State.ClosesCoordinate() || job.Paused() {
+		return job, "registration_review", nil
 	}
 	if err := r.hook(ctx, "transaction_b_before", map[string]any{"job_id": job.ID, "ingest_id": ingest.ID}); err != nil {
 		return job, "transaction_b_before", err
 	}
-	var unlock func()
-	var err error
-	if job.UpgradeFrom != nil {
-		unlock, err = r.cfg.Locks.LockLibrary(ctx)
-		if err != nil {
-			return job, "library_lock", err
+	if valid, err := r.validIngestPath(ingest); err != nil {
+		return job, "ingest_path", err
+	} else if !valid {
+		return r.holdRegistration(ctx, job, "media_root_changed")
+	}
+	if err := r.checkPublished(ctx, job, attempt, ingest); err != nil {
+		switch {
+		case errors.Is(err, errUpgradeChanged):
+			return r.holdRegistration(ctx, job, "file_changed")
+		case errors.Is(err, errFavoritePending), errors.Is(err, errEpisodePending):
+			return r.authorizationFailure(ctx, job, err)
+		case deniedGrant(err), errors.Is(err, errQualityChanged), errors.Is(err, errQualityUnknown):
+			return r.holdRegistration(ctx, job, "authorization_changed")
 		}
-		old, err := r.verifyUpgradeFiles(ctx, job, ingest)
+		return job, "ingest_check", err
+	}
+	unlock, err := r.cfg.Locks.LockLibrary(ctx)
+	if err != nil {
+		return job, "library_lock", err
+	}
+	err = checkLinks(ingest, ingest.FinalPath)
+	if err == nil && job.UpgradeFrom != nil {
+		var old registry.LibraryIngest
+		old, err = r.upgradePredecessor(ctx, job, ingest)
 		if err == nil {
-			err = checkLinks(old, old.FinalPath)
+			err = checkLinks(old, old.FinalPath, *ingest.RollbackArchivePath)
 		}
-		if err == nil {
-			_, _, err = r.authorizeAttempt(ctx, job, attempt)
+	}
+	if err != nil {
+		unlock()
+		if errors.Is(err, errUpgradeChanged) {
+			return r.holdRegistration(ctx, job, "file_changed")
 		}
-		if err != nil {
-			defer unlock()
-			return r.ingestFailure(ctx, job, ingest, err)
-		}
+		return job, "ingest_check", err
 	}
 	job, err = r.resumeIngest(ctx, job)
 	if err != nil {
-		if unlock != nil {
-			unlock()
-		}
+		unlock()
 		return job, "resume", err
 	}
 	committed, err := r.cfg.Store.CommitDownloadIngest(ctx, ingest.ID, ingest.Version)
-	if unlock != nil {
-		unlock()
-	}
-	if errors.Is(err, store.ErrArtifactConflict) {
-		return r.rollbackIngest(ctx, job, ingest)
-	}
+	unlock()
 	if err != nil {
-		// Commit result unknown: re-read SQLite before any replay/compensation.
 		current, readErr := r.cfg.Store.GetIngest(ctx, ingest.ID)
 		if readErr == nil && current.State == registry.IngestCommitted {
 			committed = current
+		} else if errors.Is(err, store.ErrArtifactConflict) || errors.Is(err, store.ErrRegistrationDenied) || errors.Is(err, store.ErrWithdrawn) {
+			return r.holdRegistration(ctx, job, "registration_conflict")
 		} else {
-			return job, "commit_unknown", err
+			out, waitErr := r.wait(ctx, job, "registration_retry", "registration_interrupted", r.now().Add(r.policyConfig().PollInterval))
+			return out, "commit_unknown", joinErrors(err, waitErr)
 		}
 	}
 	if err := r.hook(ctx, "transaction_b_after", map[string]any{"job_id": job.ID, "ingest_id": committed.ID}); err != nil {
@@ -614,7 +655,7 @@ func (r *Runner) rollbackIngest(ctx context.Context, job registry.DownloadJob, i
 	if ingest.State == registry.IngestRolledBack {
 		// Only cleanup and the job transition remain. The library path may
 		// already belong to someone else after a restart.
-		return r.finishRollback(ctx, job, ingest, reason, nil)
+		return r.finishRollback(ctx, job, ingest, reason)
 	}
 	if ingest.State != registry.IngestRollingBack {
 		var err error
@@ -626,25 +667,8 @@ func (r *Runner) rollbackIngest(ctx context.Context, job registry.DownloadJob, i
 	if err := r.hook(ctx, "rolling_back", map[string]any{"job_id": job.ID, "ingest_id": ingest.ID}); err != nil {
 		return job, "rolling_back", err
 	}
-	// tailErr collects the secondary facts after the rollback decision lands
-	// (directory fsync, staging cleanup). The rollback itself continues — state
-	// advancement matters more than cleanup — but lost facts are reported
-	// through the return value.
-	var tailErr error
 	if _, err := os.Lstat(ingest.FinalPath); err == nil {
-		if job.UpgradeFrom != nil {
-			if valid, err := r.validUpgradePath(ingest); err != nil {
-				return job, "rollback", err
-			} else if !valid {
-				return job, "rollback", errors.New("download: refusing to roll back outside the original media root")
-			}
-		}
-		if removeErr := removeExactFile(ingest.FinalPath, uint64(ingest.StagedDev), uint64(ingest.StagedIno), ingest.StagedBytes, ingest.StagedSHA256); removeErr != nil {
-			return job, "rollback", fmt.Errorf("refusing to remove non-identical final path: %w", removeErr)
-		}
-		if err := libraryfile.SyncDir(filepath.Dir(ingest.FinalPath)); err != nil {
-			tailErr = fmt.Errorf("final path removed but directory sync failed: %w", err)
-		}
+		return r.holdRegistration(ctx, job, "destination_conflict")
 	} else if !os.IsNotExist(err) {
 		return job, "rollback", err
 	}
@@ -652,12 +676,13 @@ func (r *Runner) rollbackIngest(ctx context.Context, job registry.DownloadJob, i
 	if err != nil {
 		return job, "rollback_state", err
 	}
-	return r.finishRollback(ctx, job, ingest, reason, tailErr)
+	return r.finishRollback(ctx, job, ingest, reason)
 }
 
-func (r *Runner) finishRollback(ctx context.Context, job registry.DownloadJob, ingest registry.LibraryIngest, reason string, tailErr error) (registry.DownloadJob, string, error) {
+func (r *Runner) finishRollback(ctx context.Context, job registry.DownloadJob, ingest registry.LibraryIngest, reason string) (registry.DownloadJob, string, error) {
+	var tailErr error
 	if err := r.cleanupStaging(ingest); err != nil {
-		tailErr = joinErrors(tailErr, fmt.Errorf("staging cleanup: %w", err))
+		tailErr = fmt.Errorf("staging cleanup: %w", err)
 	}
 	current, err := r.cfg.Store.GetJob(ctx, job.ID)
 	if err != nil {

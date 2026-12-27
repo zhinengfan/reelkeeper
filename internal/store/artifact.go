@@ -71,7 +71,7 @@ WHERE NOT EXISTS (
 		artifact.Episode,
 	)
 	if err != nil {
-		if isConstraintViolation(err) {
+		if isUniqueViolation(err) {
 			return 0, fmt.Errorf("write artifact %q: %w", derefString(artifact.Path), ErrExists)
 		}
 		return 0, fmt.Errorf("write artifact %q: %w", derefString(artifact.Path), err)

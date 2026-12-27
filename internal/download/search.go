@@ -482,7 +482,11 @@ func (r *Runner) confirmManagedTorrent(ctx context.Context, job registry.Downloa
 }
 
 func (r *Runner) authorizeAttempt(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt) (jobAuthorization, Candidate, error) {
-	auth, err := r.authorize(ctx, job)
+	return r.authorizeAttemptForPath(ctx, job, attempt, "")
+}
+
+func (r *Runner) authorizeAttemptForPath(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, publishedPath string) (jobAuthorization, Candidate, error) {
+	auth, err := r.authorizeForPath(ctx, job, publishedPath)
 	if err != nil {
 		return auth, Candidate{}, err
 	}

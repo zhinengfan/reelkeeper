@@ -166,10 +166,11 @@ func TestFavoriteRetentionFollowsCommittedUpgradeOnly(t *testing.T) {
 INSERT INTO favorite_sync(server_id,subject_id,policy,reason,closed_at) VALUES('screen','viewer','{}','favorite_disabled',1);
 INSERT INTO local_save_intent(tmdb_id,media_type,scope,mode,state,created_at,updated_at,favorite_generation,allowed_seasons)
 VALUES(82,'tv','title','follow_favorite','canceled',1,1,1,'[1]');
+INSERT INTO title(tmdb_id,media_type,state) VALUES(82,'tv','available');
 INSERT INTO episode(tmdb_id,season,episode,state) VALUES(82,1,1,'materialized');
 INSERT INTO download_job(media_type,tmdb_id,season,episode,target_quality,state,attempt_no,created_at,updated_at,authorization,intent_id,intent_revision,upgrade_from)
 VALUES('tv',82,1,1,'1080p','completed',1,1,1,'intent',1,1,NULL),('tv',82,1,1,'2160p','ingesting',1,1,1,'manual',NULL,NULL,1);
-INSERT INTO download_attempt(job_id,generation,created_at,updated_at) VALUES(1,1,1,1),(2,1,1,1);
+INSERT INTO download_attempt(job_id,generation,created_at,updated_at,downloader_kind) VALUES(1,1,1,1,'bt'),(2,1,1,1,'bt');
 INSERT INTO artifact(tmdb_id,season,episode,path,kind,task_id,format,bytes) VALUES(82,1,1,'old.mkv','mp4',1,'mkv',10);
 INSERT INTO artifact_retention(artifact_id,intent_id) VALUES(1,1);
 INSERT INTO download_attempt_episode(attempt_id,season,episode,state,library_path,bytes,sha256,artifact_id,updated_at,measured_quality)

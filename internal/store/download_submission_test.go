@@ -88,6 +88,9 @@ func TestDownloadSubmissionBundleIsAtomic(t *testing.T) {
 
 func TestCommitDownloadIngestTransactionBExactlyOnce(t *testing.T) {
 	s, ctx := newStore(t)
+	if err := s.CreateTitle(ctx, &registry.Title{TMDBID: 9903, MediaType: "tv", State: registry.StateAvailable}); err != nil {
+		t.Fatal(err)
+	}
 	job, err := s.CreateJob(ctx, tvJob(9903, 1, 1, "1080p"))
 	if err != nil {
 		t.Fatal(err)
@@ -128,6 +131,15 @@ func TestCommitDownloadIngestTransactionBExactlyOnce(t *testing.T) {
 	published, err := s.TransitionIngest(ctx, ingest.ID, ingest.Version, registry.IngestPublished, "")
 	if err != nil {
 		t.Fatal(err)
+	}
+	if _, err := s.CommitDownloadIngest(ctx, published.ID, published.Version); !errors.Is(err, store.ErrRegistrationDenied) {
+		t.Fatalf("registration before ingestion: %v", err)
+	}
+	for _, state := range []registry.JobState{registry.JobQueued, registry.JobDownloading, registry.JobVerifying, registry.JobIngesting} {
+		job, err = s.TransitionJob(ctx, job.ID, job.Version, state, registry.JobTransition{})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	committed, err := s.CommitDownloadIngest(ctx, published.ID, published.Version)
 	if err != nil {

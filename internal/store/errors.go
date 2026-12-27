@@ -4,6 +4,7 @@ import (
 	"errors"
 
 	sqlite "modernc.org/sqlite"
+	sqlite3 "modernc.org/sqlite/lib"
 )
 
 // Sentinel errors of the persistence layer: package-level values wrapped with
@@ -36,6 +37,8 @@ var (
 	// row is left untouched.
 	ErrVersionConflict = errors.New("optimistic version conflict")
 
+	ErrRegistrationDenied = errors.New("download registration requires the original grant")
+
 	ErrSaveIntentProtected = errors.New("active save intent protects this work")
 
 	// Only a verified sync may issue a follow_favorite intent.
@@ -54,4 +57,9 @@ func isConstraintViolation(err error) bool {
 		return sqliteErr.Code()&0xff == sqliteConstraint
 	}
 	return false
+}
+
+func isUniqueViolation(err error) bool {
+	var e *sqlite.Error
+	return errors.As(err, &e) && e.Code() == sqlite3.SQLITE_CONSTRAINT_UNIQUE
 }

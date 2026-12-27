@@ -165,8 +165,9 @@ func TestWaitingIngestRespectsCommitBoundary(t *testing.T) {
 				t.Fatal(err)
 			}
 			if boundary == "ordinary" {
-				if got.State != registry.JobCompleted || upgradeLedger(t, f, 1).ArtifactID == nil || upgradeBytes(t, f.finalPath) != upgradeBytes(t, f.sourcePath) {
-					t.Fatal("published file not registered")
+				if got.State != registry.JobWaiting || got.WaitReason == nil || *got.WaitReason != "registration_review" ||
+					upgradeLedger(t, f, 1).ArtifactID != nil || upgradeBytes(t, f.finalPath) != upgradeBytes(t, f.sourcePath) || f.scan.count() != 0 {
+					t.Fatal("published file must wait for review after revocation")
 				}
 				return
 			}
@@ -174,6 +175,11 @@ func TestWaitingIngestRespectsCommitBoundary(t *testing.T) {
 			if boundary == "transaction_b_after" {
 				if next.State != registry.IngestCommitted || next.CleanedAt == nil || got.State != registry.JobCompleted || upgradeBytes(t, next.FinalPath) != upgradeBody {
 					t.Fatalf("committed upgrade %+v", next)
+				}
+			} else if boundary == "published" {
+				if next.State != registry.IngestPublished || got.State != registry.JobWaiting || upgradeBytes(t, next.FinalPath) != upgradeBody ||
+					upgradeBytes(t, f.finalPath) != upgradeBytes(t, f.sourcePath) {
+					t.Fatal("both files must survive a revoked upgrade")
 				}
 			} else {
 				if next.State != registry.IngestRolledBack || got.State != registry.JobFailed || upgradeBytes(t, f.finalPath) != upgradeBytes(t, f.sourcePath) {
@@ -314,6 +320,9 @@ func TestPublishTimeoutPreservesPreparedUpgrade(t *testing.T) {
 		runUpgradeTo(t, f, "prepared")
 		next := upgradeIngest(t, f)
 		if existing {
+			if err := os.Link(f.finalPath, *next.RollbackArchivePath); err != nil {
+				t.Fatal(err)
+			}
 			if err := os.Link(next.StagingPath, next.FinalPath); err != nil {
 				t.Fatal(err)
 			}
@@ -385,7 +394,7 @@ func TestRevokedPackPeerAfterConfirmationCrash(t *testing.T) {
 func TestRevokedQueuedRetryRecognizesPriorSubmission(t *testing.T) {
 	f := managedOriginal(t)
 	startManagedUpgrade(t, f)
-	runUpgradeTo(t, f, "published")
+	runUpgradeTo(t, f, "prepared")
 	f.policy.decisions[101] = rules.RouteDecision{Action: rules.ActionStream}
 	runUpgradeTo(t, f, "rolled_back")
 	delete(f.policy.decisions, 101)
@@ -523,7 +532,11 @@ func TestPreparedFinalSurvivesMissingStage(t *testing.T) {
 			if err := checkIngestBytes(i.FinalPath, i); err != nil {
 				t.Fatal("published file lost", err)
 			}
-			if upgradeLedger(t, f, 1).ArtifactID == nil || f.scan.count() != 1 {
+			if action == "cancel" {
+				if upgradeLedger(t, f, 1).ArtifactID != nil || f.scan.count() != 0 {
+					t.Fatal("canceled publication was registered or scanned")
+				}
+			} else if upgradeLedger(t, f, 1).ArtifactID == nil || f.scan.count() != 1 {
 				t.Fatal("expected one registration and scan")
 			}
 		})
