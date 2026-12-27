@@ -781,6 +781,10 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 	}
 
 	sourcesPath := resolveSourcesPath(global, opts.sources)
+	dataDir, err := filepath.Abs(resolveDataDir(global))
+	if err != nil {
+		return nil, fmt.Errorf("episode fetch: resolve data directory: %w", err)
+	}
 	site, client, err := panSearchClient(sourcesPath, opts.site)
 	if err != nil {
 		return nil, err
@@ -818,7 +822,7 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 	// semantics): a PanSou hit is a whole-show share, and the operator wants each
 	// one recorded, best first -- see internal/source/pan/candidate.go and
 	// configs/selection.pan.example.yaml.
-	rules, err := config.LoadSelectionForOrDefault(resolveDataDir(global), selector.KindPan)
+	rules, err := config.LoadSelectionForOrDefault(dataDir, selector.KindPan)
 	if err != nil {
 		return result, fmt.Errorf("episode fetch: %w", err)
 	}
@@ -885,14 +889,14 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 		return result, nil
 	}
 
-	dbPath := filepath.Join(resolveDataDir(global), "registry.db")
+	dbPath := filepath.Join(dataDir, "registry.db")
 	st, err := store.Open(dbPath)
 	if err != nil {
 		return result, fmt.Errorf("episode fetch: open registry %q: %w", dbPath, err)
 	}
 	defer st.Close()
 
-	private, err := download.NewFilePayloadStore(filepath.Join(filepath.Dir(dbPath), "downloads", "private"))
+	private, err := download.NewFilePayloadStore(filepath.Join(dataDir, "downloads", "private"))
 	if err != nil {
 		return result, err
 	}

@@ -173,6 +173,49 @@ func failedPanPage(t *testing.T, bin, dir string, args []string, jsonMode bool) 
 	return data
 }
 
+func TestPanFetchRelativeConfigCLI(t *testing.T) {
+	bin := buildAgentCLI(t)
+	for _, mode := range []string{"directory", "yaml", "environment"} {
+		t.Run(mode, func(t *testing.T) {
+			env := newPanEpisodeEnv(t, panFixtureBody)
+			dir := "./" + filepath.Base(env.dir)
+			args := []string{"episode", "fetch", "--source", "pan", "--title", env.opts().title, "--json"}
+			switch mode {
+			case "directory":
+				args = append(args, "--config", dir)
+			case "yaml":
+				args = append(args, "--config", dir+"/sources.yaml")
+			}
+			db := filepath.Join(env.dir, "registry.db")
+			for _, dry := range []bool{true, false, false} {
+				cmd := exec.Command(bin, args...)
+				cmd.Dir = filepath.Dir(env.dir)
+				cmd.Env = []string{"HOME=" + env.dir}
+				if mode == "environment" {
+					cmd.Env = append(cmd.Env, "RK_CONFIG="+dir)
+				}
+				if dry {
+					cmd.Args = append(cmd.Args, "--dry-run")
+				}
+				out, err := cmd.Output()
+				var result panFetchResult
+				if err != nil || json.Unmarshal(out, &result) != nil || result.Total != 4 || result.DryRun != dry {
+					t.Fatalf("unexpected search result for dry-run=%t: %v", dry, err)
+				}
+				if dry {
+					if _, err := os.Stat(db); !os.IsNotExist(err) {
+						t.Fatal("preview created a registry")
+					}
+					continue
+				}
+				if total, unique := countPanSources(t, db); total != 3 || unique != 3 {
+					t.Fatalf("recorded %d rows for %d unique shares", total, unique)
+				}
+			}
+		})
+	}
+}
+
 func TestPanFetchFailedPageCLI(t *testing.T) {
 	bin := buildAgentCLI(t)
 	for _, failure := range []string{"timeout", "filtered"} {
