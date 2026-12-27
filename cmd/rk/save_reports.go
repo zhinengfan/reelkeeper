@@ -49,7 +49,10 @@ func (p *saveReports) ReportForTitle(id int64) (download.PlanReport, error) {
 
 func (p *saveReports) plan(ctx context.Context, runner download.Planner, now time.Time) (download.PlanReport, error) {
 	report, err := runner.Plan(ctx, now)
-	if err == nil {
+	if err != nil {
+		// A failed round cannot report the previous round's jobs as current.
+		p.byTitle.Store(nil)
+	} else {
 		p.record(report)
 	}
 	return report, err

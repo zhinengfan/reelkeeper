@@ -26,7 +26,6 @@ pan:
   - key: quark
     provider: quark
     base: ${PANSOU_TEST_BASE}
-    mount_root: /mnt/example-drive
   - key: aliyun
     provider: aliyun
   - key: defaultbase
@@ -41,8 +40,7 @@ pan:
 		t.Fatalf("sites = %+v, want 3", sites)
 	}
 	if sites[0].Key != "quark" || sites[0].Provider != "quark" ||
-		sites[0].Base != "http://192.0.2.11:8888" ||
-		sites[0].MountRoot != "/mnt/example-drive" {
+		sites[0].Base != "http://192.0.2.11:8888" {
 		t.Errorf("sites[0] = %+v", sites[0])
 	}
 	if got := sites[0].Base; got != "http://192.0.2.11:8888" {

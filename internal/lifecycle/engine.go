@@ -14,12 +14,15 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"sort"
 	"strings"
 	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/download"
 	"github.com/zhinengfan/reelkeeper/internal/events"
+	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
@@ -42,40 +45,25 @@ const (
 	ActionDryRun = "dry-run"
 )
 
-// Step.Reason vocabulary: tell the five "nothing happened" outcomes apart
-// without parsing prose — policy refusal, empty candidate set, quality miss,
-// failure, and existing_task (already done/queued; never re-triggers an
-// external call). Each name maps to a different fix.
+// Step.Reason distinguishes policy, playback, and save outcomes in round reports.
 const (
 	// ReasonPermission: the routing decision does not permit landing this title
 	// on disk (default stream, download.auto off, or no permitted channel).
 	ReasonPermission = "permission"
-	// ReasonRulesUnverified: rules.yaml / corrections.yaml could not be re-read, so
-	// no permission on disk can be confirmed. A stream may use the previous
-	// snapshot; a landing copy may not, because it can delete the cloud source.
+	// ReasonRulesUnverified marks a failed reload of the effective rules.
 	ReasonRulesUnverified = "rules_unverified"
 	// ReasonQuality: candidates existed but none met routing.min_quality.
 	ReasonQuality = "quality"
-	// ReasonQualityUnproven: the rule set an explicit min_quality and the candidate
-	// is a landing channel that advertises no resolution at all. A stream may
-	// still be attempted (source.quality is a hint), but a copy into the library is
-	// an irreversible external write that needs evidence it meets the floor.
-	ReasonQualityUnproven = "quality_unproven"
 	// ReasonNoCandidate: the source step found nothing usable at all.
 	ReasonNoCandidate = "no_candidate"
 	// ReasonFailed: a real failure (network, store, materializer error, …).
 	ReasonFailed = "failed"
-	// ReasonExistingTask: an equivalent task/artifact already exists, so nothing
-	// was called. Never a failure by itself.
+	// ReasonExistingTask means the current save plan found an active job.
 	ReasonExistingTask = "existing_task"
-	// ReasonChannelUnsupported: the policy allows a landing channel this build
-	// cannot run unattended (bt needs a finished download, pan needs a transfer
-	// adapter for share locators).
+	// ReasonChannelUnsupported means the executor has no report for a legacy source.
 	ReasonChannelUnsupported = "channel_unsupported"
-	// ReasonTransferPending: the share handoff started (or reused) an external
-	// transfer task but the mount does not show the files yet. Nothing was copied;
-	// the next round retries, and the task is reused rather than duplicated.
-	ReasonTransferPending = "transfer_pending"
+	// ReasonDownloadWaiting means a plan exists but the local files are incomplete.
+	ReasonDownloadWaiting = "download_waiting"
 	// ReasonWithdrawn: the persisted withdrawal marker covers this
 	// work/episode, so no file may be written or downloaded. It is a decision,
 	// not a failure: the title stays in its state and `rk library restore
@@ -87,19 +75,8 @@ const (
 	ReasonDownloadQueued = "download_queued"
 )
 
-// SourceSkip reasons reported by a SourceFinder for a channel it did not
-// probe. They are what lets the round explain "no candidate" without guessing.
-const (
-	// SkipPolicy: the routing rule's prefer list excludes this channel.
-	SkipPolicy = "policy"
-	// SkipPermission: the channel would land on disk and the download gate is off.
-	SkipPermission = "permission"
-	// SkipUnsupported: no unattended adapter for this channel in this build.
-	SkipUnsupported = "unsupported"
-	// SkipUnavailable: the channel is configured but unusable right now (no
-	// mount, no credentials, alive: false, …).
-	SkipUnavailable = "unavailable"
-)
+// SkipPolicy means the playback route excludes CMS.
+const SkipPolicy = "policy"
 
 // Decision queue kinds: aliases of the single definition in internal/registry.
 // They used to be duplicated literals here — the drift that once made a
@@ -120,7 +97,7 @@ var (
 	ErrNoSourceFinder  = errors.New("lifecycle: source finder is not configured")
 	ErrNoSource        = errors.New("lifecycle: no source available")
 	ErrNoMaterializer  = errors.New("lifecycle: materializer is not configured")
-	ErrNoDownloader    = errors.New("lifecycle: pan downloader is not configured")
+	ErrNoLandingReport = errors.New("lifecycle: no save report for this title")
 	ErrNoArtifacts     = errors.New("lifecycle: materializer produced no artifact")
 	ErrNoSourceStore   = errors.New("lifecycle: source store is not configured")
 	ErrNoUserState     = errors.New("lifecycle: user state store is not configured")
@@ -150,33 +127,10 @@ var (
 	// "found, but not good enough".
 	ErrQualityBelowFloor = errors.New("lifecycle: no candidate meets routing.min_quality")
 
-	// ErrQualityUnknown marks a title whose only permitted candidates are landing
-	// channels that advertise no resolution while the rule sets an explicit
-	// min_quality. There is no evidence for the floor, and a copy into the library
-	// is not reversible, so it stays closed (a repairable config/source problem).
-	ErrQualityUnknown = errors.New("lifecycle: candidate advertises no resolution to prove routing.min_quality")
-
-	// ErrRulesUnverified marks a step whose rules could not be re-read, so the
-	// effective disk-landing permission cannot be confirmed. Streaming may continue
-	// on the previous snapshot; an automated copy/download must not start.
+	// A failed rules reload can still serve CMS streams from the last snapshot.
 	ErrRulesUnverified = errors.New("lifecycle: rules could not be re-read; automatic download stays closed")
 
-	// ErrTransferPending marks a share handoff whose external transfer task was
-	// accepted but whose files are not readable under the mount yet. It is a
-	// retryable external state, not a failure of this round: nothing was copied,
-	// nothing was deleted, and the recorded task is reused next time.
-	ErrTransferPending = errors.New("lifecycle: pan transfer is still in progress")
-
-	// ErrNoTransferAdapter marks a share locator (a PanSou link) when no handoff
-	// adapter is wired: the copy step needs a mount path, and turning a share into
-	// one is the QAS/transfer job. Saying so beats "mount path is not inside the
-	// mount root".
-	ErrNoTransferAdapter = errors.New("lifecycle: no pan transfer adapter is configured for share locators")
-
-	// ErrArtifactConflict marks a copied file whose destination path is already
-	// registered to different coordinates (another title, season, episode or kind).
-	// Not an idempotent duplicate: counting it as success would let the copy look
-	// materialized while the registry points at a different fact.
+	// The path is already registered to another title, episode or artifact kind.
 	ErrArtifactConflict = store.ErrArtifactConflict
 )
 
@@ -188,7 +142,6 @@ type Store interface {
 	TransitionTitle(ctx context.Context, tmdbID int64, to registry.State) error
 	UpsertSource(ctx context.Context, source *registry.Source) (int64, error)
 	PushDecision(ctx context.Context, kind string, payload any) (int64, error)
-	WriteCopiedArtifacts(ctx context.Context, artifacts []registry.Artifact) (written, existing int, err error)
 }
 
 // transitionEventStore is the optional capability of store.Store that reports
@@ -250,11 +203,6 @@ type SourceCandidate struct {
 	Alive     *bool
 	Priority  *int
 	CheckedAt *int64
-
-	// NeedsDownload marks a source that must be copied into the library before it
-	// can be played. Informational only: advanceSourced re-reads source.kind from SQLite,
-	// so Kind == "pan" is authoritative there.
-	NeedsDownload bool
 }
 
 // SourceRequest gives a SourceFinder everything the rules-based router would
@@ -264,7 +212,7 @@ type SourceRequest struct {
 	Route     rules.RouteDecision
 	Favorited bool
 
-	// Unrestricted probes every configured channel, not just the route-allowed ones.
+	// Unrestricted permits a CMS lookup outside the playback route.
 	// Only an explicit manual repair sets it (rk episode backfill): missing episodes
 	// of a title already in the library, nothing downloaded, and a `prefer: [bt]`
 	// rule must not turn a repair into "no source".
@@ -312,16 +260,14 @@ type SourceOutcome struct {
 	RouteNote string `json:"route_note,omitempty"`
 }
 
-// SourceSkip is one channel a finder did not probe and why (see the Skip* reasons).
+// SourceSkip describes a playback channel the finder did not probe.
 type SourceSkip struct {
 	Kind   string `json:"kind"`
 	Reason string `json:"reason"`
 	Detail string `json:"detail,omitempty"`
 }
 
-// SourceFinder probes the configured sources (cms / pan / bt). The engine adds
-// only the state-machine rules around it: any alive source → Sourced, all dead
-// → no_source queue entry.
+// SourceFinder looks up CMS playback candidates.
 type SourceFinder interface {
 	FindSources(ctx context.Context, req SourceRequest) (*SourceResult, error)
 }
@@ -440,10 +386,7 @@ type MaterializeRequest struct {
 	StillWithdrawn func(season, episode int) (bool, error)
 }
 
-// MaterializeResult reports a materialization. A normal cms/bt run returns the
-// artifact rows it wrote. Done=true lets a title advance when the materializer
-// did work that produces no new artifact row; a pan source never takes this
-// path (it is downloaded into a real file, see Downloader).
+// MaterializeResult describes playback files and the episodes left to publish.
 type MaterializeResult struct {
 	Failed     *EpisodeRef         `json:"failed_episode,omitempty"`
 	Unverified []EpisodeRef        `json:"unverified,omitempty"`
@@ -464,9 +407,7 @@ type MaterializeResult struct {
 	Withdrawn []EpisodeRef `json:"withdrawn,omitempty"`
 }
 
-// Materializer writes the chosen source into the media library (strm / mp4 /
-// torrent) or records the link. The engine persists the returned artifact rows
-// and owns the Sourced → Materialized transition.
+// Materializer publishes CMS streams. The engine records each artifact and transition.
 type Materializer interface {
 	Materialize(ctx context.Context, req MaterializeRequest) (*MaterializeResult, error)
 }
@@ -479,156 +420,9 @@ func (f MaterializerFunc) Materialize(ctx context.Context, req MaterializeReques
 	return f(ctx, req)
 }
 
-// DownloadRequest identifies pan media to copy from a mount into the library.
-type DownloadRequest struct {
-	MountRoot       string
-	MountPath       string
-	MediaRoot       string
-	Title           *registry.Title
-	DeleteAfterCopy bool
-}
-
-// DownloadResult reports one pan download. Files are the real files that
-// landed in the media library (kind=mp4), never strm rows.
-type DownloadResult struct {
-	Files    []registry.Artifact `json:"files,omitempty"`
-	Bytes    int64               `json:"bytes,omitempty"`
-	Deleted  int                 `json:"deleted,omitempty"`
-	Warnings []string            `json:"warnings,omitempty"`
-	// SourceFiles are the staging files this copy actually read (absolute mount
-	// paths of the media entries). The staging audit uses them to show that a
-	// staging directory is exactly this copy's: a downloader that does not report
-	// them leaves the audit ineligible. Additive field.
-	SourceFiles []string `json:"source_files,omitempty"`
-	// Reused counts media files that already existed in the library with exactly
-	// the same content (a retry after a failed registration). They are recognised,
-	// never overwritten: a same-named file with different content fails the copy.
-	Reused int `json:"reused,omitempty"`
-}
-
-// Downloader copies one pan source into the local media library. The concrete
-// implementation is pan.Downloader; the engine only sees this interface so the
-// state machine stays testable without a mount or a cloud account.
-type Downloader interface {
-	Download(ctx context.Context, req DownloadRequest) (*DownloadResult, error)
-}
-
-// DownloaderFunc adapts a function to Downloader.
-type DownloaderFunc func(ctx context.Context, req DownloadRequest) (*DownloadResult, error)
-
+// LandingReports reads the existing save plan without creating or advancing jobs.
 type LandingReports interface {
 	ReportForTitle(tmdbID int64) (download.PlanReport, error)
-}
-
-// PrepareRequest asks a landing adapter to make a share identity readable under the
-// rclone mount ("QAS transfer + mount handoff"). It is only built after the routing
-// permission was verified — twice: the step's decision and the pre-copy re-check.
-// Route is carried for diagnostics, not as a second permission source.
-type PrepareRequest struct {
-	Title *registry.Title
-	// TMDBID / Season bind the external staging to one landing object, so a share
-	// that carries several works (or a retry in another season) cannot reuse or
-	// clean another object's staging. Season 0 = unknown.
-	TMDBID   int64
-	Season   int
-	ShareURL string
-	Route    rules.RouteDecision
-}
-
-// PrepareResult reports where the transfer's files became readable, and the
-// identity of the external task/mount that produced them. Task/SavePath are
-// opaque to the engine; it only echoes them into details and later hands them
-// back for cleanup.
-type PrepareResult struct {
-	// ShareURL is the share identity the transfer was started from. It is reported
-	// in the step detail and handed back to cleanup; it is never rewritten into the
-	// source row (the locator keeps the share identity).
-	ShareURL string
-	// MountPath is where the transfer's files are readable, and the copy source.
-	MountPath string
-	// TaskName / SavePath are the staging identity derived from the landing
-	// object. They are opaque to the engine; it echoes them and hands them back for
-	// the verified cleanup.
-	TaskName string
-	SavePath string
-	// PriorMount reports that the staging was already readable, so this attempt
-	// issued no external run (a retry after a failed registration).
-	PriorMount bool
-	// MediaFiles is how many readable media files proved the mount is ready.
-	MediaFiles int
-	Detail     string
-}
-
-// TransferPreparer turns a share identity into a readable mount path. The
-// concrete implementation is the pan handoff; an engine without one can still
-// copy pan locators that are already mount paths.
-type TransferPreparer interface {
-	Prepare(ctx context.Context, req PrepareRequest) (*PrepareResult, error)
-}
-
-// TransferPreparerFunc adapts a function to TransferPreparer.
-type TransferPreparerFunc func(ctx context.Context, req PrepareRequest) (*PrepareResult, error)
-
-// Prepare implements TransferPreparer.
-func (f TransferPreparerFunc) Prepare(ctx context.Context, req PrepareRequest) (*PrepareResult, error) {
-	return f(ctx, req)
-}
-
-// AuditStagingRequest describes the staging of one transfer whose library copy was
-// just registered.
-type AuditStagingRequest struct {
-	Title *registry.Title
-	// Identity of the staging (same values Prepare received).
-	TMDBID   int64
-	Season   int
-	ShareURL string
-	TaskName string
-	SavePath string
-	// MountPath is where the copy read from.
-	MountPath string
-	// RegisteredPaths are the staging files of this copy whose artifact rows are
-	// now in the registry. The audit may only call a staging "this copy's" when its
-	// complete media set is exactly these files.
-	RegisteredPaths []string
-}
-
-// StagingAudit is the evidence an auditor reports about one staging. This build
-// never deletes remote content: Retained is always true and the engine only reports
-// it. Remote deletion needs two facts unobtainable atomically here (the exact remote
-// object list at delete time, and no concurrent additions before a recursive delete),
-// so it is deliberately not implemented.
-type StagingAudit struct {
-	// Retained reports that the staging was kept. It is true for every result in
-	// this build, including when the local evidence is complete (Eligible).
-	Retained bool
-	// Eligible reports that the local evidence identifies the staging as exactly
-	// this copy's media. It is reviewable evidence, not permission to delete.
-	Eligible bool
-	// Reason summarises why the staging is kept / what is missing.
-	Reason string
-	// Detail is the machine-readable evidence line (paths, media counts).
-	Detail string
-}
-
-// StagingAuditor reports what is known about a transfer's staging after the
-// artifact rows were written. It must not delete anything: this build keeps the
-// staging (and the cloud copy) and reports the evidence for a future, safer
-// cleanup contract.
-type StagingAuditor interface {
-	AuditStaging(ctx context.Context, req AuditStagingRequest) (StagingAudit, error)
-}
-
-// StagingAuditorFunc adapts a function to StagingAuditor.
-type StagingAuditorFunc func(ctx context.Context, req AuditStagingRequest) (StagingAudit, error)
-
-// AuditStaging implements StagingAuditor.
-func (f StagingAuditorFunc) AuditStaging(ctx context.Context, req AuditStagingRequest) (StagingAudit, error) {
-	return f(ctx, req)
-}
-
-// Download implements Downloader.
-func (f DownloaderFunc) Download(ctx context.Context, req DownloadRequest) (*DownloadResult, error) {
-	return f(ctx, req)
 }
 
 // Step is the observable result of one Advance. From and To are the same state
@@ -644,10 +438,7 @@ type Step struct {
 	// failure: the matcher cache remembered a transient error from earlier in the
 	// same round (ErrMatchSkipped). Additive field; existing consumers ignore it.
 	Skipped bool `json:"skipped,omitempty"`
-	// Reason is the machine-readable disposition of a blocked/skipped step:
-	// ReasonPermission / ReasonQuality / ReasonNoCandidate / ReasonFailed /
-	// ReasonRulesUnverified / ReasonQualityUnproven / ReasonExistingTask /
-	// ReasonChannelUnsupported / ReasonTransferPending. Empty on moved steps/no-ops.
+	// Reason is the machine-readable disposition of this step.
 	Reason string `json:"reason,omitempty"`
 	// DeliveryError reports that the transition committed but handing its event to
 	// the delivery sink failed. The state change stands — never a rollback — but the
@@ -680,10 +471,7 @@ type Engine struct {
 	matcher      Matcher
 	sources      SourceFinder
 	materializer Materializer
-	downloader   Downloader
 	landing      LandingReports
-	preparer     TransferPreparer
-	staging      StagingAuditor
 
 	// events delivers every persisted transition to external subscribers. nil is
 	// valid: events are still written by the store, nothing is delivered.
@@ -732,20 +520,6 @@ func WithSourceFinder(f SourceFinder) Option { return func(e *Engine) { e.source
 
 // WithMaterializer installs the Sourced → Materialized callback.
 func WithMaterializer(m Materializer) Option { return func(e *Engine) { e.materializer = m } }
-
-// WithTransferPreparer installs the share → mount handoff used when the selected
-// pan locator is a share link rather than a mount path.
-func WithTransferPreparer(p TransferPreparer) Option { return func(e *Engine) { e.preparer = p } }
-
-// WithStagingAuditor installs the post-registration audit of a transfer's staging
-// copy. It is only called after every artifact row was written, and it never
-// deletes anything: this build reports the staging as retained.
-func WithStagingAuditor(a StagingAuditor) Option { return func(e *Engine) { e.staging = a } }
-
-// WithDownloader installs the callback used when the selected source is a pan
-// link: instead of writing a strm, the engine downloads the show into the
-// media library and records the resulting files (kind=mp4).
-func WithDownloader(d Downloader) Option { return func(e *Engine) { e.downloader = d } }
 
 func WithLandingReports(p LandingReports) Option { return func(e *Engine) { e.landing = p } }
 
@@ -1075,8 +849,7 @@ func (e *Engine) advanceDiscovered(ctx context.Context, title *registry.Title) *
 	}
 }
 
-// advanceMatched probes the three source kinds. Any alive source wins; all dead
-// is recorded as no_source and leaves the title in Matched.
+// advanceMatched records CMS sources and queues titles without a playable candidate.
 func (e *Engine) advanceMatched(ctx context.Context, title *registry.Title) *Step {
 	if e.sources == nil {
 		return blockedStep(title.TMDBID, title.State, ActionSource, "source", ErrNoSourceFinder)
@@ -1088,7 +861,10 @@ func (e *Engine) advanceMatched(ctx context.Context, title *registry.Title) *Ste
 	}
 
 	if outcome.Alive == 0 {
-		reason := noCandidateReason(outcome.Result, outcome.Route)
+		reason := ReasonNoCandidate
+		if outcome.Route.Denial == rules.DenialUnverified && !outcome.Route.Allows(rules.SourceKindCMS) {
+			reason = ReasonRulesUnverified
+		}
 		payload := map[string]any{
 			"tmdb_id": title.TMDBID,
 			"name":    titleName(title),
@@ -1130,38 +906,6 @@ func (e *Engine) advanceMatched(ctx context.Context, title *registry.Title) *Ste
 	return e.transition(ctx, title, registry.StateSourced, ActionSource, detail)
 }
 
-// noCandidateReason maps the finder's per-channel skips to the disposition the
-// round reports. Permission wins because it is the one the operator can act on
-// (a title whose only source is a forbidden download channel does have a candidate).
-// When the decision is degraded (rules could not be re-read), the skipped landing
-// channel is reported as rules_unverified: the fix is the file, not download.auto.
-func noCandidateReason(result *SourceResult, decision rules.RouteDecision) string {
-	if result == nil {
-		return ReasonNoCandidate
-	}
-	permission, unsupported := false, false
-	for _, skip := range result.Skipped {
-		switch skip.Reason {
-		case SkipPermission:
-			permission = true
-		case SkipUnsupported:
-			unsupported = true
-		}
-	}
-	switch {
-	case permission && decision.Denial == rules.DenialUnverified:
-		return ReasonRulesUnverified
-	case permission:
-		return ReasonPermission
-	case unsupported:
-		return ReasonChannelUnsupported
-	default:
-		return ReasonNoCandidate
-	}
-}
-
-// errForReason is the sentinel error that matches a disposition, so both the
-// report and `errors.Is` callers can tell the five outcomes apart.
 func errForReason(reason string) error {
 	switch reason {
 	case ReasonPermission:
@@ -1170,12 +914,6 @@ func errForReason(reason string) error {
 		return ErrRulesUnverified
 	case ReasonQuality:
 		return ErrQualityBelowFloor
-	case ReasonQualityUnproven:
-		return ErrQualityUnknown
-	case ReasonTransferPending:
-		return ErrTransferPending
-	case ReasonChannelUnsupported:
-		return ErrNoMaterializer
 	default:
 		return ErrNoSource
 	}
@@ -1216,7 +954,7 @@ func routeSummary(decision rules.RouteDecision) string {
 }
 
 // RefreshSources runs the source step without the state transition: it asks the
-// configured SourceFinder and records every candidate as a source row.
+// configured SourceFinder and records only CMS playback candidates.
 // advanceMatched uses it for Matched → Sourced; episode backfill uses it on a title
 // already Available/Watching, where Sourced is neither a legal edge of
 // registry.ValidTransition nor desirable. Both share one implementation of "which
@@ -1228,7 +966,7 @@ func (e *Engine) RefreshSources(ctx context.Context, title *registry.Title) (*So
 
 // RefreshSourcesManual is RefreshSources for an explicit manual repair
 // (`rk episode backfill`): the route decision is still resolved and reported, but
-// the finder probes every configured channel. The repair writes strm files from
+// the finder probes all configured CMS sites. The repair writes strm files from
 // existing source rows; it never downloads, so download permission does not apply.
 func (e *Engine) RefreshSourcesManual(ctx context.Context, title *registry.Title) (*SourceOutcome, error) {
 	return e.refreshSources(ctx, title, true, nil)
@@ -1267,15 +1005,18 @@ func (e *Engine) refreshSources(ctx context.Context, title *registry.Title, manu
 		result = &SourceResult{}
 	}
 
+	playback := *result
+	playback.Sources = nil
 	outcome := &SourceOutcome{
-		Result: result, Recorded: make([]string, 0, len(result.Sources)),
+		Result: &playback, Recorded: make([]string, 0, len(result.Sources)),
 		Route: route.Decision, RouteNote: routeNote,
 	}
 	for _, candidate := range result.Sources {
-		kind := strings.TrimSpace(candidate.Kind)
-		if kind == "" {
+		kind := strings.ToLower(strings.TrimSpace(candidate.Kind))
+		if kind != rules.SourceKindCMS {
 			continue
 		}
+		playback.Sources = append(playback.Sources, candidate)
 		src := &registry.Source{
 			TMDBID:    int64Ptr(title.TMDBID),
 			Season:    candidate.Season,
@@ -1304,10 +1045,7 @@ func (e *Engine) refreshSources(ctx context.Context, title *registry.Title, manu
 	return outcome, nil
 }
 
-// aliveSourceRows returns the title's usable source rows in priority order (the
-// store orders them, so the first row is the materialization winner). Alive is
-// NULL for sources that were recorded but never probed; that is "unknown", not
-// "dead".
+// Keep unprobed rows (NULL) in the priority order returned by the store.
 func (e *Engine) aliveSourceRows(ctx context.Context, title *registry.Title) ([]registry.Source, error) {
 	sources, err := e.sourceRows.ListSourcesByTitle(ctx, title.TMDBID)
 	if err != nil {
@@ -1322,15 +1060,9 @@ func (e *Engine) aliveSourceRows(ctx context.Context, title *registry.Title) ([]
 	return alive, nil
 }
 
-// advanceSourced materializes the already recorded source rows, acting on the
-// current routing decision and nothing else: only rows decision.Allows accepts are
-// handed to the materializer / downloader; a title with no allowed row blocks with a
-// disposition saying why (permission / quality / no_candidate). The same decision was
-// used when candidates were acquired, so a disallowed row is policy, not mystery.
+// CMS playback takes precedence over legacy pan and BT rows, regardless of priority.
+// Only the save executor can act on download sources.
 func (e *Engine) advanceSourced(ctx context.Context, title *registry.Title) *Step {
-	if e.materializer == nil && e.downloader == nil && e.landing == nil {
-		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "materialize", ErrNoMaterializer)
-	}
 	if e.sourceRows == nil {
 		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "materialize", ErrNoSourceStore)
 	}
@@ -1345,8 +1077,6 @@ func (e *Engine) advanceSourced(ctx context.Context, title *registry.Title) *Ste
 				title.TMDBID, ErrNoSource))
 	}
 
-	// Resolve the policy from disk now, not at process start: the side effects
-	// below are a CMS query, a library write and possibly a real download.
 	resolution, note, err := e.routeDecision(ctx, title)
 	if err != nil {
 		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "materialize", err)
@@ -1360,10 +1090,6 @@ func (e *Engine) advanceSourced(ctx context.Context, title *registry.Title) *Ste
 			fmt.Errorf("title %d: %w: %s", title.TMDBID, errForReason(reason), why))
 	}
 
-	// a withdrawal marker is checked before the first side effect
-	// (site detail, L1 probe, torrent/copy). The marker covers the work (title
-	// scope) or one exact episode (episode scope); a coordinate-less landing row
-	// with episode markers present is refused rather than guessed.
 	withdrawals, err := e.loadWithdrawals(ctx, title.TMDBID)
 	if err != nil {
 		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "materialize", err)
@@ -1374,7 +1100,7 @@ func (e *Engine) advanceSourced(ctx context.Context, title *registry.Title) *Ste
 		var ambiguous bool
 		usable, blockedRows, ambiguous = filterWithdrawnSources(withdrawals, title.TMDBID, usable)
 		if len(usable) == 0 {
-			detail := fmt.Sprintf("withdrawal covers %d source rows%s, skipping writes and downloads. Use rk library restore --apply to restore",
+			detail := fmt.Sprintf("withdrawal covers %d source rows%s, skipping publication. Use rk library restore --apply to restore",
 				len(blockedRows), withdrawnScopeText(withdrawals, title.TMDBID))
 			if ambiguous {
 				detail += ". Some source rows lack episode IDs and may be withdrawn, blocking automatic writes"
@@ -1387,28 +1113,15 @@ func (e *Engine) advanceSourced(ctx context.Context, title *registry.Title) *Ste
 		}
 	}
 
-	if rules.IsDownloadKind(sourceKind(usable[0])) {
-		if sourceKind(usable[0]) == rules.SourceKindBT && e.landing != nil {
-			return e.advanceBTFromReport(ctx, title, usable, resolution.Decision)
-		}
-		if withdrawals.activeFor(title.TMDBID) {
-			if step := e.checkLandingWithdrawal(ctx, title, usable[0]); step != nil {
-				return step
-			}
-		}
-		if step := e.existingTaskStep(ctx, title, usable[0], resolution.Decision); step != nil {
-			return step
-		}
-		return e.downloadSourced(ctx, title, usable[0], resolution.Decision, note)
+	streams := streamSourceRows(usable)
+	if len(streams) == 0 {
+		return e.advanceLandingFromReport(ctx, title, usable, resolution.Decision, note)
 	}
+	usable = streams
 	if e.materializer == nil {
 		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "materialize", ErrNoMaterializer)
 	}
 
-	// the materializer needs to know which episodes to write and
-	// which ones already have a file. Without this the old contract was "one file
-	// for the whole show", which is how 39 production titles ended up with 39
-	// S01E01 strm files.
 	pendingEpisodes, existingEpisodes, withdrawnEpisodes, conflicts, scopeErr := e.materializeScope(ctx, title, usable)
 	if scopeErr != nil {
 		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "materialize", scopeErr)
@@ -1476,124 +1189,127 @@ func (e *Engine) advanceSourced(ctx context.Context, title *registry.Title) *Ste
 	return e.transition(ctx, title, registry.StateMaterialized, ActionMaterialize, detail)
 }
 
-func (e *Engine) advanceBTFromReport(ctx context.Context, title *registry.Title, sources []registry.Source, decision rules.RouteDecision) *Step {
-	report, err := e.landing.ReportForTitle(title.TMDBID)
-	if err != nil {
-		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "plan bt landing",
-			fmt.Errorf("plan bt landing for title %d: %w", title.TMDBID, err))
+func (e *Engine) advanceLandingFromReport(ctx context.Context, title *registry.Title, sources []registry.Source, decision rules.RouteDecision, note string) *Step {
+	var report download.PlanReport
+	if e.landing != nil {
+		var err error
+		report, err = e.landing.ReportForTitle(title.TMDBID)
+		if err != nil {
+			return blockedWith(title.TMDBID, title.State, ActionMaterialize, ReasonFailed,
+				fmt.Errorf("read save report for title %d: %w", title.TMDBID, err))
+		}
 	}
-	queued, waiting := len(report.Created), len(report.Waiting)
-	detail := fmt.Sprintf("download queued=%d waiting=%d", queued, waiting)
+	detail := saveReportSummary(report)
 	if len(report.Errors) > 0 {
 		return blockedWith(title.TMDBID, title.State, ActionMaterialize, ReasonFailed,
 			fmt.Errorf("title %d: %s; save plan errors: %s", title.TMDBID, detail, strings.Join(report.Errors, "; ")))
 	}
-	if queued > 0 || waiting > 0 {
-		return &Step{
-			TMDBID: title.TMDBID, From: title.State, To: title.State,
-			Action: ActionNoop, Reason: ReasonDownloadQueued,
-			Detail: detail + "; staying " + title.State.String() + " while the download job is active",
-		}
+	step := &Step{TMDBID: title.TMDBID, From: title.State, To: title.State, Action: ActionNoop, Detail: detail}
+	if len(report.Created)+len(report.Waiting) > 0 {
+		step.Reason = ReasonDownloadQueued
+		return step
 	}
-	if landingReportHasActiveJob(report) {
-		return &Step{
-			TMDBID: title.TMDBID, From: title.State, To: title.State,
-			Action: ActionNoop, Reason: ReasonExistingTask,
-			Detail: detail + "; an active download job already covers this title; staying Sourced",
-		}
-	}
-	complete, why := e.btLandingComplete(ctx, title, sources)
-	if complete {
-		return e.transition(ctx, title, registry.StateMaterialized, ActionMaterialize,
-			"BT episodes all landed as registered local files; "+why)
-	}
-	if report.Considered == 0 {
-		// The planner saw no explicit save intent for this title. The old answer
-		// stays: BT is a landing channel this build cannot run unattended.
-		return e.downloadSourced(ctx, title, sources[0], decision, "")
-	}
-	return &Step{
-		TMDBID: title.TMDBID, From: title.State, To: title.State,
-		Action: ActionNoop,
-		Detail: joinNotes(detail, why, "no new download job; staying Sourced"),
-	}
-}
-
-// landingReportHasActiveJob reports that the planner found a job already
-// covering this title. Both shapes matter: a skip recorded during planning and
-// a waiting job with a JobID (e.g. a capacity wait) are already-owned work, and
-// a second round must not create a duplicate or report Materialized.
-func landingReportHasActiveJob(report download.PlanReport) bool {
 	for _, skip := range report.Skipped {
 		if skip.Reason == "active_job" || skip.Reason == "repair_grace" {
-			return true
+			step.Reason = ReasonExistingTask
+			return step
 		}
 	}
-	for _, wait := range report.Waiting {
-		if wait.JobID > 0 {
-			return true
+
+	complete, why, err := e.landingComplete(ctx, title, sources)
+	if err != nil {
+		return blockedWith(title.TMDBID, title.State, ActionMaterialize, ReasonFailed, err)
+	}
+	if complete {
+		return e.transition(ctx, title, registry.StateMaterialized, ActionMaterialize, joinNotes(detail, why))
+	}
+	if report.Considered > 0 || len(report.Skipped) > 0 {
+		step.Reason = ReasonDownloadWaiting
+		step.Detail = joinNotes(detail, why)
+		return step
+	}
+
+	// A legacy playback rule is never authority to act on a locator.
+	kind := sourceKind(sources[0])
+	for _, source := range sources {
+		if candidate := sourceKind(source); decision.Allows(candidate) {
+			kind = candidate
+			break
 		}
 	}
-	return false
+	manual := fmt.Sprintf("rk episode fetch --source %s --tmdb-id %d --season N --episodes N", kind, title.TMDBID)
+	if !decision.Allows(kind) {
+		reason := ReasonPermission
+		if decision.Denial == rules.DenialUnverified {
+			reason = ReasonRulesUnverified
+		}
+		return blockedWith(title.TMDBID, title.State, ActionMaterialize, reason,
+			fmt.Errorf("title %d: %w: %s", title.TMDBID, errForReason(reason),
+				joinNotes(note, "check download.auto, download.kinds and the save plan", "manual alternative: "+manual)))
+	}
+	return blockedWith(title.TMDBID, title.State, ActionMaterialize, ReasonChannelUnsupported,
+		fmt.Errorf("title %d: %w: %s. Check the save plan or use %s", title.TMDBID, ErrNoLandingReport, why, manual))
 }
 
-// btLandingComplete proves the forward edge Sourced → Materialized for BT: every
-// expected episode coordinate must have a registered, non-strm artifact whose
-// exact path is a real local file. A source row with NULL coordinates maps to
-// S01E01, the same default mapping materializeScope uses.
-func (e *Engine) btLandingComplete(ctx context.Context, title *registry.Title, sources []registry.Source) (bool, string) {
-	expected := make([]EpisodeRef, 0, len(sources))
-	seen := make(map[EpisodeRef]struct{}, len(sources))
-	for _, source := range sources {
-		ref := sourceEpisode(source)
-		if _, dup := seen[ref]; dup {
-			continue
+func saveReportSummary(report download.PlanReport) string {
+	detail := fmt.Sprintf("download queued=%d waiting=%d", len(report.Created), len(report.Waiting))
+	var reasons []string
+	for _, wait := range report.Waiting {
+		if wait.Reason != "" && !slices.Contains(reasons, wait.Reason) {
+			reasons = append(reasons, wait.Reason)
 		}
-		seen[ref] = struct{}{}
-		expected = append(expected, ref)
 	}
-	if len(expected) == 0 {
-		return false, "no BT episode coordinates in the source rows"
+	for _, skip := range report.Skipped {
+		if skip.Reason != "" && !slices.Contains(reasons, skip.Reason) {
+			reasons = append(reasons, skip.Reason)
+		}
+	}
+	return joinNotes(detail, strings.Join(reasons, ", "))
+}
+
+// A share or a title-level locator cannot prove which episodes were saved.
+func (e *Engine) landingComplete(ctx context.Context, title *registry.Title, sources []registry.Source) (bool, string, error) {
+	missing := make(map[EpisodeRef]bool, len(sources))
+	for _, source := range sources {
+		ref, exact := sourceEpisodeExact(source)
+		if !exact {
+			return false, "source lacks episode coordinates", nil
+		}
+		missing[ref] = true
 	}
 	if e.artifacts == nil {
-		return false, "no artifact store to prove the local files"
+		return false, "", ErrNoArtifactStore
 	}
 	rows, err := e.artifacts.ListArtifactsByTitle(ctx, title.TMDBID)
 	if err != nil {
-		return false, fmt.Sprintf("artifact lookup failed: %v", err)
+		return false, "", fmt.Errorf("check registered files for title %d: %w", title.TMDBID, err)
 	}
-	missing := make([]string, 0)
-	for _, ref := range expected {
-		found := false
-		for _, row := range rows {
-			candidate, ok := artifactEpisode(row)
-			if !ok || candidate != ref || row.Path == nil || strings.TrimSpace(*row.Path) == "" {
-				continue
-			}
-			kind := ""
-			if row.Kind != nil {
-				kind = strings.ToLower(strings.TrimSpace(*row.Kind))
-			}
-			if kind == "" || kind == "strm" {
-				continue // a strm is a stream pointer, not a landed local copy
-			}
-			info, statErr := os.Lstat(*row.Path)
-			if statErr == nil && info.Mode().IsRegular() {
-				found = true
-				break
-			}
+	expected := len(missing)
+	for _, row := range rows {
+		ref, ok := artifactEpisode(row)
+		// The registry uses "mp4" for local video, including other containers.
+		if !ok || !missing[ref] || row.TMDBID == nil || *row.TMDBID != title.TMDBID ||
+			row.Kind == nil || !strings.EqualFold(strings.TrimSpace(*row.Kind), "mp4") ||
+			row.Path == nil || !filepath.IsAbs(*row.Path) || !libraryfile.IsVideoExt(*row.Path) {
+			continue
 		}
-		if !found {
-			missing = append(missing, ref.String())
+		info, err := os.Lstat(*row.Path)
+		if err == nil && info.Mode().IsRegular() && info.Size() > 0 {
+			delete(missing, ref)
 		}
 	}
 	if len(missing) > 0 {
-		return false, "BT episodes without a registered local file: " + strings.Join(missing, ",")
+		refs := make([]EpisodeRef, 0, len(missing))
+		for ref := range missing {
+			refs = append(refs, ref)
+		}
+		sortEpisodeRefs(refs)
+		return false, fmt.Sprintf("%d episode(s) without a registered local file, first %s", len(refs), refs[0]), nil
 	}
-	return true, fmt.Sprintf("all %d expected episode(s) have a registered local file", len(expected))
+	return true, fmt.Sprintf("all %d expected episode(s) have a registered local file", expected), nil
 }
 
-func (e *Engine) savePlanDecision(ctx context.Context, title *registry.Title) (*Step, string) {
+func (e *Engine) savePlanDecision(title *registry.Title) (*Step, string) {
 	if e == nil || e.landing == nil {
 		return nil, ""
 	}
@@ -1601,11 +1317,14 @@ func (e *Engine) savePlanDecision(ctx context.Context, title *registry.Title) (*
 	if err != nil {
 		return nil, fmt.Sprintf("save plan error: %v", err)
 	}
-	detail := fmt.Sprintf("download queued=%d waiting=%d", len(report.Created), len(report.Waiting))
+	detail := saveReportSummary(report)
 	if len(report.Errors) > 0 {
 		return nil, joinNotes(detail, "save plan errors: "+strings.Join(report.Errors, "; "))
 	}
 	if len(report.Created) == 0 && len(report.Waiting) == 0 {
+		if len(report.Skipped) > 0 {
+			return nil, detail
+		}
 		return nil, ""
 	}
 	return &Step{
@@ -2014,15 +1733,11 @@ func (e *Engine) MaterializeEpisodes(ctx context.Context, title *registry.Title,
 	return e.materializeSourced(ctx, title, sources, MaterializationOutcome{Pending: pending, Withdrawn: withdrawn}, rules.ManualRepairDecision(), false)
 }
 
-// streamSourceRows keeps the rows an explicit repair can write a strm from. Manual
-// repair starts from every alive row (RefreshSourcesManual probes all channels), but
-// a landing row is not a repair input: no cms locator means the materializer can only
-// refuse it, and keeping it would tempt a future change to "just download it instead"
-// — the routing policy's decision, not the repair's.
+// streamSourceRows excludes historical locators and any unknown source kinds.
 func streamSourceRows(rows []registry.Source) []registry.Source {
 	kept := make([]registry.Source, 0, len(rows))
 	for _, source := range rows {
-		if rules.IsDownloadKind(sourceKind(source)) {
+		if sourceKind(source) != rules.SourceKindCMS {
 			continue
 		}
 		kept = append(kept, source)
@@ -2032,8 +1747,7 @@ func streamSourceRows(rows []registry.Source) []registry.Source {
 
 // materializeScope answers advanceSourced's two episode questions: which episodes
 // still need a file, and which already have one. The expected set comes from the
-// source rows themselves (one CMS row per (season, episode)); a NULL-coordinate row
-// is a legacy "whole show" row and still maps to S01E01 instead of being dropped.
+// CMS source rows with explicit season and episode coordinates.
 //
 // Local-first: a registered non-strm artifact with a real file is an existing episode
 // even when only a CMS source row is present — no new strm is written over it. A
@@ -2237,27 +1951,17 @@ func sourceKind(source registry.Source) string {
 	return strings.ToLower(strings.TrimSpace(*source.Kind))
 }
 
-// selectSourcedRows applies one routing decision to a title's alive source rows: it
-// returns the usable rows in their original priority order, or the disposition
-// explaining why nothing is usable. Rows are not reordered — materializeScope and the
-// CMS materializer rely on "first row per episode wins".
-//
-// The quality floor is per channel, not uniform. A stream may act on a hint ("unlabelled
-// is not low": CMS remarks often carry no resolution, and treating that as "too low"
-// would stop every Korean drama). A landing copy writes into the library and may delete
-// the source, so an explicit floor needs evidence — "no label" is not evidence.
+// selectSourcedRows applies playback policy to CMS candidates. Historical save
+// rows supply coordinates only. Their priority and labels cannot grant a save.
 func selectSourcedRows(rows []registry.Source, decision rules.RouteDecision) (kept []registry.Source, reason, why string) {
-	var forbiddenKinds, lowQuality, unproven []string
-	floorRanked := false
-	if strings.TrimSpace(decision.MinQuality) != "" {
-		_, floorRanked = rules.QualityRank(decision.MinQuality)
-	}
+	var lowQuality []string
 	for _, source := range rows {
 		kind := sourceKind(source)
-		if !decision.Allows(kind) {
-			if !containsString(forbiddenKinds, kind) {
-				forbiddenKinds = append(forbiddenKinds, kind)
-			}
+		if rules.IsDownloadKind(kind) {
+			kept = append(kept, source)
+			continue
+		}
+		if kind != rules.SourceKindCMS || !decision.Allows(kind) {
 			continue
 		}
 		quality := sourceQuality(source)
@@ -2265,102 +1969,19 @@ func selectSourcedRows(rows []registry.Source, decision rules.RouteDecision) (ke
 			lowQuality = append(lowQuality, fmt.Sprintf("%s %s", sourceEpisode(source).String(), quality))
 			continue
 		}
-		if floorRanked && rules.IsDownloadKind(kind) {
-			if _, labelled := rules.QualityRank(quality); !labelled {
-				unproven = append(unproven, fmt.Sprintf("%s %s(%s)", kind, sourceEpisode(source).String(), firstNonEmpty(quality, "unlabelled")))
-				continue
-			}
-		}
 		kept = append(kept, source)
 	}
 	if len(kept) > 0 {
 		return kept, "", ""
 	}
-
-	// Nothing usable: say which refusal came first in the operator's mind. A
-	// forbidden download channel is a permission answer even when the same title
-	// also has below-floor rows.
-	if len(forbiddenKinds) > 0 {
-		landing := false
-		for _, kind := range forbiddenKinds {
-			if rules.IsDownloadKind(kind) {
-				landing = true
-				break
-			}
-		}
-		if landing {
-			if decision.Denial == rules.DenialUnverified {
-				// rules.yaml could not be re-read: the snapshot's grant is not evidence
-				// for a copy that can delete the source. Keep it a separate reason so
-				// the operator fixes the file, not download.auto.
-				return nil, ReasonRulesUnverified, permissionHint(decision, forbiddenKinds)
-			}
-			return nil, ReasonPermission, permissionHint(decision, forbiddenKinds)
-		}
-		// A streaming channel the rule's prefer list excludes is a policy choice,
-		// not a permission problem: there is nothing to permit, the rule asked for
-		// another channel.
-		return nil, ReasonNoCandidate, fmt.Sprintf("no usable source: kinds %s are not in this rule's prefer list (%s)",
-			strings.Join(forbiddenKinds, ","), routeSummary(decision))
-	}
 	if len(lowQuality) > 0 {
-		// Reached only with a rankable floor: MeetsQualityFloor treats an
-		// unparsable floor as "no floor", so a typo can never become a stop.
-		why := fmt.Sprintf("min_quality=%s (rule=%d) rejected %s",
+		return nil, ReasonQuality, fmt.Sprintf("min_quality=%s (rule=%d) rejected %s",
 			decision.MinQuality, decision.RuleIndex, strings.Join(lowQuality, ","))
-		if len(unproven) > 0 {
-			why += "; also unlabelled landing rows: " + strings.Join(unproven, ",")
-		}
-		return nil, ReasonQuality, why
 	}
-	if len(unproven) > 0 {
-		// The floor is explicit and rankable, and these candidates are landing
-		// channels with no advertised resolution: no evidence the copy would meet
-		// the floor. Streaming the same row would be allowed (a stream writes
-		// nothing), so name the channel and give the operator both ways out.
-		why := fmt.Sprintf("min_quality=%s (rule=%d): landing channel(s) %s advertise no resolution; "+
-			"a copy into the library is not reversible, so it needs advertised evidence "+
-			"(stream the same rows, or land them under a rule without min_quality)",
-			decision.MinQuality, decision.RuleIndex, strings.Join(unproven, ","))
-		return nil, ReasonQualityUnproven, why
+	if !decision.Allows(rules.SourceKindCMS) {
+		return nil, ReasonNoCandidate, fmt.Sprintf("CMS is not in this rule's prefer list (%s)", routeSummary(decision))
 	}
-	return nil, ReasonNoCandidate, "no usable source rows under the current routing rule"
-}
-
-// permissionHint explains how a refused landing channel becomes allowed. It
-// names the three keys, because "permission" alone leaves the operator
-// guessing which file to edit.
-func permissionHint(decision rules.RouteDecision, forbidden []string) string {
-	if decision.Denial == rules.DenialUnverified {
-		hint := fmt.Sprintf("the title's usable sources are %s, but rules.yaml/corrections.yaml could not be re-read, "+
-			"so the disk-landing permission cannot be verified; the previous snapshot still serves streams, "+
-			"and automatic landing stays closed until the files parse again (rule=%d, action=%s, denial=%s)",
-			strings.Join(forbidden, ","), decision.RuleIndex, decision.Action, decision.Denial)
-		return hint + "; manual alternative: rk episode fetch --source " + strings.Join(downloadKindsOf(forbidden), "|")
-	}
-	hint := fmt.Sprintf("the title's usable sources are %s, but an automated round may not land them on disk; "+
-		"set download.auto: true and list the channel in download.kinds, and match a rule with "+
-		"action: download and prefer containing it (rule=%d, action=%s, denial=%s)",
-		strings.Join(forbidden, ","), decision.RuleIndex, decision.Action,
-		firstNonEmpty(decision.Denial, "none"))
-	// A landing channel also has a manual path; a streaming channel excluded by
-	// prefer does not (it is simply not what this rule wants).
-	if landing := downloadKindsOf(forbidden); len(landing) > 0 {
-		hint += "; manual alternative: rk episode fetch --source " + strings.Join(landing, "|")
-	}
-	return hint
-}
-
-// downloadKindsOf filters forbidden kinds down to the landing channels, which
-// are the only ones with a manual `rk episode fetch` alternative.
-func downloadKindsOf(kinds []string) []string {
-	var landing []string
-	for _, kind := range kinds {
-		if rules.IsDownloadKind(kind) {
-			landing = append(landing, kind)
-		}
-	}
-	return landing
+	return nil, ReasonNoCandidate, "no usable CMS source rows"
 }
 
 // sourceQuality is a source row's advertised quality ("" when unknown).
@@ -2371,77 +1992,7 @@ func sourceQuality(source registry.Source) string {
 	return strings.TrimSpace(*source.Quality)
 }
 
-// existsString reports whether values already contains want.
-func containsString(values []string, want string) bool {
-	for _, value := range values {
-		if value == want {
-			return true
-		}
-	}
-	return false
-}
-
-// existingTaskStep answers "this landing work is already done" before any external
-// call. The old title-level short-circuit was wrong twice: one landed episode hid
-// every other episode, and a registry row whose file vanished counted as done. The
-// answer now needs the source row's kind and coordinate plus a real local file at the
-// registered path. A coordinate-less pan source whose registered real file exists is
-// still existing_task; a strm is never proof of a landing copy, a missing file never
-// done. This narrows the short-circuit; it adds no second download path.
-func (e *Engine) existingTaskStep(ctx context.Context, title *registry.Title, source registry.Source, decision rules.RouteDecision) *Step {
-	if e.artifacts == nil {
-		return nil
-	}
-	kind := sourceKind(source)
-	if !rules.IsDownloadKind(kind) {
-		return nil
-	}
-	rows, err := e.artifacts.ListArtifactsByTitle(ctx, title.TMDBID)
-	if err != nil || len(rows) == 0 {
-		// A read failure is not a reason to block: the downloader's own write path
-		// will detect an existing path through store.ErrExists.
-		return nil
-	}
-	ref, exact := sourceEpisodeExact(source)
-	matched := 0
-	for _, row := range rows {
-		if row.TMDBID != nil && *row.TMDBID != title.TMDBID {
-			continue
-		}
-		if artifactKindIsStrm(row.Kind) || row.Path == nil || strings.TrimSpace(*row.Path) == "" {
-			continue
-		}
-		info, statErr := os.Lstat(*row.Path)
-		if statErr != nil || !info.Mode().IsRegular() {
-			continue
-		}
-		if exact {
-			rowRef, ok := artifactEpisode(row)
-			if !ok || rowRef != ref {
-				continue
-			}
-		}
-		matched++
-	}
-	if matched == 0 {
-		return nil
-	}
-	scope := "title-level"
-	if exact {
-		scope = ref.String()
-	}
-	detail := fmt.Sprintf("%s download skipped: %d registered local artifact(s) for %s already present (existing_task); "+
-		"nothing was copied or deleted (route=%s)", kind, matched, scope, routeSummary(decision))
-	step := e.transition(ctx, title, registry.StateMaterialized, ActionMaterialize, detail)
-	if step.Action != ActionBlocked {
-		step.Reason = ReasonExistingTask
-	}
-	return step
-}
-
-// sourceEpisodeExact differs from sourceEpisode: it refuses to guess S01E01 for
-// a row without coordinates. A per-episode short-circuit must not be invented
-// from a title-level row; only the pan path uses the guessed form.
+// sourceEpisodeExact never infers a season or an episode from a title-level row.
 func sourceEpisodeExact(source registry.Source) (EpisodeRef, bool) {
 	if source.Season == nil || source.Episode == nil || *source.Season <= 0 || *source.Episode <= 0 {
 		return EpisodeRef{}, false
@@ -2449,322 +2000,8 @@ func sourceEpisodeExact(source registry.Source) (EpisodeRef, bool) {
 	return EpisodeRef{Season: *source.Season, Episode: *source.Episode}, true
 }
 
-// artifactKindIsStrm reports whether a registered artifact is a stream pointer
-// rather than a landed local file. An unset kind is not treated as strm: the pan
-// downloader records mp4 by default, and a real file at the path is the proof.
 func artifactKindIsStrm(kind *string) bool {
 	return kind != nil && strings.EqualFold(strings.TrimSpace(*kind), "strm")
-}
-
-// downloadSourced materializes a pan source by copying it into the media library —
-// deliberately separate from the CMS/BT materializer: a pan source must never produce
-// a strm (the drive is staging, not a stream). Permission is re-asserted here, right
-// before the only call that changes the world outside ReelKeeper: a stale authorization
-// must not copy a show. The re-check re-reads rules.yaml and resolves the decision
-// again, so a rules file that vanished or stopped parsing between the reads closes the
-// landing instead of inheriting the earlier grant.
-func (e *Engine) downloadSourced(ctx context.Context, title *registry.Title, source registry.Source, decision rules.RouteDecision, note string) *Step {
-	kind := sourceKind(source)
-	if kind == "" {
-		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "download source",
-			fmt.Errorf("title %d: download source has no kind: %w", title.TMDBID, ErrNoSource))
-	}
-	if !decision.Download || !decision.Allows(kind) {
-		reason := ReasonPermission
-		if decision.Denial == rules.DenialUnverified {
-			reason = ReasonRulesUnverified
-		}
-		return blockedWith(title.TMDBID, title.State, ActionMaterialize, reason,
-			fmt.Errorf("title %d: %w: %s", title.TMDBID, errForReason(reason),
-				permissionHint(decision, []string{kind})))
-	}
-	// BT is a landing channel without an unattended adapter in this build: a
-	// torrent only produces files once qBittorrent finishes it, which is
-	// `rk episode fetch --source bt --wait`. Saying so is better than letting the
-	// pan downloader try to copy a magnet URI.
-	if kind == rules.SourceKindBT {
-		return blockedWith(title.TMDBID, title.State, ActionMaterialize, ReasonChannelUnsupported,
-			fmt.Errorf("title %d: bt is permitted by the routing rules but no unattended download adapter is wired "+
-				"(a torrent needs a finished download): use rk episode fetch --source bt --wait: %w",
-				title.TMDBID, ErrNoDownloader))
-	}
-	if e.downloader == nil {
-		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "download pan source", ErrNoDownloader)
-	}
-
-	locator := ""
-	if source.Locator != nil {
-		locator = strings.TrimSpace(*source.Locator)
-	}
-	if locator == "" {
-		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "download pan source",
-			fmt.Errorf("title %d: %s source has no locator: %w", title.TMDBID, kind, ErrNoSource))
-	}
-
-	// Last check before the copy: re-read the rules and resolve the decision again.
-	// Every read above took time, and rules.yaml is edited by humans: it may be gone,
-	// truncated, invalid, or tighter by now. Landing on the decision resolved two reads
-	// ago is what "verify permission before the side effect" forbids.
-	checked, reason, checkErr := e.recheckLanding(ctx, title, source)
-	if checkErr != nil {
-		return blockedWith(title.TMDBID, title.State, ActionMaterialize, reason,
-			fmt.Errorf("title %d: %w", title.TMDBID, checkErr))
-	}
-	decision = checked
-
-	if step := e.checkLandingWithdrawal(ctx, title, source); step != nil {
-		return step
-	}
-
-	// A PanSou locator is a share identity, not a mount path. Turning it into a readable
-	// directory is the transfer handoff (QAS) — the first external side effect of this
-	// step (it may create a task in the user's drive) — so it runs only after both
-	// permission checks: a round without landing permission never even asks QAS.
-	prepared, prepStep := e.prepareShare(ctx, title, source, locator, decision)
-	if prepStep != nil {
-		return prepStep
-	}
-	if prepared != nil {
-		locator = prepared.MountPath
-		// The transfer can take minutes. The permission that allowed it must still
-		// be the effective one when the copy starts: a withdrawn landing permission
-		// or an unreadable rules file leaves the staging in place, copies nothing and
-		// deletes nothing (cleanup only happens after a successful registration).
-		checked, reason, checkErr := e.recheckLanding(ctx, title, source)
-		if checkErr != nil {
-			return blockedWith(title.TMDBID, title.State, ActionMaterialize, reason,
-				fmt.Errorf("title %d: landing permission changed during the transfer; staging kept at %q (nothing copied or deleted): %w",
-					title.TMDBID, prepared.MountPath, checkErr))
-		}
-		if step := e.checkLandingWithdrawal(ctx, title, source); step != nil {
-			return step
-		}
-		decision = checked
-	}
-
-	result, err := e.downloader.Download(ctx, DownloadRequest{
-		MountPath: locator,
-		Title:     title,
-		// This round does not ask the downloader to delete the cloud copy: deleting it
-		// inside Download would remove the only source before the artifact rows exist,
-		// so a store failure after the copy would lose the title. The required order is
-		// "cleanup of this round's staged artifacts is only permitted after
-		// registration succeeds": registration below makes a copy reproducible;
-		// cleanup is the separate post-registration step at the end.
-		DeleteAfterCopy: false,
-	})
-	if err != nil {
-		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "download pan source",
-			fmt.Errorf("download %s source %q for title %d: %w", kind, locator, title.TMDBID, err))
-	}
-	if result == nil || len(result.Files) == 0 {
-		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "download pan source", ErrNoArtifacts)
-	}
-
-	// A download must produce real files. Relabeling a strm would put the pan
-	// source back into the playback path.
-	for i := range result.Files {
-		fileKind := result.Files[i].Kind
-		if fileKind != nil && strings.EqualFold(strings.TrimSpace(*fileKind), "strm") {
-			return blockedStep(title.TMDBID, title.State, ActionMaterialize, "download pan source",
-				fmt.Errorf("title %d: downloader returned a strm artifact for pan source %q; a pan source must be a real file",
-					title.TMDBID, locator))
-		}
-		if fileKind == nil || strings.TrimSpace(*fileKind) == "" {
-			mp4 := "mp4"
-			result.Files[i].Kind = &mp4
-		}
-	}
-
-	now := e.now().Unix()
-	for i := range result.Files {
-		applyArtifactDefaults(&result.Files[i], title.TMDBID, now)
-	}
-	written, existing, writeErr := e.store.WriteCopiedArtifacts(ctx, result.Files)
-	if writeErr != nil {
-		// The copy exists on disk but has no artifact row. Nothing was deleted (the
-		// request above asks for no deletion) and the transfer's staging is kept, so
-		// the source is still the source of truth and the next round can retry the
-		// copy (reusing the recorded transfer task) or re-register the file.
-		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "download pan source",
-			fmt.Errorf("register %d copied file(s) (staging retained, source not deleted): %w", len(result.Files), writeErr))
-	}
-
-	// Registration succeeded: only now may this round's staging be given up. For a
-	// share handoff that is the cloud copy plus the task that would re-create it;
-	// for a locator that already names a mount directory there is no transfer
-	// staging, and nothing is deleted (that directory is not ours to remove).
-	stagingDetail := e.auditStaging(ctx, title, source, prepared, locator, result.SourceFiles)
-
-	detail := fmt.Sprintf("pan copy files=%d bytes=%d artifacts written=%d existing=%d route=%s",
-		len(result.Files), result.Bytes, written, existing, routeSummary(decision))
-	if prepared != nil {
-		detail += "; " + prepared.describe()
-	}
-	detail += "; " + stagingDetail
-	if result.Deleted > 0 {
-		detail += fmt.Sprintf("; warning: the downloader reported %d deleted item(s) although this round asked for no deletion", result.Deleted)
-	}
-	if len(result.Warnings) > 0 {
-		detail += "; warnings: " + strings.Join(result.Warnings, "; ")
-	}
-	if note != "" {
-		detail += "; " + note
-	}
-	return e.transition(ctx, title, registry.StateMaterialized, ActionMaterialize, detail)
-}
-
-// shareLocator reports whether a pan locator is a share link (PanSou) rather
-// than a path inside the rclone mount. A share identity is what the finder
-// records today; only a handoff adapter can turn it into a mount path.
-func shareLocator(locator string) bool {
-	trimmed := strings.ToLower(strings.TrimSpace(locator))
-	return strings.HasPrefix(trimmed, "http://") || strings.HasPrefix(trimmed, "https://")
-}
-
-// prepareShare runs the transfer handoff for a share locator. It returns (nil, nil)
-// for a locator that already names a mount path, so the existing copy path is
-// unchanged. Every failure becomes a blocked Step with its own disposition: a
-// still-pending transfer is retryable (ReasonTransferPending); a missing adapter or a
-// failed transfer is a configuration/runtime failure.
-func (e *Engine) prepareShare(ctx context.Context, title *registry.Title, source registry.Source, locator string, decision rules.RouteDecision) (*PrepareResult, *Step) {
-	if !shareLocator(locator) {
-		return nil, nil
-	}
-	if e.preparer == nil {
-		return nil, blockedWith(title.TMDBID, title.State, ActionMaterialize, ReasonChannelUnsupported,
-			fmt.Errorf("title %d: pan locator %q is a share link but no transfer handoff is wired "+
-				"(configure the QAS transfer block, or record a mount path instead): %w",
-				title.TMDBID, locator, ErrNoTransferAdapter))
-	}
-	prepared, err := e.preparer.Prepare(ctx, PrepareRequest{
-		Title: title, TMDBID: title.TMDBID, Season: sourceSeason(source), ShareURL: locator, Route: decision,
-	})
-	if err != nil {
-		reason := ReasonFailed
-		if errors.Is(err, ErrTransferPending) || isContextRetryable(err) {
-			reason = ReasonTransferPending
-		}
-		return nil, blockedWith(title.TMDBID, title.State, ActionMaterialize, reason,
-			fmt.Errorf("title %d: transfer share %q: %w", title.TMDBID, locator, err))
-	}
-	if prepared == nil || strings.TrimSpace(prepared.MountPath) == "" {
-		return nil, blockedStep(title.TMDBID, title.State, ActionMaterialize, "transfer share",
-			fmt.Errorf("title %d: transfer handoff returned no mount path for %q: %w",
-				title.TMDBID, locator, ErrNoSource))
-	}
-	return prepared, nil
-}
-
-// isContextRetryable reports whether err is a cancellation/deadline. A caller
-// that gave up is not a policy answer and not a permanent failure either; the
-// step reports it as retryable so a serve shutdown does not look like a broken
-// source.
-func isContextRetryable(err error) bool {
-	return errors.Is(err, context.Canceled) || errors.Is(err, context.DeadlineExceeded)
-}
-
-// describe renders a prepared transfer in one greppable line: task, save path,
-// whether the task was reused, and where the copy read from.
-func (r *PrepareResult) describe() string {
-	if r == nil {
-		return ""
-	}
-	parts := []string{"transfer staging=" + r.TaskName}
-	if r.SavePath != "" {
-		parts = append(parts, "save="+r.SavePath)
-	}
-	if r.PriorMount {
-		parts = append(parts, "prior_mount=true")
-	}
-	if r.MediaFiles > 0 {
-		parts = append(parts, fmt.Sprintf("mount_media=%d", r.MediaFiles))
-	}
-	if r.Detail != "" {
-		parts = append(parts, r.Detail)
-	}
-	return strings.Join(parts, " ")
-}
-
-// auditStaging reports the staging of a completed transfer, strictly after the
-// artifact rows were written. It never deletes anything: this build has no safe
-// remote-delete contract, so the step says "local registration complete, staging
-// retained" with the local evidence (or why it is incomplete). Keeping the cloud copy
-// is the conservative answer; a failed registration never destroys the only source.
-func (e *Engine) auditStaging(ctx context.Context, title *registry.Title, source registry.Source, prepared *PrepareResult, mountPath string, sourceFiles []string) string {
-	if prepared == nil {
-		return "staging retained: the locator was a mount path, not a transfer this round created"
-	}
-	if e.staging == nil {
-		return "staging retained: local registration complete; no staging auditor is configured"
-	}
-	registered := make([]string, 0, len(sourceFiles))
-	for _, file := range sourceFiles {
-		if trimmed := strings.TrimSpace(file); trimmed != "" {
-			registered = append(registered, trimmed)
-		}
-	}
-	audit, err := e.staging.AuditStaging(ctx, AuditStagingRequest{
-		Title:           title,
-		TMDBID:          title.TMDBID,
-		Season:          sourceSeason(source),
-		ShareURL:        prepared.ShareURL,
-		TaskName:        prepared.TaskName,
-		SavePath:        prepared.SavePath,
-		MountPath:       mountPath,
-		RegisteredPaths: registered,
-	})
-	if err != nil {
-		return fmt.Sprintf("staging retained: local registration complete; staging audit failed (%v)", err)
-	}
-	evidence := audit.Detail
-	if evidence == "" {
-		evidence = fmt.Sprintf("eligible=%t", audit.Eligible)
-	}
-	reason := strings.TrimSpace(audit.Reason)
-	if reason == "" {
-		if audit.Eligible {
-			reason = "local evidence complete; remote cleanup is not implemented in this build"
-		} else {
-			reason = "local evidence incomplete"
-		}
-	}
-	return fmt.Sprintf("staging retained: local registration complete; %s (%s)", reason, evidence)
-}
-
-// sourceSeason returns a source row's season (0 when unknown). It is part of the
-// staging identity: the same share attempted for two seasons must not share one
-// external staging.
-func sourceSeason(source registry.Source) int {
-	if source.Season == nil || *source.Season <= 0 {
-		return 0
-	}
-	return *source.Season
-}
-
-// recheckLanding re-reads the rule files and resolves the landing permission again for
-// the single channel this step is about to use — deliberately a second read, not a
-// reuse of the step's decision: the caller already spent time on store and artifact
-// reads, exactly the window a missing/truncated/tightened rules.yaml lands in. It never
-// reloads a degraded fallback: an unreadable file closes the landing
-// (ErrRulesUnverified), because the previous snapshot may be the one that granted it.
-func (e *Engine) recheckLanding(ctx context.Context, title *registry.Title, source registry.Source) (rules.RouteDecision, string, error) {
-	if e.rules == nil {
-		return rules.RouteDecision{}, ReasonRulesUnverified, fmt.Errorf("%w: no rule engine", ErrRulesUnverified)
-	}
-	user, found, err := e.loadUserState(ctx, title.TMDBID)
-	if err != nil {
-		return rules.RouteDecision{}, ReasonFailed, fmt.Errorf("reload user state for landing: %w", err)
-	}
-	if err := e.rules.Reload(); err != nil {
-		return rules.RouteDecision{}, ReasonRulesUnverified, fmt.Errorf("%w: %v", ErrRulesUnverified, err)
-	}
-	favorited := found && user.Favorited != nil && *user.Favorited
-	decision := e.rules.RouteFor(title, favorited, rules.RouteAuto)
-	if _, reason, why := selectSourcedRows([]registry.Source{source}, decision); reason != "" {
-		return decision, reason, fmt.Errorf("%w: %s", errForReason(reason), why)
-	}
-	return decision, "", nil
 }
 
 type materializedStore interface {
@@ -2816,8 +2053,7 @@ func (e *Engine) advanceMaterialized(ctx context.Context, title *registry.Title)
 }
 
 // advanceAvailable reads the synced user state. Any watch progress means the
-// user has started the title. An explicit save plan is allowed to create jobs
-// here, but a queued job must not make the title Watching.
+// user has started the title. Save reports alone cannot establish watch progress.
 func (e *Engine) advanceAvailable(ctx context.Context, title *registry.Title) *Step {
 	if e.userStates == nil {
 		return &Step{
@@ -2831,7 +2067,7 @@ func (e *Engine) advanceAvailable(ctx context.Context, title *registry.Title) *S
 		return blockedStep(title.TMDBID, title.State, ActionWatch, "read user state",
 			fmt.Errorf("read user state for title %d: %w", title.TMDBID, err))
 	}
-	queued, planNote := e.savePlanDecision(ctx, title)
+	queued, planNote := e.savePlanDecision(title)
 	if queued != nil {
 		return queued
 	}
@@ -2854,7 +2090,7 @@ func (e *Engine) advanceAvailable(ctx context.Context, title *registry.Title) *S
 // advanceWatching applies the lifecycle rules in order: finished, then the prune
 // rules (which produce Stale), then the optional inactivity rule (Dropped). With
 // pruning disabled — the shipped default — Stale is unreachable through this step. The
-// save plan runs first: a queued download is never evidence for a terminal state.
+// save report is checked first. A queued job cannot establish a terminal state.
 func (e *Engine) advanceWatching(ctx context.Context, title *registry.Title) *Step {
 	if e.userStates == nil {
 		return &Step{
@@ -2867,7 +2103,7 @@ func (e *Engine) advanceWatching(ctx context.Context, title *registry.Title) *St
 		return blockedStep(title.TMDBID, title.State, ActionWatch, "read user state",
 			fmt.Errorf("read user state for title %d: %w", title.TMDBID, err))
 	}
-	queued, planNote := e.savePlanDecision(ctx, title)
+	queued, planNote := e.savePlanDecision(title)
 	if queued != nil {
 		return queued
 	}
@@ -3307,15 +2543,8 @@ type routeResolution struct {
 	Note string
 }
 
-// routeDecision resolves the policy a step acts on, from disk. The re-read is mandatory,
-// not a cache refresh: titles are retried across rounds, every external side effect must
-// be authorized by the rules effective now (not at process start), and `rk serve` runs for
-// weeks — a rules.yaml edit must take effect without a restart.
-//
-// A failed re-read is not an error for streaming: internal/rules.Reload keeps the previous
-// snapshot mid-edit and the note says so. But it may only serve a stream — a copy/download
-// that writes into the library (and can delete the cloud source) fails closed with its own
-// reason instead of inheriting the stale grant.
+// routeDecision reloads playback policy each round. A failed reload permits
+// playback from the previous snapshot and invalidates its download grant.
 func (e *Engine) routeDecision(ctx context.Context, title *registry.Title) (routeResolution, string, error) {
 	note := ""
 	unverified := false

@@ -44,44 +44,42 @@ cms:
     #     referer: https://mirror.example/
     #     shared_id: true
 
-# 搜索需填写自己的 PanSou 地址。复制还需提供可读的 rclone 绝对挂载路径。
-# 转存后云端副本会保留。不使用时保持注释。
+# 默认不搜索网盘。可在面板勾选获准使用的内置来源，也可指定外部 PanSou。
+# builtin_search: true
+# search_permissions:
+#   approved: []           # 从 rk source catalog 选择来源 ID
 # pan:
-#   - key: quark
+#   - key: external
 #     provider: quark
 #     base: https://search.example
-#     mount_root: /mnt/example-drive
 
-bt:
-  - key: prowlarr
-    url: http://<prowlarr-host>:9696
-    apikey_env: PROWLARR_API_KEY        # 只写变量名，key 本身绝不落盘；在 rk 进程环境里设置
-    downloader:
-      kind: qbittorrent
-      url: http://<qbittorrent-host>:8086
-      username_env: QB_USERNAME         # RK 需要实际的账号和密码，即使 qB 允许匿名访问
-      password_env: QB_PASSWORD         # 同上：只写变量名，密码绝不落盘
-      # save_path 和 category 都要填写。让 RK 与 qB 在相同绝对路径看到同一目录。
-      # 选集前还会核对实例、哈希、分类和专属标签。容器挂载见 docs/bt.md。
-      save_path: /data/download
-      category: reelkeeper              # qB category/label；建议专用，不要复用别的分类
-# ★ save_root 是云盘侧目录，mount_subdir 是它在 rclone 挂载里的对应目录。这个映射 rk 无法
-#   自动发现，只能由你声明；每次转存后 rk 会真的读挂载，读不到就报 transfer_pending 而不是
-#   假定成功。容器部署时挂载点必须 bind 进容器，否则宿主机有挂载、rk 也读不到。
-# transfer:
-#   qas:
-#     base: http://<qas-host>:5005     # QAS 管理地址（官方默认端口 5005）
-#     token_env: QAS_TOKEN             # 只写变量名，token 本身绝不落盘（官方环境变量名）
-#     save_root: /rk                   # 云盘侧保存目录（绝对路径）
-#     mount_subdir: rk                 # 与 save_root 对应的挂载内目录；留空 = 挂载根就是网盘根
-#     task_prefix: rk                  # 本适配器内联转存任务的命名前缀
+# 网盘目录只读。按季集提交已完成的文件，路径相对于该实例的 root。
+# BT 搜索与下载各自独立。用现成的种子时可省略 indexers。
+# drives:
+#   - id: personal
+#     provider: aliyun     # 也可用 baidu 或 quark
+#     root: /data/incoming/drive
+# indexers:
+#   - id: search
+#     driver: prowlarr     # 也可用 torznab
+#     url: https://indexer.example
+#     apikey_env: PROWLARR_API_KEY
+# downloaders:
+#   - id: home
+#     driver: qbittorrent
+#     url: https://downloader.example
+#     username_env: QB_USERNAME
+#     password_env: QB_PASSWORD
+#     save_path: /data/incoming/bt
+#     category: reelkeeper
+# default_downloader_id: home
 
-# 飞牛影视（前端，唯一入口）
+# 收藏同步需要飞牛影视授权。只播放时可留空。
 fntv:
-  base: http://<fntv-host>:8005
+  base: ""                    # 例如 http://nas.example:8005
   tv_library_guid: ""          # 主动扫描时只通知这个影视库
   scan_on_ingest: false        # 默认由媒体库自动发现新文件
-  media_root: /path/to/your/media
+  media_root: /data/media
   # 仅授权完全匹配的媒体根。允许内核确认可进入的 0000 子目录，不改目录权限。
   # Linux 新建 0000 文件仅在 umask 允许时修正为 0644。见 docs/strm-write.md
   # strm_zero_mode_root: /path/to/your/media

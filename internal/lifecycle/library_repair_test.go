@@ -1629,14 +1629,11 @@ lifecycle:
 		got.Sources, got.Route = req.Sources, req.Route
 		return writingMaterializer(t, env, mediaRoot, &recorded).Materialize(ctx, req)
 	})
-	downloads := 0
+	reports := &fixtureReports{}
 	engine := env.newEngine(
 		WithSourceFinder(finder),
 		WithMaterializer(materializer),
-		WithDownloader(DownloaderFunc(func(_ context.Context, _ DownloadRequest) (*DownloadResult, error) {
-			downloads++
-			return nil, errors.New("reconcile --rebuild must never download")
-		})),
+		WithLandingReports(reports),
 	)
 
 	report, err := engine.ReconcileLibrary(ctx, LibraryRepairOptions{
@@ -1645,8 +1642,8 @@ lifecycle:
 	if err != nil {
 		t.Fatalf("apply --rebuild: %v", err)
 	}
-	if downloads != 0 {
-		t.Fatalf("downloader calls = %d, want 0 (an explicit repair streams)", downloads)
+	if len(reports.calls) != 0 {
+		t.Fatal("manual repair consulted save reports")
 	}
 	if !sawUnrestricted {
 		t.Fatal("the rebuild used the policy-bound source step; an explicit repair probes every channel")

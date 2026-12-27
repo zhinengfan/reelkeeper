@@ -236,13 +236,7 @@ type RunReport struct {
 	// build/round has no maintenance pass wired.
 	Maintain *MaintainReport `json:"maintain,omitempty"`
 
-	// Reasons counts blocked/annotated titles by their machine-readable
-	// disposition (lifecycle.ReasonPermission / ReasonRulesUnverified / ReasonQuality /
-	// ReasonQualityUnproven / ReasonNoCandidate / ReasonFailed / ReasonExistingTask /
-	// ReasonChannelUnsupported / ReasonTransferPending). Each title is
-	// counted once per round, like Failed. It answers "why did nothing happen"
-	// without parsing step prose: a permission block is a rules.yaml edit, an empty
-	// candidate set needs different sources.
+	// Reasons counts each title once per round by its lifecycle disposition.
 	Reasons map[string]int `json:"reasons,omitempty"`
 	// Visited is how many distinct titles Advance touched in this round. A round
 	// with a backlog and a small --advance-limit reports a small Visited on

@@ -92,32 +92,6 @@ WHERE NOT EXISTS (
 	return id, nil
 }
 
-// WriteCopiedArtifacts registers one completed download as a unit. Retrying a
-// committed copy accepts the same registrations. A conflicting path rolls back
-// the whole batch, so a partially registered set cannot look like a finished copy.
-func (s *Store) WriteCopiedArtifacts(ctx context.Context, artifacts []registry.Artifact) (written, existing int, err error) {
-	tx, err := s.db.BeginTx(ctx, nil)
-	if err != nil {
-		return 0, 0, err
-	}
-	defer tx.Rollback()
-	for i := range artifacts {
-		duplicate, err := registerArtifact(ctx, tx, &artifacts[i])
-		if err != nil {
-			return 0, 0, err
-		}
-		if duplicate {
-			existing++
-		} else {
-			written++
-		}
-	}
-	if err := tx.Commit(); err != nil {
-		return 0, 0, err
-	}
-	return written, existing, nil
-}
-
 func registerArtifact(ctx context.Context, tx *sql.Tx, row *registry.Artifact) (bool, error) {
 	err := writeArtifact(ctx, tx, row)
 	if err == nil {

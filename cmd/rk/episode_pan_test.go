@@ -44,7 +44,6 @@ func newPanEpisodeEnv(t *testing.T, body string) *panEpisodeEnv {
   - key: quark
     provider: quark
     base: %s
-    mount_root: /mnt/example-drive
 `, server.URL)
 	if err := os.WriteFile(sources, []byte(content), 0o644); err != nil {
 		t.Fatalf("write sources.yaml: %v", err)
@@ -94,8 +93,8 @@ func TestFetchPanLinksRecordsAndDedupes(t *testing.T) {
 	if first.Recorded != 3 {
 		t.Errorf("Recorded = %d, want 3 unique URLs", first.Recorded)
 	}
-	if first.Transferred != 0 || first.Warning != panTransferWarning {
-		t.Errorf("Transferred/Warning = %d/%q, want 0/%q", first.Transferred, first.Warning, panTransferWarning)
+	if first.NextStep != panDeliveryHint {
+		t.Errorf("next step = %q", first.NextStep)
 	}
 	if len(first.Links) != 3 {
 		t.Fatalf("Links = %+v, want 3", first.Links)
@@ -257,7 +256,7 @@ func TestRejectPanFlags(t *testing.T) {
 		{"wait", episodeFetchOptions{wait: true}, "only valid with --source bt"},
 		{"media root", episodeFetchOptions{mediaRoot: "/data"}, "only valid with --source cms or bt"},
 		{"query", episodeFetchOptions{query: "x"}, "only valid with --source bt"},
-		{"episodes", episodeFetchOptions{episodes: "1-3"}, "--episodes is not supported"},
+		{"episodes", episodeFetchOptions{episodes: "1-3"}, "omit --episodes to search for shares"},
 		{"media type", episodeFetchOptions{mediaType: "movie"}, "only valid with --source bt"},
 		{"year", episodeFetchOptions{year: 2024}, "only valid with --source bt"},
 	}
@@ -322,15 +321,14 @@ func TestPanCLIJSON(t *testing.T) {
 	if result.Source != "pan" || result.Site != "quark" {
 		t.Errorf("result = %+v", result)
 	}
-	if result.Recorded != 3 || result.Transferred != 0 || result.Warning != panTransferWarning {
-		t.Errorf("recorded/transferred/warning = %d/%d/%q, want 3/0/%q",
-			result.Recorded, result.Transferred, result.Warning, panTransferWarning)
+	if result.Recorded != 3 || result.NextStep != panDeliveryHint {
+		t.Errorf("unexpected search receipt: %d %q", result.Recorded, result.NextStep)
 	}
 	if strings.Contains(output, "drive.example") || strings.Contains(output, "password") {
 		t.Fatal("private share fields in command output")
 	}
-	if !strings.Contains(output, `"recorded": 3`) || !strings.Contains(output, `"transferred": 0`) {
-		t.Errorf("JSON output missing required counters:\n%s", output)
+	if !strings.Contains(output, `"recorded": 3`) || !strings.Contains(output, `"next_step":`) {
+		t.Errorf("JSON output missing delivery hint or count:\n%s", output)
 	}
 }
 
@@ -343,7 +341,7 @@ func TestPrintPanFetchResultHidesPrivateInputs(t *testing.T) {
 
 		CloudTypes: []string{"quark"},
 		Recorded:   3,
-		Warning:    panTransferWarning,
+		NextStep:   panDeliveryHint,
 		Links: []panFetchLink{
 			{URL: "https://drive.example/s/aaa", Quality: pan.Quality2160p, Priority: pan.Priority2160p},
 			{URL: "https://drive.example/s/bbb", Quality: pan.Quality1080p, Priority: pan.Priority1080p},
@@ -359,8 +357,8 @@ func TestPrintPanFetchResultHidesPrivateInputs(t *testing.T) {
 	}
 	for _, want := range []string{
 		"registered=3",
-		"transferred=0",
-		"private share references",
+		"--share-id",
+		"--season N --episodes N",
 	} {
 		if !strings.Contains(output, want) {
 			t.Errorf("output missing %q:\n%s", want, output)

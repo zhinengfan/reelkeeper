@@ -475,8 +475,8 @@ func TestAdvanceNoSourceStaysMatched(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(sources) != 3 {
-		t.Fatalf("sources = %d, want the 3 probed rows recorded", len(sources))
+	if len(sources) != 1 || sourceKind(sources[0]) != "cms" {
+		t.Fatalf("sources = %+v, want only the CMS probe", sources)
 	}
 	for _, source := range sources {
 		if source.Alive == nil || *source.Alive {
@@ -677,6 +677,7 @@ func TestAdvanceMissingDependenciesBlock(t *testing.T) {
 	env.seedTitle(t, 801, registry.StateDiscovered, "测试剧 1")
 	env.seedTitle(t, 802, registry.StateMatched, "测试剧 2")
 	env.seedTitle(t, 803, registry.StateSourced, "测试剧 3")
+	env.seedCMSEpisode(t, 803, intPtr(1), intPtr(1))
 
 	engine := env.newEngine()
 	cases := []struct {

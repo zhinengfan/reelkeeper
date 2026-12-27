@@ -10,17 +10,11 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/config"
 )
 
-// Site is one pan[] entry of sources.yaml.
-//
-// The adapter also reads the search URL, which mount-only operations can omit.
+// Site is one pan[] search entry in sources.yaml.
 type Site struct {
 	Key      string `yaml:"key"`      // Stable ID used by routing and events.
 	Provider string `yaml:"provider"` // quark / aliyun / 115.
-	// MountRoot is the local rclone mount root for this provider, e.g.
-	// /mnt/example-drive. It is both the directory pan.Downloader copies
-	// from and the path `rk source check` compares against /proc/mounts.
-	MountRoot string `yaml:"mount_root"`
-	Base      string `yaml:"base"` // PanSou root, required for search.
+	Base     string `yaml:"base"`     // PanSou root, required for search.
 }
 
 // sitesDocument is the slice of sources.yaml this package reads. Unknown
@@ -51,7 +45,6 @@ func LoadSites(path string) ([]Site, error) {
 		site := &doc.Pan[i]
 		site.Key = strings.TrimSpace(site.Key)
 		site.Provider = strings.TrimSpace(site.Provider)
-		site.MountRoot = strings.TrimSpace(site.MountRoot)
 		site.Base = strings.TrimSpace(site.Base)
 		if site.Key == "" {
 			return nil, fmt.Errorf("pan: sources %q: pan[%d]: key is required", path, i)

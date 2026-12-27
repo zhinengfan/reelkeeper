@@ -36,9 +36,15 @@ func registerFollowedFile(t *testing.T, env *testEnv, id int64, path string) (in
 	if err != nil {
 		t.Fatal(err)
 	}
-	attempt, err := env.st.CreateAttempt(ctx, registry.DownloadAttempt{JobID: job.ID, SubmissionState: registry.SubmissionConfirmed})
+	attempt, err := env.st.CreateAttempt(ctx, registry.DownloadAttempt{JobID: job.ID, DownloaderKind: "bt", DownloaderInstanceID: "fixture", SubmissionState: registry.SubmissionConfirmed})
 	if err != nil {
 		t.Fatal(err)
+	}
+	for _, state := range []registry.JobState{registry.JobSearching, registry.JobQueued, registry.JobDownloading, registry.JobVerifying, registry.JobIngesting} {
+		job, err = env.st.TransitionJob(ctx, job.ID, job.Version, state, registry.JobTransition{AttemptNo: &attempt.Generation})
+		if err != nil {
+			t.Fatal(err)
+		}
 	}
 	if err := env.st.UpsertAttemptEpisode(ctx, registry.DownloadAttemptEpisode{AttemptID: attempt.ID, Season: 1, Episode: 1,
 		State: registry.AttemptEpisodePublished, LibraryPath: &path, Bytes: int64Ptr(1000), SHA256: stringPtr("fixture")}); err != nil {

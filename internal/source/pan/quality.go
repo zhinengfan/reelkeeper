@@ -32,6 +32,11 @@ const (
 	Priority480p    = 30
 )
 
+var (
+	reSxxExx   = regexp.MustCompile(`(?i)s(\d{1,2})[.\s_-]*e(\d+)`)
+	reChineseE = regexp.MustCompile(`第\s*(\d+)\s*[集话話]`)
+)
+
 var noteResolutions = []struct {
 	label string
 	token *regexp.Regexp

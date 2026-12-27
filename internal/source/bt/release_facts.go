@@ -101,4 +101,4 @@ func ReleaseQualitySuffix(title string) string { return qualitySuffix(title) }
 func IsSamplePath(name string) bool { return isSampleFile(name) }
 
 // IsVideoPath reports whether the path has a supported video extension.
-func IsVideoPath(name string) bool { return libraryfile.IsVideoExt(name, libraryfile.MediaExtBT) }
+func IsVideoPath(name string) bool { return libraryfile.IsVideoExt(name) }

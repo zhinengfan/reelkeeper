@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/zhinengfan/reelkeeper/internal/download"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/store"
@@ -309,72 +310,46 @@ func TestEngineEpisodeWithdrawalOnlyBlocksThatEpisode(t *testing.T) {
 	}
 }
 
-// recordingDownloader counts the pan copy calls.
-type recordingDownloader struct {
-	calls int
-}
-
-func (d *recordingDownloader) Download(_ context.Context, req DownloadRequest) (*DownloadResult, error) {
-	d.calls++
-	tmdb, season, episode := req.Title.TMDBID, 1, 1
-	path := filepath.Join("/tmp/rk-withdraw-download", fmt.Sprintf("%d", tmdb), "show S01E01.mp4")
-	kind := "mp4"
-	return &DownloadResult{Files: []registry.Artifact{{
-		TMDBID: &tmdb, Season: &season, Episode: &episode, Path: &path, Kind: &kind,
-	}}, Bytes: 1}, nil
-}
-
-// TestEngineTitleWithdrawalBlocksLandingCopy pins the download guard: a pan copy
-// is not started for a withdrawn title, and the landing permission path is not
-// reached before the marker.
-func TestEngineTitleWithdrawalBlocksLandingCopy(t *testing.T) {
-	fixture := newWithdrawEngineFixture(t, `routing:
-  - when: {}
-    action: download
-    prefer: [pan]
-download:
-  auto: true
-  kinds: [pan]
-`)
-	fixture.seedTV(t, 90001, "落盘剧")
-	fixture.seedSource(t, 90001, "pan", "/mnt/pan/落盘剧", 1, 1)
-	downloader := &recordingDownloader{}
-	engine := New(fixture.st, fixture.rules,
-		WithDownloader(downloader),
-		WithArtifacts(fixture.aux),
-		WithSourceRows(fixture.aux),
-		WithUserStates(fixture.aux),
-	)
-	// Sanity: without a marker the same fixture starts the copy.
-	step, err := engine.Advance(context.Background(), 90001)
-	if err != nil {
-		t.Fatalf("Advance (no marker): %v (%+v)", err, step)
-	}
-	if downloader.calls != 1 {
-		t.Fatalf("downloader calls without a marker = %d, want 1", downloader.calls)
-	}
-	// Seed a second title with the same shape and a marker.
-	fixture.seedTV(t, 90002, "撤下剧")
-	fixture.seedSource(t, 90002, "pan", "/mnt/pan/撤下剧", 1, 1)
-	fixture.mark(t, 90002, registry.WithdrawalScopeTitle, 0, 0, "")
-	before := downloader.calls
-	step, err = engine.Advance(context.Background(), 90002)
-	if err != nil {
-		t.Fatalf("Advance (marker): %v (%+v)", err, step)
-	}
-	if step.Reason != ReasonWithdrawn {
-		t.Fatalf("step reason = %q, want %q", step.Reason, ReasonWithdrawn)
-	}
-	if downloader.calls != before {
-		t.Fatalf("downloader called for a withdrawn title: %d -> %d", before, downloader.calls)
-	}
-	// Restore allows the copy again.
-	fixture.restore(t, 90002, registry.WithdrawalScopeTitle, 0, 0)
-	if _, err := engine.Advance(context.Background(), 90002); err != nil {
-		t.Fatalf("Advance after restore: %v", err)
-	}
-	if downloader.calls != before+1 {
-		t.Fatalf("downloader calls after restore = %d, want %d", downloader.calls, before+1)
+func TestWithdrawalGuardPrecedesSaveReports(t *testing.T) {
+	for _, tc := range []struct {
+		name, scope string
+		unscoped    bool
+	}{
+		{"entire title", registry.WithdrawalScopeTitle, false},
+		{"single episode", registry.WithdrawalScopeEpisode, false},
+		{"ambiguous share", registry.WithdrawalScopeEpisode, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			const id = 90001
+			f := newWithdrawEngineFixture(t, transferPermitRules)
+			f.seedTV(t, id, "旧来源")
+			if tc.unscoped {
+				if _, err := f.st.UpsertSource(ctx, &registry.Source{TMDBID: int64Ptr(id), Kind: stringPtr("pan"), Locator: stringPtr("private-share")}); err != nil {
+					t.Fatal(err)
+				}
+			} else {
+				f.seedSource(t, id, "pan", "private-share", 1, 2)
+			}
+			reports := &fixtureReports{reports: map[int64]download.PlanReport{id: queuedReport(id)}}
+			engine := New(f.st, f.rules, WithSourceRows(f.aux), WithArtifacts(f.aux), WithLandingReports(reports))
+			check := func(reason string, lookups int) {
+				t.Helper()
+				step, err := engine.Advance(ctx, id)
+				if err != nil || step.Reason != reason || step.To != registry.StateSourced || reports.count(id) != lookups {
+					t.Fatalf("step=%+v err=%v lookups=%d, want %s with %d lookups", step, err, reports.count(id), reason, lookups)
+				}
+				rows, err := f.aux.ListArtifactsByTitle(ctx, id)
+				if err != nil || len(rows) != 0 {
+					t.Fatalf("unexpected artifacts=%v err=%v", rows, err)
+				}
+			}
+			check(ReasonDownloadQueued, 1)
+			f.mark(t, id, tc.scope, 1, 2, "")
+			check(ReasonWithdrawn, 1)
+			f.restore(t, id, tc.scope, 1, 2)
+			check(ReasonDownloadQueued, 2)
+		})
 	}
 }
 
@@ -514,41 +489,6 @@ func TestRepairReportsPartiallyWithdrawnEpisodes(t *testing.T) {
 			}
 			if len(m.requested) != 1 || m.requested[0] != second || len(out.Withdrawn) != 1 || out.Withdrawn[0] != first {
 				t.Fatalf("requested=%v withdrawn=%v, want [S01E02] and [S01E01]", m.requested, out.Withdrawn)
-			}
-		})
-	}
-}
-
-func TestPanWithdrawalDuringSharePreparation(t *testing.T) {
-	for _, tc := range []struct {
-		name  string
-		exact bool
-		scope string
-	}{
-		{"title", true, registry.WithdrawalScopeTitle},
-		{"episode on unscoped share", false, registry.WithdrawalScopeEpisode},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			const id = 81004
-			ctx := context.Background()
-			f := newWithdrawEngineFixture(t, transferPermitRules)
-			f.seedTV(t, id, "Transfer")
-			source := registry.Source{TMDBID: int64Ptr(id), Kind: stringPtr("pan"), Locator: stringPtr(testShareURL)}
-			if tc.exact {
-				source.Season, source.Episode = intPtr(1), intPtr(1)
-			}
-			if _, err := f.st.UpsertSource(ctx, &source); err != nil {
-				t.Fatal(err)
-			}
-			d := &recordingDownloader{}
-			e := New(f.st, f.rules, WithSourceRows(f.aux), WithDownloader(d),
-				WithTransferPreparer(TransferPreparerFunc(func(context.Context, PrepareRequest) (*PrepareResult, error) {
-					f.mark(t, id, tc.scope, 1, 2, "")
-					return &PrepareResult{MountPath: f.dir}, nil
-				})))
-			step, err := e.Advance(ctx, id)
-			if d.calls != 0 || err != nil || step.To != registry.StateSourced || step.Reason != ReasonWithdrawn {
-				t.Fatalf("copies=%d state=%s reason=%q err=%v, want 0/Sourced/withdrawn", d.calls, step.To, step.Reason, err)
 			}
 		})
 	}

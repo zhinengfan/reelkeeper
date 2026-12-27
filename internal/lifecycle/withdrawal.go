@@ -162,10 +162,7 @@ func splitWithdrawn(index *withdrawalIndex, tmdbID int64, pending []EpisodeRef) 
 	return kept, withdrawn
 }
 
-// filterWithdrawnSources drops source rows whose coordinates a marker covers. A landing row
-// with no episode coordinate is kept only when the work has no episode-scope marker: with one
-// present, "which episode would this row download?" is unknown and a download could re-fill
-// the withdrawn episode — the caller reports that row as ambiguous instead of guessing.
+// A title-level save source is ambiguous when any episode has been withdrawn.
 func filterWithdrawnSources(index *withdrawalIndex, tmdbID int64, rows []registry.Source) (kept, blocked []registry.Source, ambiguous bool) {
 	if index == nil || !index.activeFor(tmdbID) {
 		return rows, nil, false
@@ -182,9 +179,6 @@ func filterWithdrawnSources(index *withdrawalIndex, tmdbID int64, rows []registr
 	return kept, blocked, ambiguous
 }
 
-// A CMS row without coordinates maps to S01E01. A landing row with no
-// coordinates may contain any episode, so any episode withdrawal covers that
-// request.
 func (w *withdrawalIndex) blocksSource(tmdbID int64, row registry.Source) (blocked, ambiguous bool) {
 	ref, exact := sourceEpisodeExact(row)
 	if w.blocks(tmdbID, ref.Season, ref.Episode) {
@@ -192,16 +186,4 @@ func (w *withdrawalIndex) blocksSource(tmdbID int64, row registry.Source) (block
 	}
 	ambiguous = !exact && rules.IsDownloadKind(sourceKind(row)) && w.activeFor(tmdbID)
 	return ambiguous, ambiguous
-}
-
-func (e *Engine) checkLandingWithdrawal(ctx context.Context, title *registry.Title, source registry.Source) *Step {
-	index, err := e.loadWithdrawals(ctx, title.TMDBID)
-	if err != nil {
-		return blockedStep(title.TMDBID, title.State, ActionMaterialize, "download pan source", err)
-	}
-	if blocked, _ := index.blocksSource(title.TMDBID, source); !blocked {
-		return nil
-	}
-	return &Step{TMDBID: title.TMDBID, From: title.State, To: title.State, Action: ActionMaterialize,
-		Reason: ReasonWithdrawn, Detail: "withdrawal active, stopped writing files. Use rk library restore --apply to restore"}
 }

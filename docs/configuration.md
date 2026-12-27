@@ -32,8 +32,10 @@ docker compose exec reelkeeper rk rules validate
 | `--addr` | `rk serve` 的监听地址，默认为 `:7570`。 |
 | `playback.serve_url` | 写入 `.strm` 的服务地址，必须能从播放器访问，例如 `http://nas.example:7570`。 |
 | `cms` | CMS 视频站点列表。手动查源可用 `--site` 限定一个已启用的站点。 |
-| `pan` | 网盘搜索配置。`episode fetch --source pan` 只登记链接。自动复制还依赖 `transfer.qas` 和可读的网盘挂载，转存后的云端副本会保留。 |
-| `bt` | Prowlarr 和 qBittorrent 连接设置。下载还需要[配置路由和授权](bt.md)。 |
+| `builtin_search`、`search_permissions` | 先用 `rk source catalog` 查看内置目录，只启用获准访问的来源。 |
+| `pan` | 可选的外部 PanSou 搜索服务。搜索只登记私有引用。 |
+| `drives` | 夸克、百度和阿里网盘的交件目录。旧 `transfer.qas` 和 `pan[].mount_root` 已停用。 |
+| `indexers`、`downloaders`、`default_downloader_id` | 分开设置 BT 搜索、下载和默认实例。新任务使用当前默认值。下载还需要[配置路由和授权](bt.md)。 |
 
 播放器地址取第一个非空值，依次为 `--serve-url`、`RK_SERVE_URL`、`playback.serve_url`。无效值会阻止写入。地址不能含凭据、查询参数或片段。回环地址、通配监听地址和简写 IPv4 地址也无效。单独传给 `rk serve` 的参数不会传给其他命令。
 
@@ -46,15 +48,25 @@ docker compose exec reelkeeper rk rules validate
 | 功能 | 配置 |
 | --- | --- |
 | CMS | 填写 `cms[].api` 和站点要求的 `referer`，再设置 `alive: true`。镜像共享同一个站点的 `api_policy`。其中 `playback` 限制播放请求，`background` 限制后台请求。未配置的用途只受单个接口的限流约束。 |
-| 网盘搜索 | 在 `pan[].base` 填写 PanSou 服务根地址。没有地址时，搜索会报错。 |
+| 网盘搜索 | 可在面板启用内置搜索并选择来源，也可在 `pan[].base` 填写外部 PanSou 服务根地址。 |
 | Classic RSS | 设置环境变量 `MIKAN_BASE`，填写服务根地址。程序自动追加 `/RSS/Classic`。`rk discover pull` 优先使用 `--mikan-base`。`--source all` 在没有地址时跳过这项。 |
+
+## 网盘文件交件
+
+在面板给每个网盘设置一个本地可读目录。目录与媒体库、配置目录分开。例如把已完成的文件放在示例实例 `personal` 的根目录，检查作品和集号后运行下列命令。
+
+```bash
+rk episode fetch --source pan --tmdb-id 123 --season 1 --episodes 2 --instance personal --file S01E02.mp4
+```
+
+命令按单集建任务。执行器核对文件、验片并登记，保留原文件。只查分享时，传 `--title` 并省略 `--episodes`。已有可用的官方工具授权时，可把选定结果中的 `source_id` 传给 `--share-id`，同时指定作品和季集。私有分享地址和提取码不进入命令输出。
 
 ## 定时任务
 
 | `rk serve` 参数 | 默认值 | 行为 |
 | --- | --- | --- |
 | `--auto-interval` | `15m` | 定期处理作品，可能联网并写入媒体库。设为 `0` 关闭。配置了 `discover` 来源或指定 `--auto-discover` 时，每轮先拉取列表。 |
-| `--download-interval` | `0` | 正值启用下载执行器，先恢复任务，再按间隔推进下载。持续保存还需启用自动任务和保存计划。 |
+| `--download-interval` | 读取持久设置 | 未开自动保存时默认停用。显式 `0` 停止保存规划和下载执行，正值覆盖执行周期。 |
 
 单次运行 `rk auto` 会推进作品状态。`--dry-run` 预览时仍可能联网。`--discover` 启用发现，`--download` 启用 BT 规划和执行。示例规则默认关闭下载。
 

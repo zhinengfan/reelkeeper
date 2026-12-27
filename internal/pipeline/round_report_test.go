@@ -160,8 +160,8 @@ func TestRunOnceCountsReasonsPerTitle(t *testing.T) {
 		lifecycle.WithSourceFinder(lifecycle.SourceFinderFunc(func(_ context.Context, _ lifecycle.SourceRequest) (*lifecycle.SourceResult, error) {
 			return &lifecycle.SourceResult{}, nil
 		})),
-		lifecycle.WithDownloader(lifecycle.DownloaderFunc(func(_ context.Context, _ lifecycle.DownloadRequest) (*lifecycle.DownloadResult, error) {
-			t.Fatal("the default rules must never call a downloader")
+		lifecycle.WithMaterializer(lifecycle.MaterializerFunc(func(_ context.Context, _ lifecycle.MaterializeRequest) (*lifecycle.MaterializeResult, error) {
+			t.Fatal("no source should have reached the materializer")
 			return nil, nil
 		})),
 	)

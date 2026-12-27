@@ -1,10 +1,4 @@
-// Package pan implements the cloud-drive (网盘) source adapter.
-//
-// Scope: search PanSou for share links, record them as source rows (kind=pan),
-// and detect 飞牛's rclone mounts. The transfer of a share into the user's own
-// drive is the separate QAS handoff (qas.go + handoff.go), which speaks the
-// documented quark-auto-save API and keeps the share identity as source.locator
-// until the files are readable under the mount. Configure the search URL in pan[].base.
+// Package pan searches cloud-drive shares with PanSou.
 package pan
 
 import (

@@ -703,7 +703,7 @@ func candidateMark(selected, added, filtered bool) string {
 	}
 }
 
-const panTransferWarning = "Search saved private share references only. Choose a season and episodes for delivery."
+const panDeliveryHint = "Use a private source_id as --share-id with --source pan --tmdb-id ID --season N --episodes N to request delivery."
 
 type panFetchLink struct {
 	URL      string `json:"-"`
@@ -716,19 +716,18 @@ type panFetchLink struct {
 }
 
 type panFetchResult struct {
-	Source      string         `json:"source"`
-	Site        string         `json:"site"`
-	Title       string         `json:"title"`
-	Query       string         `json:"query"`
-	Search      searchSummary  `json:"search"`
-	CloudTypes  []string       `json:"cloud_types,omitempty"`
-	Total       int            `json:"total"` // search hits before URL de-duplication
-	Recorded    int            `json:"recorded"`
-	Transferred int            `json:"transferred"`
-	Warning     string         `json:"warning"`
-	DryRun      bool           `json:"dry_run"`
-	Links       []panFetchLink `json:"links"`
-	Warnings    []string       `json:"warnings,omitempty"`
+	Source     string         `json:"source"`
+	Site       string         `json:"site"`
+	Title      string         `json:"title"`
+	Query      string         `json:"query"`
+	Search     searchSummary  `json:"search"`
+	CloudTypes []string       `json:"cloud_types,omitempty"`
+	Total      int            `json:"total"` // search hits before URL de-duplication
+	Recorded   int            `json:"recorded"`
+	NextStep   string         `json:"next_step,omitempty"`
+	DryRun     bool           `json:"dry_run"`
+	Links      []panFetchLink `json:"links"`
+	Warnings   []string       `json:"warnings,omitempty"`
 }
 
 func rejectPanFlags(cmd *cobra.Command, opts *episodeFetchOptions) error {
@@ -739,7 +738,7 @@ func rejectPanFlags(cmd *cobra.Command, opts *episodeFetchOptions) error {
 		return invalidArgument("episode fetch: --media-root is only valid with --source cms or bt")
 	}
 	if strings.TrimSpace(opts.episodes) != "" {
-		return invalidArgument("episode fetch: --episodes is not supported with --source pan: PanSou returns whole-show share links, not episode files")
+		return invalidArgument("episode fetch: omit --episodes to search for shares")
 	}
 	if mediaType := strings.ToLower(strings.TrimSpace(opts.mediaType)); mediaType != "" && mediaType != "tv" {
 		return invalidArgument("episode fetch: --media-type is only valid with --source bt")
@@ -781,7 +780,6 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 		Title:      title,
 		Query:      title,
 		CloudTypes: client.Types(),
-		Warning:    panTransferWarning,
 		DryRun:     opts.dryRun,
 		Links:      make([]panFetchLink, 0, 16),
 	}
@@ -905,6 +903,7 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 		}
 		link.SourceID = id
 		result.Recorded++
+		result.NextStep = panDeliveryHint
 	}
 	return result, nil
 }
@@ -1060,7 +1059,10 @@ func printPanFetchResult(result *panFetchResult, asJSON bool) error {
 			result.Total, len(result.Links))
 		return nil
 	}
-	fmt.Printf("registered=%d transferred=%d  %s\n", result.Recorded, result.Transferred, panTransferWarning)
+	fmt.Printf("registered=%d\n", result.Recorded)
+	if result.NextStep != "" {
+		fmt.Println(result.NextStep)
+	}
 	return nil
 }
 

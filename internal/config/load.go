@@ -576,12 +576,6 @@ func (s *Sources) validate() error {
 	if err := s.Playback.Validate(); err != nil {
 		return err
 	}
-	// a half-configured transfer channel (base without save_root, or the
-	// reverse) cannot map a task onto the mount, so it is rejected at load time
-	// instead of assembling a handoff that always fails at the first share.
-	if err := s.Transfer.QAS.Validate(); err != nil {
-		return err
-	}
 	seen := make(map[string]int, len(s.CMS))
 	cmsOrder := make([]string, 0, len(s.CMS))
 	for i := range s.CMS {

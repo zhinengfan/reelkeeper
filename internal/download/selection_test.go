@@ -339,7 +339,10 @@ func checkSingleEpisodeFallback(t *testing.T, reason string) {
 		t.Fatalf("history %+v err %v", q, err)
 	}
 	chosen, bad := q.Jobs[0].Attempts[0], q.Jobs[0].Attempts[1]
-	if chosen.SelectionState != "running" || chosen.FileState != "registered" || chosen.FileIndex == nil || *chosen.FileIndex != 0 || chosen.MeasuredQuality != "1080p" || bad.FileState != "rejected" || bad.FileError != reason || q.Current.NextStep != "no_action" {
+	if chosen.SelectionState != "running" || chosen.FileState != "registered" ||
+		chosen.FileIndex == nil || *chosen.FileIndex != 0 || chosen.MeasuredQuality != "1080p" ||
+		bad.FileState != "rejected" || bad.FileError != reason ||
+		q.Current.NextStep != "await_scan_confirmation" || len(q.Jobs[0].Ingests) != 1 || !q.Jobs[0].Ingests[0].ScanNotified {
 		t.Fatalf("wrong per-file history after retry: %+v", q)
 	}
 }

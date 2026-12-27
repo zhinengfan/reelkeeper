@@ -233,7 +233,7 @@ func TestMaintainFavoritesFirstThenNonFavorites(t *testing.T) {
 	}
 
 	// Streaming only: the round has no downloader wired, and every artifact is strm.
-	if stack.panDownloader != nil {
+	if stack.downloadRunner != nil {
 		t.Errorf("a downloader is wired in this test; the no-download assertion is meaningless")
 	}
 	for _, artifact := range artifactsOf(t, env.dir, favoriteID) {
@@ -589,7 +589,7 @@ lifecycle:
 	seedFavorited(t, env.dir, tmdbID)
 
 	stack := env.newStack(t, 0)
-	if stack.panDownloader != nil {
+	if stack.downloadRunner != nil {
 		t.Fatalf("this test needs no downloader wired; got one")
 	}
 	report := env.runRound(t, stack)
