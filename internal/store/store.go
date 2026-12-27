@@ -34,9 +34,12 @@ type Store struct {
 	legacyDownload bool
 }
 
+// InitializationTimeout is the time allowed for a writer to initialize a registry.
+const InitializationTimeout = 30 * time.Second
+
 // Open initializes an empty registry or opens a current one for writing.
 func Open(path string) (*Store, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
+	ctx, cancel := context.WithTimeout(context.Background(), InitializationTimeout)
 	defer cancel()
 	if err := checkWritableRegistry(ctx, path, true); err != nil {
 		return nil, err
@@ -77,25 +80,34 @@ func openWriter(ctx context.Context, path string, create bool) (*Store, error) {
 // Even a PRAGMA user_version on a writable connection can create WAL sidecars
 // or checkpoint an outstanding commit on close.
 func checkVersionBeforeWrite(ctx context.Context, path string) error {
-	info, err := os.Stat(path)
-	if errors.Is(err, os.ErrNotExist) {
+	ready, err := RegistryInitialized(ctx, path)
+	if err == os.ErrNotExist {
 		return nil
 	}
+	if err == nil && !ready && filepath.Base(path) == "registry.db" {
+		return checkRegistryHistory(filepath.Dir(path))
+	}
+	return err
+}
+
+// RegistryInitialized checks for a committed schema without creating a database.
+// An empty file or SQLite header is not enough for the first scheduled backup.
+func RegistryInitialized(ctx context.Context, path string) (bool, error) {
+	info, err := os.Stat(path)
+	if errors.Is(err, os.ErrNotExist) {
+		return false, os.ErrNotExist
+	}
 	if err != nil || info.Size() == 0 {
-		return err
+		return false, err
 	}
 	absolute, err := filepath.Abs(path)
 	if err != nil {
-		return err
+		return false, err
 	}
 	db := sql.OpenDB(readOnlyRegistry{path: absolute, versionOnly: true})
 	defer db.Close()
 	version, err := writableVersion(ctx, db)
-	// A file with a valid SQLite header can still require initialization.
-	if err == nil && version == 0 && filepath.Base(path) == "registry.db" {
-		return checkRegistryHistory(filepath.Dir(path))
-	}
-	return err
+	return version != 0, err
 }
 
 var errWrongVersion = fmt.Errorf("%w for writes", ErrSchemaIncompatible)

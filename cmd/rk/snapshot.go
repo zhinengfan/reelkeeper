@@ -200,16 +200,24 @@ func startSnapshotLoop(ctx context.Context, dir string) <-chan struct{} {
 	done := make(chan struct{})
 	go func() {
 		defer close(done)
-		if h, err := loadHealth(dir); err == nil && awaitingSetup(dir, h) {
+		if h, err := loadHealth(dir); err == nil && h.Snapshot.LastAttemptAt == 0 && len(h.VerifiedFiles) == 0 {
+			fresh := awaitingSetup(dir, h)
 			path := filepath.Join(dir, "registry.db")
-			for {
-				if _, err := os.Lstat(path); !os.IsNotExist(err) {
+			var deadline time.Time
+			for deadline.IsZero() || time.Now().Before(deadline) {
+				ready, err := store.RegistryInitialized(ctx, path)
+				if ready || (err != nil && !(fresh && errors.Is(err, os.ErrNotExist))) {
 					break
+				}
+				// The operator may take as long as needed in the wizard. Once the
+				// file exists, surface an abandoned initialization as a failed backup.
+				if err == nil && deadline.IsZero() {
+					deadline = time.Now().Add(store.InitializationTimeout)
 				}
 				select {
 				case <-ctx.Done():
 					return
-				case <-time.After(2 * time.Second):
+				case <-time.After(time.Second):
 				}
 			}
 		}

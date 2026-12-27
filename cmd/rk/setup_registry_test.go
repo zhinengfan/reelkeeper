@@ -77,3 +77,45 @@ func TestServePreservesUnmountedRegistryHistory(t *testing.T) {
 		t.Fatal("startup overwrote the recovery evidence", err)
 	}
 }
+
+func TestFirstScheduledSnapshotWaitsForSchema(t *testing.T) {
+	for _, header := range []bool{false, true} {
+		name := "empty"
+		if header {
+			name = "header"
+		}
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "registry.db")
+			db, err := sql.Open("sqlite", path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if header {
+				_, err = db.Exec("PRAGMA user_version=0")
+			} else {
+				err = db.Ping()
+			}
+			if err := errors.Join(err, db.Close()); err != nil {
+				t.Fatal(err)
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			done := startSnapshotLoop(ctx, dir)
+			defer func() { cancel(); <-done }()
+			time.Sleep(150 * time.Millisecond)
+			before, err := loadHealth(dir)
+			if err != nil || before.Snapshot.LastAttemptAt != 0 {
+				t.Fatalf("attempted to back up an uninitialized registry: %s %v", before.Snapshot.Reason, err)
+			}
+			st, err := store.Open(path)
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer st.Close()
+			waitForRoundSync(t, "first verified snapshot", 6*time.Second, func() bool {
+				after, err := loadHealth(dir)
+				return err == nil && after.Snapshot.LastSuccessAt > 0 && after.Snapshot.ConsecutiveFailures == 0 && len(after.VerifiedFiles) == 1
+			})
+		})
+	}
+}
