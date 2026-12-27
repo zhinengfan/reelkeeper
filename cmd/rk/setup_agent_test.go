@@ -224,3 +224,94 @@ func TestRestrictedAgentRetryNeedsCurrentRoute(t *testing.T) {
 		t.Error("retry contacted external services")
 	}
 }
+
+func TestRestrictedAgentSubmitResolvesEachEpisode(t *testing.T) {
+	ctx := context.Background()
+	for _, whole := range []bool{false, true} {
+		t.Run(fmt.Sprintf("season=%t", whole), func(t *testing.T) {
+			a, st, services := agentFixture(t)
+			day := "20200101"
+			for ep := 1; ep <= 4; ep++ {
+				if err := st.UpsertEpisode(ctx, &registry.Episode{TMDBID: 51, Season: 1, Episode: ep, AirDate: &day, State: episodeRowStatePtr(store.EpisodeStateDiscovered)}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if whole {
+				for _, ep := range []int{2, 3} {
+					i, err := st.CreateSaveIntent(ctx, registry.LocalSaveIntent{
+						TMDBID: 51, MediaType: "tv", Scope: registry.SaveScopeEpisode, Season: intPtrCLI(1),
+						Episode: intPtrCLI(ep), Mode: registry.SaveModeOn, TargetQuality: "1080p",
+					})
+					if err != nil {
+						t.Fatal(err)
+					}
+					if ep == 3 {
+						if _, err = st.PauseSaveIntent(ctx, i.ID, i.Revision); err != nil {
+							t.Fatal(err)
+						}
+					}
+				}
+				if _, err := st.CreateSaveOff(ctx, registry.SaveIntentKey{TMDBID: 51, MediaType: "tv", Scope: registry.SaveScopeEpisode, Season: 1, Episode: 4}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			want := map[int]registry.JobAuthorization{1: registry.JobAuthorizationManual}
+			d := panel.AgentDraft{Action: panel.ActionSubmit, TMDBID: 51, Season: 1, Episode: 1}
+			if whole {
+				d.Episode = 0
+				want[2] = registry.JobAuthorizationIntent
+			}
+			c := agentChange(t, a, "first-season", d)
+			pc, qc := services.counts()
+			preview, err := a.AgentPreview(ctx, c)
+			if err != nil || preview.Count != len(want) || preview.Reason != "" {
+				t.Fatalf("preview count=%d reason=%s error=%v", preview.Count, preview.Reason, err)
+			}
+			if p, q := services.counts(); p != pc || !reflect.DeepEqual(q, qc) {
+				t.Fatal("preview contacted a service")
+			}
+			if jobs, err := st.ListJobs(ctx, store.JobFilter{}); err != nil || len(jobs) != 0 {
+				t.Fatal("preview changed queue", err)
+			}
+			applied, err := a.AgentApply(ctx, c)
+			if err != nil || applied.Count != preview.Count || applied.JobID <= 0 || applied.Reason != "" {
+				t.Fatalf("applied count=%d reason=%s error=%v", applied.Count, applied.Reason, err)
+			}
+			if again, err := a.AgentApply(ctx, c); err != nil || !reflect.DeepEqual(again, applied) {
+				t.Fatal("submission replay changed the result", err)
+			}
+			jobs, err := st.ListJobs(ctx, store.JobFilter{})
+			if err != nil || len(jobs) != len(want) {
+				t.Fatal("wrong number of submitted jobs", len(jobs), err)
+			}
+			for _, job := range jobs {
+				if job.Season == nil || *job.Season != 1 || job.Episode == nil || want[*job.Episode] != job.Authorization {
+					t.Fatal("wrong episode or authorization", job.ID)
+				}
+				delete(want, *job.Episode)
+			}
+		})
+	}
+}
+
+func TestRestrictedAgentRequiresManualConsentOutsidePlan(t *testing.T) {
+	ctx := context.Background()
+	a, st, _ := agentFixture(t)
+	applySetup(t, a, changeSetup(t, a, "intent-only", setup.Draft{
+		Saving: &setup.Saving{Intent: true, Kinds: []string{"bt"}, Preferred: "2160p", Minimum: "1080p"},
+	}))
+	day := "20200101"
+	if err := st.UpsertEpisode(ctx, &registry.Episode{TMDBID: 51, Season: 1, Episode: 1, AirDate: &day, State: episodeRowStatePtr(store.EpisodeStateDiscovered)}); err != nil {
+		t.Fatal(err)
+	}
+	c := agentChange(t, a, "unplanned", panel.AgentDraft{Action: panel.ActionSubmit, TMDBID: 51, Season: 1, Episode: 1})
+	if _, err := a.AgentPreview(ctx, c); !errors.Is(err, panel.ErrDenied) {
+		t.Fatal("preview accepted an unauthorized episode", err)
+	}
+	if _, err := a.AgentApply(ctx, c); !errors.Is(err, panel.ErrDenied) {
+		t.Fatal("apply accepted an unauthorized episode", err)
+	}
+	if jobs, err := st.ListJobs(ctx, store.JobFilter{}); err != nil || len(jobs) != 0 {
+		t.Fatal("unauthorized episode changed queue", err)
+	}
+}

@@ -249,6 +249,31 @@ func (a *setupApplication) agentRunner(st *store.Store) (*download.Runner, error
 	return runner, err
 }
 
+func agentSubmitScope(ctx context.Context, st *store.Store, key registry.EpisodeKey) (planned bool, manual []int, err error) {
+	intents, err := st.ListSaveIntents(ctx, key.TMDBID, false)
+	if err != nil {
+		return false, nil, err
+	}
+	episodes := []registry.Episode{{Episode: key.Episode}}
+	if key.Episode == 0 {
+		episodes, err = st.ListEpisodes(ctx, key.TMDBID, key.Season, 0)
+		if err != nil {
+			return false, nil, err
+		}
+	}
+	for _, ep := range episodes {
+		if ep.Episode < 1 {
+			continue
+		}
+		if _, ok := registry.ResolveSaveIntent(intents, key.MediaType, key.TMDBID, key.Season, ep.Episode); ok {
+			planned = true
+		} else {
+			manual = append(manual, ep.Episode)
+		}
+	}
+	return planned, manual, nil
+}
+
 func (a *setupApplication) submit(ctx context.Context, base *rules.Snapshot, st *store.Store, out *panel.AgentReport, d panel.AgentDraft, rec *setup.Receipt) error {
 	saving, err := setup.ReadSaving(base.Files[rules.RulesFile])
 	if err != nil {
@@ -263,17 +288,38 @@ func (a *setupApplication) submit(ctx context.Context, base *rules.Snapshot, st 
 		return nil
 	}
 	key := episodeKey(d)
-	intents, err := st.ListSaveIntents(ctx, d.TMDBID, false)
-	if err != nil {
-		return err
-	}
-	if d.InboxID == "" && len(intents) > 0 {
-		if rec != nil {
-			if err = rec.Start(); err != nil {
-				return err
-			}
+	req := download.ManualRequest{TMDBID: d.TMDBID, Season: d.Season, DryRun: rec == nil, LocalPreview: d.InboxID == ""}
+	var planned bool
+	if d.InboxID == "" {
+		planned, req.Episodes, err = agentSubmitScope(ctx, st, key)
+		if err != nil {
+			return err
 		}
-		report, err := runner.PlanSelection(ctx, time.Now(), key, rec == nil)
+	} else {
+		if !saving.Manual || rec != nil && !d.AcceptUnknownSeeders {
+			return panel.ErrDenied
+		}
+		req.Torrent, err = inboxTorrent(a.dir, d.InboxID)
+		if err != nil {
+			return err
+		}
+		req.AcceptUnknownSeeders = d.AcceptUnknownSeeders
+		req.All = d.Episode == 0
+		if !req.All {
+			req.Episodes = []int{d.Episode}
+		}
+	}
+	if !planned && !saving.Manual {
+		return panel.ErrDenied
+	}
+	if rec != nil {
+		if err = rec.Start(); err != nil {
+			return err
+		}
+	}
+	now := time.Now()
+	if planned {
+		report, err := runner.PlanSelection(ctx, now, key, rec == nil)
 		if err != nil {
 			return err
 		}
@@ -291,34 +337,24 @@ func (a *setupApplication) submit(ctx context.Context, base *rules.Snapshot, st 
 		default:
 			out.Reason = "intent_missing"
 		}
-		if rec != nil {
-			return rec.Finish(out)
-		}
-		return nil
 	}
-	if !saving.Manual {
-		return panel.ErrDenied
+	if saving.Manual && (req.All || len(req.Episodes) > 0) && out.Reason != "plan_failed" {
+		batch, err := runner.PlanEpisodes(ctx, now, req)
+		addManualPlans(out, batch, err)
 	}
-	req := download.ManualRequest{TMDBID: d.TMDBID, Season: d.Season, All: d.Episode == 0, DryRun: rec == nil, LocalPreview: d.InboxID == ""}
-	if !req.All {
-		req.Episodes = []int{d.Episode}
+	if out.Count == 0 && out.Reason == "" {
+		out.Reason = "no_eligible_episodes"
 	}
-	if d.InboxID != "" {
-		req.Torrent, err = inboxTorrent(a.dir, d.InboxID)
-		if err != nil {
-			return err
-		}
-		req.AcceptUnknownSeeders = d.AcceptUnknownSeeders
-		if rec != nil && !req.AcceptUnknownSeeders {
-			return panel.ErrDenied
-		}
+	if rec == nil && req.Torrent != nil && !req.AcceptUnknownSeeders && out.Count > 0 {
+		out.Reason = "unknown_seeders_require_confirmation"
 	}
 	if rec != nil {
-		if err = rec.Start(); err != nil {
-			return err
-		}
+		return rec.Finish(out)
 	}
-	batch, err := runner.PlanEpisodes(ctx, time.Now(), req)
+	return nil
+}
+
+func addManualPlans(out *panel.AgentReport, batch download.ManualBatch, err error) {
 	if err != nil && !errors.Is(err, download.ErrAuthorization) && !errors.Is(err, download.ErrUnsupported) {
 		out.Reason = "plan_failed"
 	}
@@ -337,14 +373,4 @@ func (a *setupApplication) submit(ctx context.Context, base *rules.Snapshot, st 
 		}
 		out.Count++
 	}
-	if out.Count == 0 && out.Reason == "" {
-		out.Reason = "no_eligible_episodes"
-	}
-	if rec == nil && req.Torrent != nil && !req.AcceptUnknownSeeders && out.Count > 0 {
-		out.Reason = "unknown_seeders_require_confirmation"
-	}
-	if rec != nil {
-		return rec.Finish(out)
-	}
-	return nil
 }

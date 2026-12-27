@@ -82,7 +82,7 @@ rk agent status --json
 | 立即检查 | `{"action":"check"}` | 只唤醒已启用的同步、规划和下载阶段。可能访问已授权服务并执行保存任务。关闭的阶段保持关闭 |
 | 查看未匹配的收藏 | `{"action":"unmatched"}` | 只可预览，显示面板短码和原因 |
 | 解释进度 | `{"action":"why","tmdb":123,"season":2,"episode":3}` | 只可预览 |
-| 补一集 | `{"action":"submit","tmdb":123,"season":2,"episode":3}` | 需匹配已授权计划或允许手动指定。省略 `episode` 会检查整季 |
+| 补一集 | `{"action":"submit","tmdb":123,"season":2,"episode":3}` | 省略 `episode` 时逐集检查这一季。已有决定的集数按原计划处理，保留暂停与排除。其他集数仅在允许手动指定时提交 |
 | 暂停 | `{"action":"pause","job_id":7,"if_version":2}` | 只限尚未提交的排队或搜索任务 |
 | 重试 | `{"action":"retry","job_id":7,"if_version":3}` | 恢复失败、由 Agent 暂停或等待人工核对的任务。遇到 `submission_review` 或 `verification_review`，先修好下载器或验片工具，再重试原任务。仍需原授权、当前保存规则许可及可用的下载定时器 |
 | 修改偏好 | `{"action":"preference","preferred":"1080p"}` | 仅更新面板管理的保存偏好。新任务按新偏好选片。已有任务、收藏授权和最低画质要求保持不变 |
