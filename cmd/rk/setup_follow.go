@@ -5,6 +5,7 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"reflect"
 	"slices"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
@@ -27,6 +28,9 @@ type followView struct {
 	Takeover      string               `json:"takeover,omitempty"`
 	Plans         []store.FavoritePlan `json:"plans,omitempty"`
 	Estimate      *followEstimate      `json:"estimate,omitempty"`
+	Pending       []pendingFavorite    `json:"pending,omitempty"`
+	Targets       []favoriteTarget     `json:"targets,omitempty"`
+	Match         *favoriteMatchView   `json:"match,omitempty"`
 }
 
 func readAccount(ctx context.Context, p *setup.Plan) (registry.FavoriteSnapshot, error) {
@@ -127,7 +131,13 @@ func (a *setupApplication) withReader(read func(*store.Store) error) error {
 }
 
 func (a *setupApplication) favoriteStatus(ctx context.Context) *followView {
+	v, _ := a.favoriteView(ctx, nil)
+	return v
+}
+
+func (a *setupApplication) favoriteView(ctx context.Context, selection *setup.FavoriteMatch) (*followView, *store.FavoriteMatchPreview) {
 	v := &followView{}
+	var match *store.FavoriteMatchPreview
 	err := a.withReader(func(st *store.Store) error {
 		state, err := st.FavoriteStatus(ctx)
 		if err != nil {
@@ -143,15 +153,17 @@ func (a *setupApplication) favoriteStatus(ctx context.Context) *followView {
 			return nil
 		}
 		v.Count = len(p.Members)
+		canTakeover := false
 		for _, m := range p.Members {
 			if m.Disposition == registry.FavoriteIgnored {
 				v.Ignored++
+				canTakeover = canTakeover || m.CanTakeover()
 			}
-			if m.MatchedID <= 0 {
+			if !m.Matched() {
 				v.Unmatched++
 			}
 		}
-		if v.Ignored == 0 || state.Reason != "" {
+		if state.Reason != "" || (!canTakeover && v.Unmatched == 0) {
 			return nil
 		}
 		base, err := rules.ReadSnapshot(a.dir)
@@ -159,29 +171,56 @@ func (a *setupApplication) favoriteStatus(ctx context.Context) *followView {
 			return err
 		}
 		v.reviewVersion, v.trustedSince = p.Version, state.TrustedSince
-		v.Estimate, v.Takeover, err = a.estimateTakeover(ctx, st, base, p, v.trustedSince)
-		if err != nil {
-			v.Reason = setupIssue(err)
-			return nil
+		if v.Unmatched > 0 {
+			match, err = a.pendingFavorites(ctx, st, base, p, v, selection)
+			if err != nil {
+				v.Reason = setupIssue(err)
+				return nil
+			}
+		}
+		if canTakeover && selection == nil {
+			v.Estimate, v.Takeover, err = a.estimateTakeover(ctx, st, base, p, v.trustedSince)
+			if err != nil {
+				v.Reason = setupIssue(err)
+				return nil
+			}
+			v.Plans = slices.Concat(p.Plans, p.UpdatedPlans)
 		}
 		current, err := st.FavoriteStatus(ctx)
 		if err != nil || current.Version() != p.Version || current.Reason != "" {
-			v.Takeover, v.Estimate, v.Reason = "", nil, store.FavoriteSyncRequired
-			return nil
+			v = &followView{Reason: store.FavoriteSyncRequired, LastSuccess: v.LastSuccess}
+			match = nil
 		}
-		v.Plans = slices.Concat(p.Plans, p.UpdatedPlans)
 		return nil
 	})
 	if err != nil {
-		return nil
+		return nil, nil
 	}
-	return v
+	return v, match
 }
 
-func (a *setupApplication) takeover(ctx context.Context, base *rules.Snapshot, r setupReport, id string, rec *setup.Receipt) (any, error) {
-	v := a.favoriteStatus(ctx)
-	if v == nil || id == "" || id != v.Takeover {
+func (a *setupApplication) changeFavorites(ctx context.Context, base *rules.Snapshot, r setupReport, c panel.Change[setup.Draft], rec *setup.Receipt) (any, error) {
+	d := *c.Draft
+	if m := d.Match; m != nil {
+		if !reflect.DeepEqual(d, setup.Draft{Match: m}) || m.ID == "" || m.TMDBID <= 0 || (rec != nil) != (m.Confirm != "") {
+			return nil, panel.ErrInvalid
+		}
+	} else if !reflect.DeepEqual(d, setup.Draft{Takeover: d.Takeover}) {
+		return nil, panel.ErrInvalid
+	}
+	v, match := a.favoriteView(ctx, d.Match)
+	if v == nil || d.Takeover != v.Takeover || d.Match != nil && match == nil {
 		return nil, panel.ErrConflict
+	}
+	if match != nil {
+		var err error
+		v.Match, err = matchView(c, *match, v.trustedSince)
+		if err != nil {
+			return nil, err
+		}
+		if rec != nil && d.Match.Confirm != v.Match.Confirm {
+			return nil, panel.ErrConflict
+		}
 	}
 	r.Favorites = v
 	if rec == nil {
@@ -201,10 +240,6 @@ func (a *setupApplication) takeover(ctx context.Context, base *rules.Snapshot, r
 		return nil, err
 	}
 	defer lock.Unlock()
-	current, err := rules.ReadSnapshot(a.dir)
-	if err != nil || current.Revision() != r.Revision {
-		return nil, panel.ErrConflict
-	}
 	st, err := store.Open(filepath.Join(a.dir, "registry.db"))
 	if err != nil {
 		return nil, err
@@ -215,8 +250,15 @@ func (a *setupApplication) takeover(ctx context.Context, base *rules.Snapshot, r
 		return nil, panel.ErrConflict
 	}
 	stillCurrent := func() bool {
+		current, err := rules.ReadSnapshot(a.dir)
+		if err != nil || current.Revision() != r.Revision {
+			return false
+		}
+		if match != nil {
+			return a.checkMatchEnrollment(current, p) == nil
+		}
 		_, digest, err := a.estimateTakeover(ctx, st, current, p, v.trustedSince)
-		return err == nil && digest == id
+		return err == nil && digest == d.Takeover
 	}
 	if !stillCurrent() {
 		return nil, panel.ErrConflict
@@ -224,7 +266,7 @@ func (a *setupApplication) takeover(ctx context.Context, base *rules.Snapshot, r
 	if err = rec.Start(); err != nil {
 		return nil, err
 	}
-	result, err := st.ConfirmFavoriteTakeover(ctx, p, func(ctx context.Context) (registry.FavoriteSnapshot, error) {
+	read := func(ctx context.Context) (registry.FavoriteSnapshot, error) {
 		snapshot, err := readAccount(ctx, &setup.Plan{Vault: config.Credentials{DataDir: a.dir}, Sources: doc})
 		// The account read runs outside the registry transaction. Local episode
 		// dates, files and manual decisions may have changed during that call.
@@ -232,7 +274,13 @@ func (a *setupApplication) takeover(ctx context.Context, base *rules.Snapshot, r
 			return registry.FavoriteSnapshot{}, store.ErrVersionConflict
 		}
 		return snapshot, err
-	})
+	}
+	var result store.FavoriteResult
+	if match != nil {
+		result, err = st.MatchFavorite(ctx, *match, read)
+	} else {
+		result, err = st.ConfirmFavoriteTakeover(ctx, p, read)
+	}
 	r.Favorites = &followView{Count: result.Count, Reason: result.Reason}
 	if err != nil {
 		r.Reason = "favorite_review_required"

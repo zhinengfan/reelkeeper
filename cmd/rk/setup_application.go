@@ -288,11 +288,8 @@ func (a *setupApplication) admin(ctx context.Context, c panel.Change[setup.Draft
 		}
 		return report, err
 	}
-	if d.Takeover != "" {
-		if !reflect.DeepEqual(d, setup.Draft{Takeover: d.Takeover}) {
-			return nil, panel.ErrInvalid
-		}
-		return a.takeover(ctx, base, report, d.Takeover, rec)
+	if d.Takeover != "" || d.Match != nil {
+		return a.changeFavorites(ctx, base, report, c, rec)
 	}
 	p, stages, err := a.prepare(base, d)
 	if err != nil {

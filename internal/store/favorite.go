@@ -245,20 +245,17 @@ func (s *Store) ConfirmFavoriteTakeover(ctx context.Context, preview FavoritePre
 	return s.syncFavorites(ctx, read, &favoriteChange{version: preview.Version, preview: &preview})
 }
 
-// MatchFavorite binds an unresolved entry to an already registered title.
-// The new read must still contain this exact member in this enrollment.
-func (s *Store) MatchFavorite(ctx context.Context, version registry.FavoriteVersion, entryID string, tmdbID int64, read FavoriteReader) (FavoriteResult, error) {
-	if entryID == "" || tmdbID <= 0 {
+func (s *Store) MatchFavorite(ctx context.Context, preview FavoriteMatchPreview, read FavoriteReader) (FavoriteResult, error) {
+	if preview.Member.EntryID == "" || preview.Target.TMDBID <= 0 {
 		return FavoriteResult{}, ErrInvalidTransition
 	}
-	return s.syncFavorites(ctx, read, &favoriteChange{version: version, entryID: entryID, tmdbID: tmdbID})
+	return s.syncFavorites(ctx, read, &favoriteChange{version: preview.Version, match: &preview})
 }
 
 type favoriteChange struct {
 	version registry.FavoriteVersion
 	preview *FavoritePreview
-	entryID string
-	tmdbID  int64
+	match   *FavoriteMatchPreview
 }
 
 func (s *Store) syncFavorites(ctx context.Context, read FavoriteReader, change *favoriteChange) (FavoriteResult, error) {
@@ -330,6 +327,8 @@ WHERE generation=? AND revision=? AND closed_at IS NULL`, result.Reason, result.
 		}
 		return result, err
 	}
+	slices.Sort(result.ChangedTitles)
+	result.ChangedTitles = slices.Compact(result.ChangedTitles)
 	since := state.TrustedSince
 	if since == 0 || result.membersChanged || len(result.ChangedTitles) > 0 {
 		since = result.Version.Revision

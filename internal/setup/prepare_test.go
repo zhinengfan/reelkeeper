@@ -135,6 +135,7 @@ func TestManagedAndUntrustedSettings(t *testing.T) {
 		{Schedule: &Schedule{PlanSeconds: -1}},
 		{Schedule: &Schedule{SyncSeconds: 1 << 60}},
 		{Saving: &Saving{Follow: true, Kinds: []string{"pan"}}},
+		{Match: &FavoriteMatch{ID: "selection", TMDBID: 123}},
 	} {
 		if _, err := (DownloadOverrides{}).Prepare(s, draft); err == nil {
 			t.Fatal("unsafe draft accepted")

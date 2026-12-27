@@ -104,6 +104,19 @@ type FavoriteMember struct {
 	Reason         string `db:"reason" json:"reason,omitempty"`
 }
 
+func (m FavoriteMember) CanMatch() bool {
+	return m.MediaType == "tv" && m.TMDBID == 0 && m.MatchedID == 0 &&
+		(m.Disposition == FavoriteIgnored || m.Disposition == FavoriteAuthorized)
+}
+
+func (m FavoriteMember) Matched() bool {
+	return m.MatchedID > 0 && m.Reason != "favorite_unregistered"
+}
+
+func (m FavoriteMember) CanTakeover() bool {
+	return m.Disposition == FavoriteIgnored && m.MediaType == "tv" && m.Matched()
+}
+
 type ArtifactRetention struct {
 	ArtifactID int64 `db:"artifact_id"`
 	IntentID   int64 `db:"intent_id"`

@@ -36,6 +36,9 @@ func SplitLegacyBT(base *rules.Snapshot, catalog config.Services) (*Plan, error)
 }
 
 func (o DownloadOverrides) prepare(base *rules.Snapshot, draft Draft, migrated *config.Services) (*Plan, error) {
+	if draft.Match != nil {
+		return nil, ErrInvalid
+	}
 	sources, err := parse(base.Files[rules.SourcesFile])
 	if err != nil {
 		return nil, err

@@ -198,7 +198,11 @@ func TestFavoriteTakeoverAndMatchRecheckCurrentMembers(t *testing.T) {
 	if err != nil || len(cur.Plans) != 0 || len(cur.Members) != 1 {
 		t.Fatalf("refresh=%+v %v", cur, err)
 	}
-	if r, err := s.MatchFavorite(ctx, cur.Version, "unknown", 22, favoriteList(unmatched)); err != nil || r.Created != 0 {
+	match, err := s.PreviewFavoriteMatch(ctx, cur.Version, "unknown", 22)
+	if err != nil || match.Authorized || match.Action != "none" || match.Reason != "favorite_takeover_required" {
+		t.Fatalf("unexpected old favorite preview: %v", err)
+	}
+	if r, err := s.MatchFavorite(ctx, match, favoriteList(unmatched)); err != nil || r.Created != 0 {
 		t.Fatalf("matched ignored old entry=%+v %v", r, err)
 	}
 	favoriteDecision(t, s, 22, 2, 1, "intent_missing")
@@ -207,11 +211,19 @@ func TestFavoriteTakeoverAndMatchRecheckCurrentMembers(t *testing.T) {
 	if added.Pending != 1 || added.Created != 0 {
 		t.Fatalf("guessed same-name show=%+v", added)
 	}
-	if r, err := s.MatchFavorite(ctx, added.Version, "another", 21, favoriteList(unmatched)); !errors.Is(err, store.ErrVersionConflict) || r.Created != 0 {
+	match, err = s.PreviewFavoriteMatch(ctx, added.Version, "another", 21)
+	if err != nil || !match.Authorized || match.Action != "create" || !slices.Equal(match.Seasons, []int{2}) {
+		t.Fatalf("unexpected new favorite preview: %v", err)
+	}
+	if r, err := s.MatchFavorite(ctx, match, favoriteList(unmatched)); !errors.Is(err, store.ErrVersionConflict) || r.Created != 0 {
 		t.Fatalf("late match=%+v %v", r, err)
 	}
 	added = syncList(t, s, unmatched, next)
-	if r, err := s.MatchFavorite(ctx, added.Version, "another", 21, favoriteList(next, unmatched)); err != nil || r.Created != 1 {
+	match, err = s.PreviewFavoriteMatch(ctx, added.Version, "another", 21)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if r, err := s.MatchFavorite(ctx, match, favoriteList(next, unmatched)); err != nil || r.Created != 1 {
 		t.Fatalf("authorized match=%+v %v", r, err)
 	}
 	favoriteDecision(t, s, 21, 2, 1, "")

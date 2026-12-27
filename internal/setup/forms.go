@@ -13,6 +13,12 @@ type DriveAuthorization struct {
 func (DriveAuthorization) String() string   { return "[private authorization]" }
 func (DriveAuthorization) GoString() string { return "[private authorization]" }
 
+type FavoriteMatch struct {
+	ID      string `json:"id"`
+	TMDBID  int64  `json:"tmdb_id"`
+	Confirm string `json:"confirm,omitempty"`
+}
+
 type Draft struct {
 	DriveAuth           *DriveAuthorization       `json:"drive_auth,omitempty"`
 	SearchPermissions   *config.SearchPermissions `json:"search_permissions,omitempty"`
@@ -33,6 +39,7 @@ type Draft struct {
 	ConfirmAccount      string                    `json:"confirm_account,omitempty"`
 	Takeover            string                    `json:"takeover,omitempty"`
 	CheckNow            bool                      `json:"check_now,omitempty"`
+	Match               *FavoriteMatch            `json:"match,omitempty"`
 }
 
 type TestScope struct {

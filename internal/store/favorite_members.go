@@ -33,19 +33,24 @@ FROM favorite_member WHERE generation=? ORDER BY entry_id`, generation)
 	return members, rows.Err()
 }
 
+func reviewableFavorites(ctx context.Context, tx *sql.Tx) (registry.FavoriteSync, []registry.FavoriteMember, error) {
+	state, err := currentFavorite(ctx, tx)
+	if err != nil {
+		return state, nil, err
+	}
+	if state.Completed == 0 || state.Completed != state.Revision || state.Reason != "" {
+		return state, nil, ErrFavoriteUnavailable
+	}
+	members, err := favoriteMembers(ctx, tx, state.Generation)
+	return state, members, err
+}
+
 // PreviewFavoriteTakeover separates new plans from changes to existing
 // scopes. Members also exposes ignored and unmatched entries.
 func (s *Store) PreviewFavoriteTakeover(ctx context.Context) (FavoritePreview, error) {
 	var preview FavoritePreview
 	err := s.withTx(ctx, func(ctx context.Context, tx *sql.Tx) error {
-		state, err := currentFavorite(ctx, tx)
-		if err != nil {
-			return err
-		}
-		if state.Completed == 0 || state.Completed != state.Revision || state.Reason != "" {
-			return ErrFavoriteUnavailable
-		}
-		members, err := favoriteMembers(ctx, tx, state.Generation)
+		state, members, err := reviewableFavorites(ctx, tx)
 		if err != nil {
 			return err
 		}
@@ -70,7 +75,7 @@ type favoriteSet struct {
 func (set favoriteSet) targets(takeover bool) map[int64][]int {
 	targets := make(map[int64][]int)
 	for _, m := range set.members {
-		eligible := m.Disposition == registry.FavoriteAuthorized || takeover && m.Disposition == registry.FavoriteIgnored
+		eligible := m.Disposition == registry.FavoriteAuthorized || takeover && m.CanTakeover()
 		if !eligible || m.MediaType != "tv" || m.MatchedID <= 0 {
 			continue
 		}
@@ -92,14 +97,11 @@ func (set favoriteSet) preview(version registry.FavoriteVersion, state registry.
 	targets := set.targets(true)
 	for _, m := range set.members {
 		id := m.MatchedID
-		if len(targets[id]) == 0 {
-			continue
-		}
 		plan := FavoritePlan{TMDBID: id, Seasons: targets[id]}
-		live := set.live[id]
-		if live.ID == 0 {
+		switch plan.action(state, set.live[id]) {
+		case "create":
 			p.Plans = append(p.Plans, plan)
-		} else if !slices.Equal(plan.Seasons, live.AllowedSeasons) {
+		case "update":
 			p.UpdatedPlans = append(p.UpdatedPlans, plan)
 		}
 		delete(targets, id)
@@ -124,7 +126,7 @@ func resolveFavorites(ctx context.Context, q queryer, state registry.FavoriteSyn
 		m := &members[i]
 		m.Reason = ""
 		id := favoriteTitleID(*m)
-		if id == 0 || m.MediaType == "" {
+		if id == 0 {
 			m.Reason = "favorite_unmatched"
 			continue
 		}
@@ -223,6 +225,9 @@ func applyFavorites(ctx context.Context, tx *sql.Tx, state registry.FavoriteSync
 	if err != nil {
 		return false, err
 	}
+	if change != nil && change.match != nil {
+		return false, applyFavoriteMatch(ctx, tx, state, old, entries, *change.match, result)
+	}
 	previous := make(map[string]registry.FavoriteMember, len(old))
 	for _, m := range old {
 		previous[m.EntryID] = m
@@ -239,10 +244,6 @@ func applyFavorites(ctx context.Context, tx *sql.Tx, state registry.FavoriteSync
 			}
 		}
 		m.TMDBID, m.Name, m.MediaType = e.TMDBID, e.Name, e.MediaType
-		if change != nil && change.entryID == e.EntryID && seen && e.TMDBID == 0 && m.MatchedID == 0 && e.MediaType == "tv" {
-			m.MatchedID = change.tmdbID
-			conflict = false
-		}
 		members = append(members, m)
 	}
 	set, err := resolveFavorites(ctx, tx, state, members)
@@ -252,19 +253,13 @@ func applyFavorites(ctx context.Context, tx *sql.Tx, state registry.FavoriteSync
 	if change != nil && change.preview != nil && reflect.DeepEqual(*change.preview, set.preview(change.version, state)) {
 		conflict = false
 		for i := range members {
-			if members[i].Disposition == registry.FavoriteIgnored {
+			if members[i].CanTakeover() {
 				members[i].Disposition = registry.FavoriteAuthorized
 			}
 		}
 	}
-	result.Count = len(members)
 	for _, m := range members {
-		if change != nil && change.entryID == m.EntryID && !conflict && m.Reason == "favorite_unregistered" {
-			return false, ErrNotFound
-		}
-		if m.Reason != "" && m.Reason != "manual_decision" {
-			result.Pending++
-		}
+		result.countMember(m)
 		if !reflect.DeepEqual(previous[m.EntryID], m) {
 			result.membersChanged = true
 			if err := putFavoriteMember(ctx, tx, m); err != nil {
@@ -285,9 +280,14 @@ func applyFavorites(ctx context.Context, tx *sql.Tx, state registry.FavoriteSync
 	if err := set.reconcileIntents(ctx, tx, state, result); err != nil {
 		return false, err
 	}
-	slices.Sort(result.ChangedTitles)
-	result.ChangedTitles = slices.Compact(result.ChangedTitles)
 	return conflict, nil
+}
+
+func (r *FavoriteResult) countMember(m registry.FavoriteMember) {
+	r.Count++
+	if m.Reason != "" && m.Reason != "manual_decision" {
+		r.Pending++
+	}
 }
 
 func putFavoriteMember(ctx context.Context, tx *sql.Tx, m registry.FavoriteMember) error {
@@ -337,32 +337,10 @@ func (set favoriteSet) reconcileIntents(ctx context.Context, tx *sql.Tx, state r
 	now := time.Now().Unix()
 	authorized := set.targets(false)
 	for id, allowed := range authorized {
-		if len(allowed) == 0 {
-			continue
+		plan := FavoritePlan{TMDBID: id, Seasons: allowed}
+		if err := plan.apply(ctx, tx, state, set.live[id], result, now); err != nil {
+			return err
 		}
-		live := set.live[id]
-		if live.ID != 0 {
-			if live.FavoriteGeneration == nil || *live.FavoriteGeneration != state.Generation || slices.Equal(allowed, live.AllowedSeasons) {
-				continue
-			}
-			seasons, err := json.Marshal(allowed)
-			if err != nil {
-				return err
-			}
-			if _, err := tx.ExecContext(ctx, `UPDATE local_save_intent SET allowed_seasons=?,updated_at=? WHERE id=?`, string(seasons), now, live.ID); err != nil {
-				return err
-			}
-		} else {
-			_, err := insertSaveIntent(ctx, tx, registry.LocalSaveIntent{TMDBID: id, MediaType: "tv", Scope: registry.SaveScopeTitle,
-				Mode: registry.SaveModeFollowFavorite, TargetQuality: state.Policy.TargetQuality, MinQuality: state.Policy.MinQuality,
-				State: registry.SaveIntentActive, Revision: 1, CreatedAt: now, UpdatedAt: now,
-				FavoriteGeneration: &state.Generation, AllowedSeasons: allowed})
-			if err != nil {
-				return err
-			}
-			result.Created++
-		}
-		result.ChangedTitles = append(result.ChangedTitles, id)
 	}
 	for id, live := range set.live {
 		if _, ok := authorized[id]; ok || live.Mode != registry.SaveModeFollowFavorite || live.State != registry.SaveIntentActive || live.FavoriteGeneration == nil || *live.FavoriteGeneration != state.Generation {
@@ -375,5 +353,44 @@ revision=revision+1,updated_at=?,canceled_at=? WHERE id=?`, now, now, live.ID); 
 		result.Ended++
 		result.ChangedTitles = append(result.ChangedTitles, id)
 	}
+	return nil
+}
+
+func (p FavoritePlan) action(state registry.FavoriteSync, live registry.LocalSaveIntent) string {
+	switch {
+	case len(p.Seasons) == 0:
+		return "none"
+	case live.ID == 0:
+		return "create"
+	case live.FavoriteGeneration != nil && *live.FavoriteGeneration == state.Generation && !slices.Equal(p.Seasons, live.AllowedSeasons):
+		return "update"
+	default:
+		return "none"
+	}
+}
+
+func (p FavoritePlan) apply(ctx context.Context, tx *sql.Tx, state registry.FavoriteSync, live registry.LocalSaveIntent, result *FavoriteResult, now int64) error {
+	switch p.action(state, live) {
+	case "update":
+		seasons, err := json.Marshal(p.Seasons)
+		if err != nil {
+			return err
+		}
+		if _, err := tx.ExecContext(ctx, `UPDATE local_save_intent SET allowed_seasons=?,updated_at=? WHERE id=?`, string(seasons), now, live.ID); err != nil {
+			return err
+		}
+	case "create":
+		_, err := insertSaveIntent(ctx, tx, registry.LocalSaveIntent{TMDBID: p.TMDBID, MediaType: "tv", Scope: registry.SaveScopeTitle,
+			Mode: registry.SaveModeFollowFavorite, TargetQuality: state.Policy.TargetQuality, MinQuality: state.Policy.MinQuality,
+			State: registry.SaveIntentActive, Revision: 1, CreatedAt: now, UpdatedAt: now,
+			FavoriteGeneration: &state.Generation, AllowedSeasons: p.Seasons})
+		if err != nil {
+			return err
+		}
+		result.Created++
+	default:
+		return nil
+	}
+	result.ChangedTitles = append(result.ChangedTitles, p.TMDBID)
 	return nil
 }
