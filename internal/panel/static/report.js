@@ -57,7 +57,7 @@ const reasons = {
   metadata_budget: "本轮查询已达上限，剩余资料留到下轮补充。",
   episode_dates_deferred: "部分播出日期尚未更新。",
   episode_dates_write_failed: "未能将播出日期写入登记库。",
-  verification: "有分集未通过验播。",
+  verification: "本地文件尚未通过验片。",
   episode_unregistered: "分集尚未登记。",
   metadata_failed: "未能读取作品资料。",
   no_source: "没有可用来源。",
@@ -143,7 +143,8 @@ const reasons = {
   recovery_failed: "旧任务恢复失败。请先核对原服务的接单记录，避免重复提交。"
 };
 
-export function reason(code) {
+export function reason(code, stage) {
+  if (code === "verification" && stage === "maintenance") return "有分集未通过验播。";
   return Object.hasOwn(reasons, code) ? reasons[code] : "服务未确认结果，请检查配置后刷新状态。";
 }
 
@@ -369,7 +370,7 @@ function businessHealth(box, health) {
       title.push("账号 " + accounts.get(s.account));
     }
     const row = element("div", "result", element("strong", "", title.join(" · ")), healthBadge(s.state, s.stage));
-    if (s.reason && s.reason !== s.state) row.append(hint(reason(s.reason)));
+    if (s.reason && s.reason !== s.state) row.append(hint(reason(s.reason, s.stage)));
     if (s.stale && s.reason !== "probe_stale") row.append(hint(reason("probe_stale")));
     healthHistory(row, s);
     const quiet = !s.stale && ["ok", "idle", "disabled", "no_results", "in_progress"].includes(s.state);

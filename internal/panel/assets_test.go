@@ -104,7 +104,8 @@ import { matchReview, previewReport, reason, waitingForApply } from "./report.js
 
 assert.match(reason("tmdb_key_missing"), /作品识别.*TMDB/);
 assert.match(reason("episode_dates_missing"), /播出日期/);
-assert.match(reason("verification"), /验播/);
+assert.match(reason("verification", "maintenance"), /验播/);
+assert.match(reason("verification", "download"), /验片/);
 
 const saved = { revision: "new", running_revision: "new" };
 const check = snapshot => waitingForApply({ ...saved, business_health: { snapshot } }, "new");
