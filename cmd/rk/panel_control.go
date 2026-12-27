@@ -174,6 +174,9 @@ func printAgentReport(cmd *cobra.Command, asJSON bool, report panel.AgentReport)
 	line("Revision", report.Revision)
 	line("Running revision", report.RunningRevision)
 	line("Default downloader", report.DefaultDownloaderID)
+	if p := report.Preference; p != nil {
+		fmt.Fprintf(&text, "Preferred quality  %s -> %s (new jobs only)\n", strings.Join(p.Previous, ", "), p.Preferred)
+	}
 	if old := report.PreviousDownloader; old != nil {
 		fmt.Fprintf(&text, "Previous downloader  %s (%d jobs)", old.InstanceID, old.Count)
 		if len(old.JobIDs) != 0 {

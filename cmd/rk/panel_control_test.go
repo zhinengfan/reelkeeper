@@ -145,7 +145,12 @@ func TestAgentCommands(t *testing.T) {
 			if change.Draft.DefaultDownloaderID != "" {
 				previous = &panel.PreviousDownloader{InstanceID: "home", Count: 2, JobIDs: []int64{23, 42}}
 			}
+			var preference *panel.PreferenceChange
+			if change.Draft.Action == panel.ActionPreference {
+				preference = &panel.PreferenceChange{Previous: []string{"2160p"}, Preferred: change.Draft.Preferred, NewJobsOnly: true}
+			}
 			json.NewEncoder(w).Encode(panel.AgentReport{
+				Preference:         preference,
 				PreviousDownloader: previous,
 				Revision:           "v2", State: string(change.Draft.Action), JobID: change.Draft.JobID,
 				Version: change.Draft.IfVersion, DefaultDownloaderID: change.Draft.DefaultDownloaderID,
@@ -165,6 +170,7 @@ func TestAgentCommands(t *testing.T) {
 		{"agent apply --downloader office --base-revision v1 --request-id op-1", "", "office"},
 		{"agent apply --stdin --base-revision v1 --request-id op-1", `{"action":"retry","job_id":27,"if_version":3}`, "27 (version 3)"},
 		{"agent apply --action submit --tmdb 123 --season 2 --inbox-id item3 --base-revision v1 --request-id op-1", "", "submit"},
+		{"agent preview --action preference --preferred 1080p --base-revision v1 --request-id op-1", "", "2160p -> 1080p (new jobs only)"},
 		{"agent apply --action preference --preferred 1080p --base-revision v1 --request-id op-1", "", "preference"},
 		{"agent apply --action pause --job-id 27 --if-version 4 --base-revision v1 --request-id op-1", "", "pause"},
 	} {

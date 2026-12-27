@@ -353,9 +353,12 @@ func agentZeroInterval(t *testing.T, bin string) {
 	if replay := cli.change(t, nil, "apply", rev, "queue", draft); !reflect.DeepEqual(replay, job) {
 		t.Fatal("could not retrieve the original receipt after restart")
 	}
-	updated := cli.change(t, nil, "apply", rev, "preference", `{"action":"preference","preferred":"1080p"}`)
-	if updated.Revision == rev {
-		t.Fatal("changing only the rules did not change the full revision")
+	const preference = `{"action":"preference","preferred":"1080p"}`
+	preview := cli.change(t, nil, "preview", rev, "preference", preference)
+	updated := cli.change(t, nil, "apply", rev, "preference", preference)
+	want := &panel.PreferenceChange{Previous: []string{"2160p"}, Preferred: "1080p", NewJobsOnly: true}
+	if preview.Revision != rev || updated.Revision == rev || !reflect.DeepEqual(preview.Preference, want) || !reflect.DeepEqual(updated.Preference, want) {
+		t.Fatal("the preference change or revision was lost")
 	}
 	checkDisabled(updated.Revision)
 	const submit = `{"action":"submit","tmdb":51,"season":2,"episode":2}`

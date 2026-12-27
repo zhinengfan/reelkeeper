@@ -199,6 +199,20 @@ assert.match(switched, /停止原账号的跟随计划/);
 assert.match(switched, /3 条收藏.*另行确认接管/);
 assert.match(switched, /第 2 季/);
 assert.match(loginPreview("check_account"), /原账号.*保留原有跟随计划/);
+
+function savingPreview(follow_change, downloaders) {
+  const box = document.createElement("div");
+  const saving = { follow: true, preferred: "1080p", minimum: "1080p", kinds: ["bt"] };
+  const draft = downloaders ? { downloaders } : { saving };
+  previewReport(box, draft, { follow_change }, { draft: { saving } });
+  return box.textContent;
+}
+assert.match(savingPreview("preference"), /已有任务和收藏授权保持不变/);
+assert.doesNotMatch(savingPreview("preference"), /读取收藏|核实授权|核对.*挂载/);
+assert.match(savingPreview("enable"), /读取收藏/);
+assert.match(loginPreview("check_account"), /读取收藏/);
+assert.doesNotMatch(savingPreview("", [{ id: "old", drain: true }, { id: "box", revoke: true }]), /核对.*挂载|读取收藏/);
+assert.match(savingPreview("", [{ id: "box" }]), /核对.*挂载/);
 `)
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("wizard input checks: %v\n%s", err, out)

@@ -49,6 +49,17 @@ type PreviousDownloader struct {
 	JobIDs     []int64 `json:"job_ids,omitempty"`
 }
 
+type PreferenceChange struct {
+	Previous    []string `json:"previous"`
+	Preferred   string   `json:"preferred"`
+	NewJobsOnly bool     `json:"new_jobs_only"`
+}
+
+func qualityLabel(value string) bool {
+	_, ok := rules.QualityRank(value)
+	return ok && config.ValidServiceID(value)
+}
+
 // UnmatchedFavorite identifies a panel entry by its short label.
 type UnmatchedFavorite struct {
 	Ref        string `json:"ref"`
@@ -78,6 +89,7 @@ func (u UnmatchedFavorite) safe() bool {
 
 // AgentReport carries identifiers and reason codes, never setup forms or raw diagnostics.
 type AgentReport struct {
+	Preference          *PreferenceChange   `json:"preference,omitempty"`
 	Unmatched           []UnmatchedFavorite `json:"unmatched,omitempty"`
 	PreviousDownloader  *PreviousDownloader `json:"previous_downloader,omitempty"`
 	BusinessHealth      *health.Report      `json:"business_health,omitempty"`
@@ -184,6 +196,16 @@ func (r AgentReport) Safe() bool {
 			}
 		}
 	}
+	if change := r.Preference; change != nil {
+		if !change.NewJobsOnly || !qualityLabel(change.Preferred) || len(change.Previous) == 0 || len(change.Previous) > MaxPreviewItems {
+			return false
+		}
+		for _, value := range change.Previous {
+			if !qualityLabel(value) {
+				return false
+			}
+		}
+	}
 	if old := r.PreviousDownloader; old != nil {
 		if !config.ValidServiceID(old.InstanceID) || r.DefaultDownloaderID == "" || r.DefaultDownloaderID == old.InstanceID ||
 			len(old.JobIDs) != min(MaxPreviewItems, old.Count) {
@@ -281,7 +303,7 @@ func ValidAgentChange(change Change[AgentDraft], apply bool) bool {
 		}
 		want.JobID, want.IfVersion = d.JobID, d.IfVersion
 	case ActionPreference:
-		if _, ok := rules.QualityRank(d.Preferred); !ok || !config.ValidServiceID(d.Preferred) {
+		if !qualityLabel(d.Preferred) {
 			return false
 		}
 		want.Preferred = d.Preferred

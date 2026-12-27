@@ -315,3 +315,30 @@ func TestRestrictedAgentRequiresManualConsentOutsidePlan(t *testing.T) {
 		t.Fatal("unauthorized episode changed queue", err)
 	}
 }
+
+func TestAgentPreferencePreviewWithoutDownloader(t *testing.T) {
+	a := fixtureSetup(t)
+	applySetup(t, a, changeSetup(t, a, "save", setup.Draft{
+		MediaRoot: t.TempDir(),
+		Saving:    &setup.Saving{Manual: true, Intent: true, Kinds: []string{"pan"}, Preferred: "2160p", Minimum: "1080p"},
+	}))
+	ctx := context.Background()
+	change := agentChange(t, a, "prefer", panel.AgentDraft{Action: panel.ActionPreference, Preferred: "1080p"})
+	want := &panel.PreferenceChange{Previous: []string{"2160p"}, Preferred: "1080p", NewJobsOnly: true}
+	preview, err := a.AgentPreview(ctx, change)
+	if err != nil || !preview.Safe() || !reflect.DeepEqual(preview.Preference, want) || preview.Revision != change.BaseRevision {
+		t.Fatalf("missing preference change in preview: %v %v", preview.Preference, err)
+	}
+	if got := adminStatus(t, a).Draft.Saving.Preferred; got != "2160p" {
+		t.Fatalf("preview applied %q", got)
+	}
+	for range 2 {
+		applied, err := a.AgentApply(ctx, change)
+		if err != nil || !applied.Safe() || applied.Revision == change.BaseRevision || !reflect.DeepEqual(applied.Preference, want) {
+			t.Fatalf("preference receipt lost original values: %v %v", applied.Preference, err)
+		}
+	}
+	if got := adminStatus(t, a).Draft.Saving; got.Preferred != "1080p" || got.Minimum != "1080p" {
+		t.Fatal("wrong saved preference or minimum")
+	}
+}

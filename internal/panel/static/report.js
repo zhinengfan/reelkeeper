@@ -567,7 +567,9 @@ export function previewReport(box, draft, report, status) {
     box.append(hint("沿用已有来源授权，" + describe("search_permissions", permissions) + "。"));
   }
   if (draft.downloaders?.length) {
-    box.append(hint("应用时会重新核对这些下载器的连接和挂载，并保存核对结果。"));
+    if (draft.downloaders.some(row => !row.revoke && !row.drain)) {
+      box.append(hint("应用时会核对接收新任务的下载器连接和挂载，并保存核对结果。"));
+    }
     const target = status.download_overrides;
     if (target) {
       const fields = [target.save_path && "目录 " + target.save_path, target.category && "分类 " + target.category];
@@ -626,5 +628,7 @@ export function previewReport(box, draft, report, status) {
   if (report.changed_rules?.length) box.append(element("p", "note", "保存规则的优先顺序可能影响原有第 " +
     report.changed_rules.join("、") + " 条规则。请先核对。"));
   if (draft.drives?.some(row => row.official && !row.disabled)) box.append(hint("应用时会检查网盘授权和工具能力，不会发起转存。"));
-  if (draft.downloaders?.length || draft.saving?.follow) box.append(hint("应用时服务将连接相应下载器或读取收藏，核实授权。"));
+  if (["enable", "reset", "check_account", "switch_account"].includes(report.follow_change)) {
+    box.append(hint("应用时会读取收藏，核对飞牛账号和收藏清单。"));
+  }
 }

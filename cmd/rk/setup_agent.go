@@ -145,9 +145,11 @@ func (a *setupApplication) agentSetting(ctx context.Context, base *rules.Snapsho
 		return r, panel.ErrDenied
 	}
 	if d.Action == panel.ActionPreference {
-		if err = p.SetPreference(base, d.Preferred); err != nil {
+		previous, err := p.SetPreference(base, d.Preferred)
+		if err != nil {
 			return r, panel.ErrDenied
 		}
+		r.Preference = &panel.PreferenceChange{Previous: previous, Preferred: d.Preferred, NewJobsOnly: true}
 	}
 	if len(p.Updates) > 1 {
 		return r, panel.ErrDenied

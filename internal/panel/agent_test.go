@@ -207,3 +207,27 @@ func TestAgentUnmatchedFields(t *testing.T) {
 		t.Fatal("allowed an incomplete summary")
 	}
 }
+
+func TestAgentPreferenceAllowsOnlyQualityLabels(t *testing.T) {
+	change := &panel.PreferenceChange{Previous: []string{"2160p", "4k"}, Preferred: "1080p", NewJobsOnly: true}
+	report := panel.AgentReport{Preference: change}
+	if !report.Safe() {
+		t.Fatal("valid change rejected")
+	}
+	for _, label := range []string{"", "2160p\n", "private", "8K", "https://private.example"} {
+		change.Preferred = label
+		if report.Safe() {
+			t.Error("unrecognized preference accepted")
+		}
+		change.Preferred = "1080p"
+		change.Previous[1] = label
+		if report.Safe() {
+			t.Error("unrecognized prior preference accepted")
+		}
+		change.Previous[1] = "4k"
+	}
+	change.NewJobsOnly = false
+	if report.Safe() {
+		t.Error("unsafe scope accepted")
+	}
+}
