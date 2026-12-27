@@ -12,12 +12,11 @@ import (
 	"strings"
 
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
-// FilePayloadStore keeps exact magnet/.torrent bytes private. Files are 0600,
-// directories 0700, writes are exclusive and fsynced, and an existing digest is
-// accepted only after its bytes are re-read and verified.
+// FilePayloadStore accepts an existing digest only after re-reading its bytes.
 type FilePayloadStore struct{ dir string }
 
 func NewFilePayloadStore(dir string) (*FilePayloadStore, error) {
@@ -36,6 +35,7 @@ func (s *FilePayloadStore) checkDir() error {
 		if err != nil || !info.IsDir() {
 			return errors.New("download: invalid private payload directory")
 		}
+		rklog.WarnPermissions("downloads", info.Mode())
 	}
 	return nil
 }
@@ -55,9 +55,6 @@ func (s *FilePayloadStore) Put(ctx context.Context, _ string, payload []byte) (S
 		return StoredPayload{}, err
 	}
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
-		return StoredPayload{}, err
-	}
-	if err := os.Chmod(s.dir, 0o700); err != nil {
 		return StoredPayload{}, err
 	}
 	file, err := os.OpenFile(path, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
@@ -110,7 +107,7 @@ func (s *FilePayloadStore) Read(ctx context.Context, ref, expectedSHA256 string)
 	defer file.Close()
 	info, err := file.Stat()
 	if err != nil || !store.PrivatePayloadFile(info) {
-		return nil, errors.New("download: payload is not a private 0600 regular file")
+		return nil, errors.New("download: payload must be a regular file with a single link")
 	}
 	data, err := io.ReadAll(file)
 	if err != nil {

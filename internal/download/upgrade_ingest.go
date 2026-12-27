@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 )
 
@@ -57,9 +58,10 @@ func (r *Runner) checkPrivateStageDir(dir string) error {
 	if err != nil {
 		return err
 	}
-	if !info.IsDir() || info.Mode().Perm() != 0o700 {
+	if !info.IsDir() {
 		return errUpgradeChanged
 	}
+	rklog.WarnPermissions("staging", info.Mode())
 	media, err := filepath.EvalSymlinks(r.cfg.MediaRoot)
 	if err != nil {
 		return err

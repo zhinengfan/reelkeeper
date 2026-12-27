@@ -20,7 +20,7 @@ var (
 	ErrSnapshotSpace        = errors.New("insufficient disk space")
 	ErrSnapshotProtected    = errors.New("snapshot limit reached, copies under two hours old are protected. No snapshot created")
 	ErrSnapshotLock         = errors.New("cannot lock snapshot directory, retry later")
-	ErrSnapshotDirectory    = errors.New("snapshot directory must belong to the current user and have mode 0700")
+	ErrSnapshotDirectory    = errors.New("snapshot directory must belong to the current user")
 	ErrSnapshotVerification = errors.New("snapshot verification failed")
 	ErrSnapshotRegistry     = errors.New("cannot read the registry for backup")
 )

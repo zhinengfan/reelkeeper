@@ -9,6 +9,7 @@ import (
 	"strings"
 
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 )
 
 func regularIdentity(path string) (os.FileInfo, uint64, uint64, error) {
@@ -58,9 +59,14 @@ func copyToStaging(ctx context.Context, source, destination string, expectedSize
 	if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
 		return nil, 0, 0, "", err
 	}
-	if err := os.Chmod(filepath.Dir(destination), 0o700); err != nil {
+	dir, err := os.Lstat(filepath.Dir(destination))
+	if err != nil {
 		return nil, 0, 0, "", err
 	}
+	if !dir.IsDir() {
+		return nil, 0, 0, "", ErrInvalidFile
+	}
+	rklog.WarnPermissions("staging", dir.Mode())
 	file, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
 	if err == nil {
 		src, openErr := os.Open(source)

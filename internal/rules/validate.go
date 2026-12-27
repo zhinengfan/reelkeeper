@@ -4,7 +4,6 @@ import (
 	"errors"
 	"fmt"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"regexp"
 	"strings"
@@ -78,7 +77,7 @@ func ValidateDir(dir string) []Issue {
 // validateRulesFile parses and semantically checks rules.yaml.
 func validateRulesFile(path string) []Issue {
 	file := filepath.Base(path)
-	raw, err := os.ReadFile(path)
+	raw, err := config.ReadDocument(path)
 	if err != nil {
 		return []Issue{fileIssue(file, err)}
 	}
@@ -306,7 +305,7 @@ func validateDownloadExplicit(r DownloadRules) error {
 // duplicate pattern, tmdb_id 0) plus the metadata fields.
 func validateCorrectionsFile(path string) []Issue {
 	file := filepath.Base(path)
-	raw, err := os.ReadFile(path)
+	raw, err := config.ReadDocument(path)
 	if err != nil {
 		return []Issue{fileIssue(file, err)}
 	}

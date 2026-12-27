@@ -14,6 +14,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 )
 
 // A CLI failure can echo its whole argv, signed links or credentials. Keep
@@ -194,10 +196,11 @@ func (d *Official) acquire(ctx context.Context) (func(), error) {
 		return nil, ErrOfficialProfile
 	}
 	info, err := f.Stat()
-	if err != nil || info.Mode().Perm()&0077 != 0 {
+	if err != nil || !info.IsDir() {
 		f.Close()
 		return nil, ErrOfficialProfile
 	}
+	rklog.WarnPermissions("drive_profile", info.Mode())
 	if err := lockOfficialProfile(f); err != nil {
 		f.Close()
 		return nil, err

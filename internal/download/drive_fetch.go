@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/store"
@@ -65,7 +66,11 @@ func (s deliverySpec) stage(ctx context.Context, d Drive, dst string) (stagedDel
 	dir := filepath.Dir(dst)
 	tmp := filepath.Join(dir, ".handoff")
 	if info, err := os.Lstat(tmp); err == nil {
-		if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || os.Remove(tmp) != nil {
+		if !info.Mode().IsRegular() {
+			return stagedDelivery{}, errDeliveryFile
+		}
+		rklog.WarnPermissions("staging", info.Mode())
+		if os.Remove(tmp) != nil {
 			return stagedDelivery{}, errDeliveryFile
 		}
 	}

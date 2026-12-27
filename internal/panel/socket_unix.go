@@ -12,14 +12,16 @@ import (
 	"time"
 
 	"golang.org/x/sys/unix"
+
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 )
 
 type localListener struct {
 	*net.UnixListener
-	dir   *os.File
-	bound os.FileInfo
-	admin bool
-	once  sync.Once
+	dir        *os.File
+	bound      os.FileInfo
+	groupAgent bool
+	once       sync.Once
 }
 
 func (l *localListener) Accept() (net.Conn, error) {
@@ -28,7 +30,7 @@ func (l *localListener) Accept() (net.Conn, error) {
 		if err != nil {
 			return nil, err
 		}
-		if !l.admin || sameUser(conn) {
+		if l.groupAgent || sameUser(conn) {
 			return conn, nil
 		}
 		conn.Close()
@@ -64,9 +66,10 @@ func (l *localListener) Close() error {
 // unconnected socket owned by this user can be left over from a crashed process.
 func listenLocal(dataDir, name string) (net.Listener, error) {
 	parent, err := os.Stat(dataDir)
-	if err != nil || !parent.IsDir() || parent.Mode().Perm()&0022 != 0 {
-		return nil, errors.New("the control socket needs a data directory protected from other writers")
+	if err != nil || !parent.IsDir() {
+		return nil, errors.New("the control socket needs a data directory")
 	}
+	rklog.WarnPermissions("configuration", parent.Mode())
 	dir := filepath.Join(dataDir, name)
 	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
 		return nil, errors.New("cannot create the control socket directory")
@@ -77,10 +80,13 @@ func listenLocal(dataDir, name string) (net.Listener, error) {
 	}
 	lock := os.NewFile(uintptr(fd), dir)
 	var stat unix.Stat_t
-	if unix.Fstat(fd, &stat) != nil || int(stat.Uid) != os.Geteuid() ||
-		(stat.Mode&0777 != 0700 && !(name == agentDir && stat.Mode&0777 == 0750)) {
+	if unix.Fstat(fd, &stat) != nil || int(stat.Uid) != os.Geteuid() {
 		lock.Close()
-		return nil, errors.New("the control socket directory must belong to the service user and have mode 0700")
+		return nil, errors.New("the control socket directory must belong to the service user")
+	}
+	groupAgent := name == agentDir && stat.Mode&0777 == 0750
+	if !groupAgent {
+		rklog.WarnPermissions("socket_directory", os.ModeDir|os.FileMode(stat.Mode&0777))
 	}
 	if unix.Flock(fd, unix.LOCK_EX|unix.LOCK_NB) != nil {
 		lock.Close()
@@ -98,10 +104,10 @@ func listenLocal(dataDir, name string) (net.Listener, error) {
 	}
 	ln.SetUnlinkOnClose(false)
 	info, err := os.Lstat(path)
-	listener := &localListener{UnixListener: ln, dir: lock, bound: info, admin: name == controlDir}
+	listener := &localListener{UnixListener: ln, dir: lock, bound: info, groupAgent: groupAgent}
 	// An operator may pre-create only the agent directory with a dedicated group.
 	mode := os.FileMode(0600)
-	if err == nil && stat.Mode&0777 == 0750 {
+	if err == nil && groupAgent {
 		mode = 0660
 		err = os.Chown(path, -1, int(stat.Gid))
 	}

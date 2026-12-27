@@ -20,6 +20,7 @@ import (
 	"unicode"
 
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 )
 
 var (
@@ -139,7 +140,7 @@ func NewOfficial(cfg OfficialConfig) (*Official, error) {
 	if strings.ContainsRune(cfg.Executable, filepath.ListSeparator) {
 		return nil, ErrOfficialUnsupported
 	}
-	home, err := officialPrivateDir(cfg.Home)
+	home, err := officialPrivateDir(cfg.Home, "drive_profile")
 	if err != nil {
 		return nil, ErrOfficialProfile
 	}
@@ -150,11 +151,12 @@ func NewOfficial(cfg OfficialConfig) (*Official, error) {
 	return &Official{cfg: cfg, home: home, session: fmt.Sprintf("%d-%x", time.Now().Unix(), nonce)}, nil
 }
 
-func officialPrivateDir(dir string) (*libraryfile.RootGuard, error) {
+func officialPrivateDir(dir, area string) (*libraryfile.RootGuard, error) {
 	info, err := os.Lstat(dir)
-	if err != nil || !info.IsDir() || info.Mode().Perm()&0077 != 0 || filepath.Clean(dir) != dir {
+	if err != nil || !info.IsDir() || filepath.Clean(dir) != dir {
 		return nil, ErrOfficialStage
 	}
+	rklog.WarnPermissions(area, info.Mode())
 	guard, err := libraryfile.NewRootGuard(dir)
 	if err != nil {
 		return nil, ErrOfficialStage

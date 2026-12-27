@@ -156,6 +156,28 @@ func TestRootBinary(t *testing.T) {
 		}
 	}
 	t.Run("verbose", bin.checkVerbose)
+	t.Run("shared permissions", func(t *testing.T) {
+		f := newArtifactVerifyFixture(t)
+		shared := map[string]os.FileMode{filepath.Join(f.dir, "sources.yaml"): 0777, f.dbPath: 0700}
+		for path, mode := range shared {
+			if err := os.Chmod(path, mode); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, diag := bin.run(t, f.dir, 0, "status", "--json")
+		if !json.Valid([]byte(out)) || strings.Contains(out, "storage.permissions") {
+			t.Fatal("permission warning contaminated the JSON report")
+		}
+		if strings.Count(diag, "storage.permissions") != 2 || strings.Contains(diag, f.dir) ||
+			!strings.Contains(diag, `"area":"configuration"`) || !strings.Contains(diag, `"area":"registry"`) {
+			t.Fatal("expected one redacted warning per shared file type on stderr")
+		}
+		for path, mode := range shared {
+			if info, err := os.Stat(path); err != nil || info.Mode().Perm() != mode {
+				t.Fatal("status changed file permissions")
+			}
+		}
+	})
 	t.Run("partial discovery", func(t *testing.T) {
 		blocked := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) { w.WriteHeader(http.StatusForbidden) }))
 		defer blocked.Close()

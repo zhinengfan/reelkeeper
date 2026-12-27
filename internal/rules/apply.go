@@ -430,7 +430,7 @@ func publishBacked(plan *Plan, action string, body []byte, by string, existed bo
 		if err := os.Remove(target); err != nil && !errors.Is(err, fs.ErrNotExist) {
 			return nil, fmt.Errorf("rules: remove %q: %w", target, err)
 		}
-	} else if err := writeFileAtomicFor(target, body, nextDocumentMode(previousMode, existed)); err != nil {
+	} else if err := writeFileAtomicFor(target, body, previousMode, existed); err != nil {
 		return nil, fmt.Errorf("rules: write %q: %w", target, err)
 	}
 
@@ -555,7 +555,7 @@ func readBackup(dir, path string) (Backup, []byte, error) {
 // readDocument reads one document and reports whether it exists.
 func readDocument(dir, name string) ([]byte, bool, error) {
 	path := filepath.Join(dir, name)
-	body, err := os.ReadFile(path)
+	body, err := config.ReadDocument(path)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, false, nil
 	}
@@ -597,16 +597,6 @@ func appendHistory(dir string, entry historyEntry) error {
 	return nil
 }
 
-// nextDocumentMode keeps a document's own permission as the upper bound and
-// defaults a new one to owner-only. Widening an existing 0600 file to 0644 is
-// exactly the bug this replaces.
-func nextDocumentMode(existing fs.FileMode, existed bool) fs.FileMode {
-	if existed {
-		return existing.Perm()
-	}
-	return 0o600
-}
-
 // existingMode returns the mode of path, or 0 when it does not exist.
 func existingMode(path string) (fs.FileMode, error) {
 	info, err := os.Stat(path)
@@ -623,7 +613,7 @@ func existingMode(path string) (fs.FileMode, error) {
 // directory, then renames it. The single atomic-write implementation of this
 // package: AppendCorrectionFile and the apply/rollback paths all use it, so
 // permissions and durability behave the same everywhere.
-func writeFileAtomicFor(path string, body []byte, mode fs.FileMode) error {
+func writeFileAtomicFor(path string, body []byte, mode fs.FileMode, existed bool) error {
 	dir := filepath.Dir(path)
 	if err := os.MkdirAll(dir, 0o755); err != nil {
 		return err
@@ -639,9 +629,11 @@ func writeFileAtomicFor(path string, body []byte, mode fs.FileMode) error {
 		temp.Close()
 		return err
 	}
-	if err := temp.Chmod(mode); err != nil {
-		temp.Close()
-		return err
+	if existed {
+		if err := temp.Chmod(mode.Perm()); err != nil {
+			temp.Close()
+			return err
+		}
 	}
 	if err := temp.Sync(); err != nil {
 		temp.Close()

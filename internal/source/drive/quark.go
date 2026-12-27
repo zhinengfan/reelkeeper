@@ -231,7 +231,7 @@ func (d *Official) quarkFiles(ctx context.Context) (map[string]OfficialFile, err
 		return nil, ErrOfficialProfile
 	}
 	defer os.RemoveAll(dir)
-	guard, err := officialPrivateDir(dir)
+	guard, err := officialPrivateDir(dir, "drive_profile")
 	if err != nil {
 		return nil, err
 	}

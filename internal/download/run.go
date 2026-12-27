@@ -447,9 +447,10 @@ func (r *Runner) removeUnpreparedStaging(ctx context.Context, job registry.Downl
 	if err != nil {
 		return err
 	}
-	if !stageDir.IsDir() || stageDir.Mode().Perm() != 0o700 {
-		return fmt.Errorf("download: refusing to remove unprepared staging outside a private directory")
+	if !stageDir.IsDir() {
+		return fmt.Errorf("download: invalid staging directory")
 	}
+	rklog.WarnPermissions("staging", stageDir.Mode())
 	_, dev, ino, err := regularIdentity(path)
 	if os.IsNotExist(err) {
 		return nil

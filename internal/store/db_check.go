@@ -7,6 +7,8 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 )
 
 func registryFile(path string) (string, error) {
@@ -25,6 +27,7 @@ func registryFile(path string) (string, error) {
 	if !info.Mode().IsRegular() || info.Size() < 100 {
 		return "", errors.New("existing nonempty SQLite database required")
 	}
+	rklog.WarnDocumentPermissions("registry", info.Mode())
 	return path, nil
 }
 

@@ -15,6 +15,7 @@ import (
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 )
 
@@ -42,15 +43,21 @@ func maintenanceSource(dir string, sealed bool) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	if !info.IsDir() || sealed && info.Mode().Perm() != 0700 {
+	if !info.IsDir() {
 		return "", errMaintenanceCopy
 	}
+	rklog.WarnPermissions("maintenance", info.Mode())
 	db, err := os.Lstat(filepath.Join(dir, "registry.db"))
 	if err != nil {
 		return "", err
 	}
-	if !db.Mode().IsRegular() || db.Size() < 100 || sealed && db.Mode().Perm() != 0600 {
+	if !db.Mode().IsRegular() || db.Size() < 100 {
 		return "", errMaintenanceCopy
+	}
+	if sealed {
+		rklog.WarnPermissions("backup", db.Mode())
+	} else {
+		rklog.WarnDocumentPermissions("registry", db.Mode())
 	}
 	for _, suffix := range []string{"-wal", "-shm", "-journal"} {
 		info, err := os.Lstat(filepath.Join(dir, "registry.db"+suffix))
@@ -117,16 +124,18 @@ func readPrivateRecord(path string, maxBytes int64) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	if !info.IsDir() || info.Mode().Perm() != 0700 {
+	if !info.IsDir() {
 		return nil, errMaintenanceCopy
 	}
+	rklog.WarnPermissions("maintenance", info.Mode())
 	info, err = os.Lstat(path)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0600 || maxBytes > 0 && info.Size() > maxBytes {
+	if !info.Mode().IsRegular() || maxBytes > 0 && info.Size() > maxBytes {
 		return nil, errMaintenanceCopy
 	}
+	rklog.WarnPermissions("maintenance", info.Mode())
 	return os.ReadFile(path)
 }
 
@@ -222,10 +231,12 @@ func maintenanceFiles(ctx context.Context, dir, target string, sealed bool) (map
 			return err
 		}
 		payload := libraryfile.WithinRoot(filepath.Join("downloads", "private"), rel)
-		private := sealed || payload
+		if sealed && !payload && rel != "registry.db" {
+			rklog.WarnPermissions("backup", info.Mode())
+		}
 		if entry.IsDir() {
-			if private && info.Mode().Perm() != 0700 {
-				return errMaintenanceCopy
+			if payload {
+				rklog.WarnPermissions("downloads", info.Mode())
 			}
 			files[rel] = "directory"
 			if target != "" {
@@ -237,7 +248,7 @@ func maintenanceFiles(ctx context.Context, dir, target string, sealed bool) (map
 			}
 			return nil
 		}
-		if !info.Mode().IsRegular() || private && info.Mode().Perm() != 0600 || payload && !PrivatePayloadFile(info) {
+		if !info.Mode().IsRegular() || payload && !PrivatePayloadFile(info) {
 			return errMaintenanceCopy
 		}
 		// Rule backups and their proof files must remain hard links.

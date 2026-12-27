@@ -6,13 +6,14 @@ import (
 	"fmt"
 	"io"
 	"io/fs"
-	"os"
 	"path/filepath"
 	"regexp"
 	"slices"
 	"strings"
 
 	"gopkg.in/yaml.v3"
+
+	"github.com/zhinengfan/reelkeeper/internal/config"
 )
 
 // correctionsHeader is used when corrections.yaml has to be created.
@@ -43,7 +44,8 @@ func AppendCorrectionFile(path string, c Correction) error {
 // appendCorrectionFileLocked is AppendCorrectionFile's body; callers must hold
 // the config directory's lock.
 func appendCorrectionFileLocked(path string, c Correction) error {
-	raw, err := os.ReadFile(path)
+	raw, err := config.ReadDocument(path)
+	existed := err == nil
 	if errors.Is(err, fs.ErrNotExist) {
 		raw = []byte(correctionsHeader)
 	} else if err != nil {
@@ -108,8 +110,7 @@ func appendCorrectionFileLocked(path string, c Correction) error {
 	if err != nil {
 		return err
 	}
-	existed := mode != 0
-	if err := writeFileAtomicFor(path, []byte(body), nextDocumentMode(mode, existed)); err != nil {
+	if err := writeFileAtomicFor(path, []byte(body), mode, existed); err != nil {
 		return fmt.Errorf("write corrections %q: %w", path, err)
 	}
 	return nil
@@ -226,7 +227,7 @@ func hasCorrectionsKey(body string) bool {
 // LoadCorrectionsFile reads and validates one corrections document. It is the
 // read-side counterpart of AppendCorrectionFile used by `rk rules validate`.
 func LoadCorrectionsFile(path string) (*CorrectionsDoc, error) {
-	raw, err := os.ReadFile(path)
+	raw, err := config.ReadDocument(path)
 	if err != nil {
 		return nil, err
 	}

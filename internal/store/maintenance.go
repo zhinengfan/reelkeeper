@@ -18,6 +18,7 @@ import (
 
 	"github.com/zhinengfan/reelkeeper/internal/health"
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
+	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 )
 
@@ -121,6 +122,7 @@ func checkDispatchFile(ctx context.Context, path string, beforeOpen bool) error 
 		if !db.Mode().IsRegular() {
 			return ErrMaintenance
 		}
+		rklog.WarnDocumentPermissions("registry", db.Mode())
 	} else if !beforeOpen || !errors.Is(err, os.ErrNotExist) {
 		return ErrMaintenance
 	}
@@ -132,13 +134,15 @@ func checkDispatchFile(ctx context.Context, path string, beforeOpen bool) error 
 		}
 		return nil
 	}
-	if err != nil || db == nil || db.Size() == 0 || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || db == nil || db.Size() == 0 || !info.IsDir() {
 		return ErrMaintenance
 	}
+	rklog.WarnPermissions("maintenance", info.Mode())
 	checked, err := os.Lstat(filepath.Join(control, approvalName))
-	if err != nil || !checked.Mode().IsRegular() || checked.Mode().Perm() != 0600 {
+	if err != nil || !checked.Mode().IsRegular() {
 		return ErrMaintenance
 	}
+	rklog.WarnPermissions("maintenance", checked.Mode())
 	manifest, err := os.Lstat(filepath.Join(control, manifestName))
 	if err != nil || !os.SameFile(checked, manifest) {
 		return ErrMaintenance
