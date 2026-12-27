@@ -45,16 +45,32 @@ func (s DownloadSubmission) validateDelivery(a registry.DownloadAttempt) error {
 	return nil
 }
 
-func (b DeliveryBinding) insert(ctx context.Context, tx *sql.Tx, attempt, at int64) error {
-	for _, phase := range []string{registry.DeliveryTransfer, registry.DeliveryFetch} {
-		if phase == registry.DeliveryTransfer && !b.Transfer {
-			continue
+func (b DeliveryBinding) insert(ctx context.Context, tx *sql.Tx, a registry.DownloadAttempt, at int64) error {
+	if b.Transfer {
+		state := registry.SubmissionPending
+		var ref, sha string
+		// A retry gets its own fetch. Recheck the original target before
+		// fetching a file version already transferred to the same account.
+		err := tx.QueryRowContext(ctx, `SELECT d.receipt_ref,d.receipt_sha256
+ FROM download_attempt p JOIN download_delivery d ON d.attempt_id=p.id
+ WHERE p.downloader_kind=? AND p.downloader_instance_id=? AND p.category=? AND p.external_id=?
+ AND d.phase='transfer' AND d.state='confirmed'
+ ORDER BY p.id DESC LIMIT 1`, a.DownloaderKind, a.DownloaderInstanceID, a.Category, a.ExternalID).Scan(&ref, &sha)
+		if err == nil {
+			if !deliveryDigest(sha) || ref != sha+".payload" {
+				return ErrInvalidTransition
+			}
+			state = registry.SubmissionUnknown
+		} else if !errors.Is(err, sql.ErrNoRows) {
+			return err
 		}
-		if _, err := tx.ExecContext(ctx, "INSERT INTO download_delivery(attempt_id,phase,updated_at) VALUES(?,?,?)", attempt, phase, at); err != nil {
+		if _, err = tx.ExecContext(ctx, `INSERT INTO download_delivery(attempt_id,phase,state,receipt_ref,receipt_sha256,updated_at)
+ VALUES(?,'transfer',?,?,?,?)`, a.ID, state, ref, sha, at); err != nil {
 			return err
 		}
 	}
-	return nil
+	_, err := tx.ExecContext(ctx, "INSERT INTO download_delivery(attempt_id,phase,updated_at) VALUES(?,'fetch',?)", a.ID, at)
+	return err
 }
 
 func readDelivery(ctx context.Context, q queryer, attempt int64, phase string) (registry.DeliveryStep, error) {

@@ -162,7 +162,7 @@ func (r *Runner) forJob(ctx context.Context, job registry.DownloadJob) (*Runner,
 		if err != nil {
 			return nil, err
 		}
-		if len(attempts) > 0 && attempts[0].Generation == job.AttemptNo && !btNotSent(attempts[0]) {
+		if len(attempts) > 0 && attempts[0].Generation == job.AttemptNo && attempts[0].SubmissionState != registry.SubmissionFailed {
 			a := attempts[0]
 			if !slices.Contains(route.Kinds, a.Channel()) {
 				return nil, errTarget
@@ -186,11 +186,6 @@ func (r *Runner) forJob(ctx context.Context, job registry.DownloadJob) (*Runner,
 		return nil, errTarget
 	}
 	return &bound, nil
-}
-
-func btNotSent(a registry.DownloadAttempt) bool {
-	return a.DownloaderKind == rules.SourceKindBT && a.SubmissionState == registry.SubmissionFailed &&
-		a.FailureClass != nil && *a.FailureClass == "operator_not_sent"
 }
 
 func (r *Runner) availableKinds(kinds []string) []string {

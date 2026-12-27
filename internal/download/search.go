@@ -116,7 +116,7 @@ func (r *Runner) resumableAttempt(ctx context.Context, job registry.DownloadJob)
 		return false, err
 	}
 	a := attempts[0]
-	if a.Generation != job.AttemptNo || a.DownloaderKind == rules.SourceKindBT && a.SubmissionState == registry.SubmissionFailed {
+	if a.Generation != job.AttemptNo || a.SubmissionState == registry.SubmissionFailed {
 		return false, nil
 	}
 	ledger, err := r.ledgerFor(ctx, a.ID, job)

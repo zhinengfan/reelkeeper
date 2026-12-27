@@ -146,7 +146,7 @@ func requireFreeBinding(ctx context.Context, tx *sql.Tx, job registry.DownloadJo
 	err := tx.QueryRowContext(ctx, `SELECT j.id FROM download_attempt a JOIN download_job j ON j.id=a.job_id
  JOIN download_attempt_episode e ON e.attempt_id=a.id
  WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND a.external_id=?
- AND (a.downloader_kind!='bt' OR a.submission_state!='failed')
+ AND a.submission_state!='failed'
  AND (j.tmdb_id!=? OR e.season!=? OR (e.source_rel_path=? AND
  (e.episode!=? OR (j.state NOT IN ('canceled','failed','completed') AND j.attempt_no=a.generation AND e.state!='rejected'
  AND NOT EXISTS (SELECT 1 FROM library_ingest i WHERE j.id=? AND e.state IN ('verified','published')
@@ -194,7 +194,7 @@ func (s *Store) DownloadReservations(ctx context.Context, kind, instance, hash s
  FROM download_attempt a JOIN download_job j ON j.id=a.job_id AND j.attempt_no=a.generation
  JOIN download_attempt_episode e ON e.attempt_id=a.id
  WHERE e.state='planned' AND e.sha256 IS NULL AND j.state NOT IN ('completed','failed','canceled')
- AND (a.downloader_kind!='bt' OR a.submission_state!='failed')
+ AND a.submission_state!='failed'
 ), reservations AS (
  SELECT CASE WHEN kind='bt' AND kind=?1 AND instance=?2 AND max(state!='verifying')
     THEN max(0,max(total)-sum(min(COALESCE(bytes,total),last_downloaded))) ELSE 0 END AS remaining,

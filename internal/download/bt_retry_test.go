@@ -2,7 +2,6 @@ package download
 
 import (
 	"errors"
-	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -10,20 +9,6 @@ import (
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
-
-func reopenBTRegistry(t *testing.T, f *fixture) *Runner {
-	t.Helper()
-	if err := f.st.Close(); err != nil {
-		t.Fatal(err)
-	}
-	st, err := store.Open(filepath.Join(f.root, "registry.db"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { st.Close() })
-	f.st, f.cfg.Store = st, st
-	return f.runner(t)
-}
 
 func interruptBTAdd(t *testing.T, f *fixture, ids []int64) (registry.DownloadJob, registry.DownloadAttempt) {
 	t.Helper()
@@ -60,7 +45,7 @@ func TestBTNotSentRetriesAfterRestart(t *testing.T) {
 			f.policy.cfg.MaxAttempts = 1
 			ids := packJobs(t, f, 1)
 			job, old := interruptBTAdd(t, f, ids)
-			r := reopenBTRegistry(t, f)
+			r := f.reopen(t)
 			failed, _, err := r.AdvanceJob(f.ctx, job.ID)
 			if (err != nil && !errors.Is(err, ErrSelectionPending)) || failed.State != registry.JobFailed || f.adapter.submit != 0 {
 				t.Fatalf("unknown add state=%s adds=%d err=%v", failed.State, f.adapter.submit, err)
@@ -96,7 +81,7 @@ func TestBTNotSentRetriesAfterRestart(t *testing.T) {
 				f.adapter.candidates = nil
 			}
 			packStep(t, f, ids, 0)
-			r = reopenBTRegistry(t, f)
+			r = f.reopen(t)
 			if report, err := r.Recover(f.ctx); err != nil || len(report.Errors) != 0 {
 				t.Fatalf("recover: %v %v", report, err)
 			}
@@ -136,7 +121,7 @@ func TestBTNotSentReleasesCanceledPackOnlyAfterResolution(t *testing.T) {
 	if !errors.Is(err, ErrSelectionPending) || canceled.State != registry.JobCanceled {
 		t.Fatalf("cancel=%s err=%v", canceled.State, err)
 	}
-	reopenBTRegistry(t, f)
+	f.reopen(t)
 	sibling := packStep(t, f, ids, 1)
 	if sibling.State != registry.JobWaiting || sibling.NextAttemptAt == nil || a.submit != 0 {
 		t.Fatalf("sibling bypassed unknown add: state=%s adds=%d", sibling.State, a.submit)
@@ -144,7 +129,7 @@ func TestBTNotSentReleasesCanceledPackOnlyAfterResolution(t *testing.T) {
 	if err := f.st.ResolveSubmission(f.ctx, old.ID, canceled.Version, "not_sent"); err != nil {
 		t.Fatal(err)
 	}
-	reopenBTRegistry(t, f)
+	f.reopen(t)
 	replacement := packJobs(t, f, 1)
 	packStep(t, f, replacement, 0)
 	retried := packStep(t, f, replacement, 0)
@@ -152,7 +137,7 @@ func TestBTNotSentReleasesCanceledPackOnlyAfterResolution(t *testing.T) {
 		t.Fatalf("replacement=%s wait=%s adds=%d starts=%d selected=%v", retried.State, strValue(retried.WaitReason), a.submit, a.starts, a.selected(hash))
 	}
 	f.cfg.Now = func() time.Time { return time.Unix(*sibling.NextAttemptAt, 0) }
-	if report, err := reopenBTRegistry(t, f).Recover(f.ctx); err != nil || len(report.Errors) != 0 || a.submit != 1 {
+	if report, err := f.reopen(t).Recover(f.ctx); err != nil || len(report.Errors) != 0 || a.submit != 1 {
 		t.Fatalf("recovery repeated add: %v %v adds=%d", report, err, a.submit)
 	}
 }

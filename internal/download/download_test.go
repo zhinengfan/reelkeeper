@@ -318,6 +318,20 @@ func newFixture(t *testing.T) *fixture {
 
 func statePtr(state registry.State) *registry.State { return &state }
 
+func (f *fixture) reopen(t *testing.T) *Runner {
+	t.Helper()
+	if err := f.st.Close(); err != nil {
+		t.Fatal(err)
+	}
+	st, err := store.Open(filepath.Join(f.root, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { st.Close() })
+	f.st, f.cfg.Store = st, st
+	return f.runner(t)
+}
+
 func (f *fixture) runner(t *testing.T) *Runner {
 	t.Helper()
 	runner, err := New(f.cfg)

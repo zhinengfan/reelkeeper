@@ -47,7 +47,7 @@ func TestBTSwitchDefaultSkipsManagedPackAfterRestart(t *testing.T) {
 	driveRun(t, f, registry.JobCompleted)
 	f.cfg.Adapter = b
 	delete(f.cfg.Instances, a.InstanceID())
-	r := reopenBTRegistry(t, f)
+	r := f.reopen(t)
 	preview, err := r.PlanEpisodes(f.ctx, f.now, ManualRequest{TMDBID: 101, Season: 1, Episodes: []int{1}, DryRun: true})
 	if err != nil || len(preview.Candidates) != 2 {
 		t.Fatal("preview", err)
@@ -86,7 +86,7 @@ func TestBTUnknownOnOtherInstanceHoldsPackUntilResolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.cfg.Adapter = b
-	reopenBTRegistry(t, f)
+	f.reopen(t)
 	ids := packJobs(t, f, 3)
 	packStep(t, f, ids, 0)
 	job := packStep(t, f, ids, 0)
@@ -97,7 +97,7 @@ func TestBTUnknownOnOtherInstanceHoldsPackUntilResolved(t *testing.T) {
 		t.Fatal(err)
 	}
 	f.cfg.Now = func() time.Time { return time.Unix(*job.NextAttemptAt, 0) }
-	reopenBTRegistry(t, f)
+	f.reopen(t)
 	packStep(t, f, ids, 0)
 	retried := packStep(t, f, ids, 0)
 	if retried.State != registry.JobDownloading || a.submit != 0 || b.submit != 1 || !slices.Equal(b.selected(hash), []int{3}) {

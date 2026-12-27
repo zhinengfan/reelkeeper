@@ -77,7 +77,8 @@ func (r *Runner) inspectTransfer(ctx context.Context, j registry.DownloadJob, s 
 	if err != nil {
 		return err
 	}
-	if len(targets) != 1 || !s.matchesTarget(targets[0]) {
+	if len(targets) != 1 || !s.matchesTarget(targets[0]) ||
+		record.Target != (drive.OfficialTarget{}) && record.Target != targets[0] {
 		return drive.ErrOfficialEvidence
 	}
 	record.Target = targets[0]

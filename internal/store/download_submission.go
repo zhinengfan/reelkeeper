@@ -157,7 +157,7 @@ INSERT INTO download_attempt (
 	}
 
 	if submission.Delivery != nil {
-		if err = submission.Delivery.insert(ctx, tx, attempt.ID, now); err != nil {
+		if err = submission.Delivery.insert(ctx, tx, attempt, now); err != nil {
 			return err
 		}
 	} else if err = submission.bindTorrent(ctx, tx); err != nil {
