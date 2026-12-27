@@ -46,6 +46,7 @@ type episodeFetchOptions struct {
 	handoffFile string
 	handoffID   string
 	shareID     int64
+	panCursor   string
 	query       string
 	aliases     []string // BT-only: operator-asserted trusted names (--alias)
 	wait        bool
@@ -130,6 +131,7 @@ func newEpisodeFetchCmd(global *globalOptions) *cobra.Command {
 
 	cmd.Flags().StringVar(&opts.source, "source", "cms", "Source type: cms, bt or pan")
 	cmd.Flags().StringVar(&opts.handoffID, "instance", "", "Downloader or drive for --file, or an authorized drive for --share-id")
+	cmd.Flags().StringVar(&opts.panCursor, "cursor", "", "Continue a bundled share search from search.next_cursor")
 	cmd.Flags().Int64Var(&opts.shareID, "share-id", 0, "Use one saved pan search result for the specified episodes")
 	cmd.Flags().StringVar(&opts.handoffFile, "file", "", "Completed video relative to --instance, one episode only")
 	cmd.Flags().StringVar(&opts.torrentFile, "torrent", "", "Local .torrent file for this manual BT request, no indexer required")
@@ -155,6 +157,9 @@ func newEpisodeFetchCmd(global *globalOptions) *cobra.Command {
 // runEpisodeFetch executes the command and renders its result.
 func runEpisodeFetch(ctx context.Context, cmd *cobra.Command, global *globalOptions, opts *episodeFetchOptions) error {
 	opts.source = strings.ToLower(strings.TrimSpace(opts.source))
+	if opts.panCursor != "" && (opts.source != "pan" || opts.episodes != "" || opts.handoffFile != "") {
+		return invalidArgument("episode fetch: --cursor requires --source pan without --episodes or --file")
+	}
 	if opts.shareID != 0 || cmd != nil && cmd.Flags().Changed("share-id") {
 		if opts.shareID < 1 || opts.source != "pan" || opts.episodes == "" || opts.handoffFile != "" {
 			return invalidArgument("use --share-id NUMBER with --source pan and --episodes, without --file")
@@ -791,7 +796,10 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 			"withdrawn, saving links only, auto will skip publication. "+fetchWithdrawRestoreHint)
 	}
 
-	report, err := client.SearchWithStatus(ctx, title, 0)
+	if opts.panCursor != "" && site.Key != pan.BuiltinBase {
+		return result, invalidArgument("episode fetch: --cursor requires bundled search")
+	}
+	report, err := client.SearchPage(ctx, title, opts.panCursor)
 	result.Search = summarizeSearch(report, err)
 	if err != nil {
 		return result, fmt.Errorf("episode fetch: pan %s: %w", site.Key, err)
@@ -810,10 +818,14 @@ func fetchPanLinks(ctx context.Context, global *globalOptions, opts *episodeFetc
 	}
 	deduped := dedupePanResults(found)
 	if len(deduped) == 0 {
-		// Zero hits is a normal answer (nobody shared this show), unlike "hits
-		// that all failed the rules", which is a rule problem and returns the
-		// scored table below.
-		result.Warnings = append(result.Warnings, "PanSou returned no links")
+		switch {
+		case result.Search.Hints > 0:
+			result.Warnings = append(result.Warnings, "Only search hints returned. Login or a file manifest is required.")
+		case result.Search.Partial:
+			result.Warnings = append(result.Warnings, "Search incomplete. No share links in this batch.")
+		default:
+			result.Warnings = append(result.Warnings, "PanSou returned no links")
+		}
 		if opts.dryRun {
 			return result, nil
 		}
@@ -1029,7 +1041,7 @@ func printPanFetchResult(result *panFetchResult, asJSON bool) error {
 		return nil
 	}
 
-	fmt.Printf("site=%s  title=%s  types=%s  partial=%t  remaining=%d\n", result.Site, result.Title, strings.Join(result.CloudTypes, "/"), result.Search.Partial, result.Search.Remaining)
+	fmt.Printf("site=%s  title=%s  types=%s  %s\n", result.Site, result.Title, strings.Join(result.CloudTypes, "/"), result.Search.detail())
 	const textLimit = 20
 	if len(result.Links) > 0 {
 		fmt.Printf("candidates by score (x rejected):\n")

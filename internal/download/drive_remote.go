@@ -160,6 +160,8 @@ func (r *Runner) findRemote(ctx context.Context, j registry.DownloadJob, auth jo
 	}
 	if reason != "delivery_missing" && reason != "delivery_policy" {
 		page.Next.Failed = true
+	} else if page.Next.Offset > 0 && !page.Next.Failed {
+		reason = "drive_search_progress"
 	} else if page.Partial {
 		reason = "drive_search_partial"
 	}

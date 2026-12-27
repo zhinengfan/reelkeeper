@@ -60,6 +60,7 @@ const reasons = {
   unsafe_target: "已阻止访问不安全的目标地址。",
   drive_search_failed: "网盘搜索未完成。",
   drive_search_partial: "只收到部分网盘来源的结果。",
+  drive_search_progress: "网盘来源较多，将在下一轮继续搜索。",
   drive_ambiguous: "多个网盘文件可能匹配，需要核对。",
   transfer_unknown: "转存结果未确认，请先核对原任务。",
   fetch_unknown: "取件结果未确认，请先核对原任务。",
@@ -87,7 +88,7 @@ const reasons = {
   no_completed_comparison: "没有可供核对的完成文件，尚不能证明两端看到同一份文件。",
   directory_unavailable: "服务无法打开下载目录。请检查挂载。",
   path_mismatch: "下载器与服务看到的文件不一致。请核对两端的绝对路径。",
-  search_partial: "部分来源没有返回结果，其他来源仍可使用。",
+  search_partial: "本次只检查了部分来源，或有来源没有正常返回。",
   search_failed: "未能完成搜索，请检查地址、网络与授权。",
   source_approval_required: "请先核对并允许至少一个可用来源。",
   search_worker_missing: "内置搜索组件不可用，请检查安装。",
@@ -228,7 +229,7 @@ export function runtime(status) {
 }
 
 const healthStates = {
-  setup_required: "待初始化",
+  setup_required: "待初始化", in_progress: "查询中",
   ok: "正常", idle: "暂无待办", disabled: "已关闭", unknown: "待检查", stale: "已过期", degraded: "有异常",
   failed: "失败", unavailable: "不可用", missing: "暂无快照", unauthorized: "未授权", incomplete: "检查不完整",
   no_results: "无结果", timeout: "超时", missing_metadata: "缺少资料", capacity: "容量不足",
@@ -265,6 +266,9 @@ function healthHistory(row, sample) {
     ["last_complete_at", "完整检查"], ["recovered_at", "恢复"], ["oldest_waiting_at", "最早等待"]]) {
     if (sample[key]) times.push(title + " " + when(sample[key]));
   }
+  if (sample.remaining) times.push("待查来源 " + sample.remaining + " 个");
+  if (sample.login_required) times.push("需登录查看 " + sample.login_required + " 条");
+  if (sample.manifest_unavailable) times.push("磁链缺少文件清单 " + sample.manifest_unavailable + " 条");
   if (sample.consecutive_failures) times.push("连续失败 " + sample.consecutive_failures + " 次");
   if (times.length) row.append(facts(times));
   const next = [];
@@ -328,7 +332,7 @@ function businessHealth(box, health) {
     if (s.reason && s.reason !== s.state) row.append(hint(reason(s.reason)));
     if (s.stale && s.reason !== "probe_stale") row.append(hint(reason("probe_stale")));
     healthHistory(row, s);
-    const quiet = !s.stale && ["ok", "idle", "disabled", "no_results"].includes(s.state);
+    const quiet = !s.stale && ["ok", "idle", "disabled", "no_results", "in_progress"].includes(s.state);
     (quiet ? normal : attention).push(row);
   }
   if (!attention.length && !normal.length) {

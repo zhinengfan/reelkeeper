@@ -94,7 +94,7 @@ func (w AgentWhy) Sanitized() AgentWhy {
 		"add_unknown", "add_unreconciled", "add_unknown_after_error", "receipt_required", "action_open",
 		"external_conflict", "torrent_missing", "torrent_error", "torrent_changed", "invalid_torrent_file",
 		"inspect_failed", "file_selection_unavailable", "files_failed", "file_not_ready", "stall",
-		"drive_search_failed", "drive_search_partial", "drive_unavailable", "drive_evidence", "drive_authorization",
+		"drive_search_failed", "drive_search_partial", "drive_search_progress", "drive_unavailable", "drive_evidence", "drive_authorization",
 		"drive_confirmation", "drive_isolation", "drive_quota", "drive_busy", "delivery_missing", "delivery_policy",
 		"delivery_record", "handoff_unconfirmed", "handoff_invalid", "handoff_changed", "transfer_unknown",
 		"transfer_not_sent", "transfer_unconfirmed", "transfer_unresolved", "fetch_not_sent", "fetch_unknown",

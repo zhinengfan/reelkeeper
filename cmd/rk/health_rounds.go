@@ -140,10 +140,15 @@ func (h *roundHealth) cloud(id string, result pan.SearchReport, err error) {
 		reason = "drive_search_failed"
 	} else if result.Partial {
 		reason = "partial"
-	} else if len(result.Results) == 0 {
+	} else if len(result.Results) == 0 && len(result.Hints) == 0 {
 		reason = "no_results"
 	}
-	row := roundSample("pan_search", h.interval, len(result.Results), reason)
+	row := roundSample("pan_search", h.interval, len(result.Results)+len(result.Hints), reason)
+	if err == nil && result.Next.Offset > 0 && !result.Next.Failed {
+		row.State, row.Reason, row.Retryable = "in_progress", "drive_search_progress", false
+	}
+	row.Remaining = result.Remaining
+	row.SearchHints = hintCounts(result.Hints)
 	row.Source = id
 	h.observe(row)
 	for _, s := range result.Sources {
@@ -185,7 +190,13 @@ func (h *roundHealth) finish(name string, status stageStatus) {
 
 func downloadIssue(result download.RunReport) string {
 	for _, step := range result.Steps {
-		if step.To == registry.JobFailed || step.To == registry.JobWaiting && step.Reason != "waiting" && step.Reason != "downloading" {
+		if step.To == registry.JobWaiting {
+			switch step.Reason {
+			case "waiting", "downloading", "drive_search_progress":
+				continue
+			}
+		}
+		if step.To == registry.JobFailed || step.To == registry.JobWaiting {
 			if step.Reason != "" {
 				return step.Reason
 			}

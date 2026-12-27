@@ -11,20 +11,50 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
+	"github.com/zhinengfan/reelkeeper/internal/health"
 	"github.com/zhinengfan/reelkeeper/internal/source/pan"
 )
 
 type searchSummary struct {
-	Results   int                `json:"results"`
-	Hints     int                `json:"hints"`
-	Partial   bool               `json:"partial"`
-	Remaining int                `json:"remaining"`
-	Sources   []pan.SourceStatus `json:"sources,omitempty"`
-	Reason    string             `json:"reason,omitempty"`
+	health.SearchHints
+	NextCursor string             `json:"next_cursor,omitempty"`
+	Results    int                `json:"results"`
+	Hints      int                `json:"hints"`
+	Partial    bool               `json:"partial"`
+	Remaining  int                `json:"remaining"`
+	Sources    []pan.SourceStatus `json:"sources,omitempty"`
+	Reason     string             `json:"reason,omitempty"`
+}
+
+func hintCounts(hints []pan.Hint) health.SearchHints {
+	var v health.SearchHints
+	for _, hint := range hints {
+		switch hint.Reason {
+		case "login_required":
+			v.LoginRequired++
+		case "manifest_unavailable":
+			v.ManifestUnavailable++
+		}
+	}
+	return v
+}
+
+func (v searchSummary) detail() string {
+	line := fmt.Sprintf("results=%d hints=%d partial=%t remaining=%d", v.Results, v.Hints, v.Partial, v.Remaining)
+	if v.Hints > 0 {
+		line += fmt.Sprintf(" login_required=%d manifest_unavailable=%d", v.LoginRequired, v.ManifestUnavailable)
+	}
+	if v.NextCursor != "" {
+		line += " next_cursor=" + v.NextCursor
+	}
+	return line
 }
 
 func summarizeSearch(r pan.SearchReport, err error) searchSummary {
-	v := searchSummary{Results: len(r.Results), Hints: len(r.Hints), Partial: r.Partial, Remaining: r.Remaining, Sources: r.Sources}
+	v := searchSummary{
+		Results: len(r.Results), Hints: len(r.Hints), SearchHints: hintCounts(r.Hints),
+		Partial: r.Partial, Remaining: r.Remaining, Sources: r.Sources, NextCursor: r.Next.Token(),
+	}
 	switch {
 	case err == nil:
 	case errors.Is(err, pan.ErrBuiltinApproval):
@@ -56,10 +86,10 @@ func builtinSearch(doc *config.Sources, timeout time.Duration) *pan.Client {
 
 func probeSearch(ctx context.Context, doc *config.Sources, timeout time.Duration) sourceCheckEntry {
 	start := time.Now()
-	report, err := builtinSearch(doc, timeout).SearchWithStatus(ctx, defaultProbeQuery, 1)
+	report, err := builtinSearch(doc, timeout).SearchWithStatus(ctx, defaultProbeQuery, 0)
 	v := summarizeSearch(report, err)
 	return sourceCheckEntry{Site: pan.BuiltinBase, Kind: "pan-search", OK: err == nil, LatencyMS: time.Since(start).Milliseconds(),
-		Detail: fmt.Sprintf("results=%d hints=%d partial=%t remaining=%d", v.Results, v.Hints, v.Partial, v.Remaining), Error: v.Reason, Search: &v}
+		Detail: v.detail(), Error: v.Reason, Search: &v}
 }
 
 func newSourceCatalogCmd() *cobra.Command {
@@ -79,7 +109,7 @@ func newSourceCatalogCmd() *cobra.Command {
 }
 
 func newSourceSearchCmd() *cobra.Command {
-	var query string
+	var query, cursor string
 	cmd := &cobra.Command{
 		Use: "search", Short: "Query approved bundled sources and report progress without exposing share links", Args: cobra.NoArgs,
 		RunE: func(cmd *cobra.Command, _ []string) error {
@@ -91,14 +121,14 @@ func newSourceSearchCmd() *cobra.Command {
 			if strings.TrimSpace(query) == "" || len(query) > 512 {
 				return invalidArgument("source search: provide a short --query title")
 			}
-			report, err := builtinSearch(doc, pan.DefaultTimeout).SearchWithStatus(cmd.Context(), query, 50)
+			report, err := builtinSearch(doc, pan.DefaultTimeout).SearchPage(cmd.Context(), query, cursor)
 			v := summarizeSearch(report, err)
 			if global.json {
 				if err := encodeJSON(cmd.OutOrStdout(), v); err != nil {
 					return err
 				}
 			} else {
-				fmt.Fprintf(cmd.OutOrStdout(), "results=%d hints=%d partial=%t remaining=%d\n", v.Results, v.Hints, v.Partial, v.Remaining)
+				fmt.Fprintln(cmd.OutOrStdout(), v.detail())
 				for _, s := range v.Sources {
 					fmt.Fprintf(cmd.OutOrStdout(), "%s %s\n", s.ID, s.Status)
 				}
@@ -109,6 +139,7 @@ func newSourceSearchCmd() *cobra.Command {
 			return nil
 		},
 	}
+	cmd.Flags().StringVar(&cursor, "cursor", "", "Continue a bundled search from next_cursor")
 	cmd.Flags().StringVar(&query, "query", "", "Title to send to approved search sources")
 	return cmd
 }

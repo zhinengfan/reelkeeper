@@ -5,8 +5,15 @@ import (
 	"time"
 )
 
+type SearchHints struct {
+	LoginRequired       int `json:"login_required,omitempty"`
+	ManifestUnavailable int `json:"manifest_unavailable,omitempty"`
+}
+
 // Samples contain public identifiers and reason codes only, never raw errors.
 type Sample struct {
+	SearchHints
+	Remaining       int           `json:"remaining,omitempty"`
 	Stage           string        `json:"stage"`
 	Source          string        `json:"source,omitempty"`
 	Account         string        `json:"account,omitempty"`
@@ -53,7 +60,7 @@ type Report struct {
 var healthCode = regexp.MustCompile(`^[\p{L}\p{N}_.-]{1,100}$`)
 
 func (s Sample) Valid() bool {
-	if !healthCode.MatchString(s.Stage) || s.Interval < 0 {
+	if !healthCode.MatchString(s.Stage) || s.Interval < 0 || s.Remaining < 0 || s.LoginRequired < 0 || s.ManifestUnavailable < 0 {
 		return false
 	}
 	for _, code := range []string{s.Source, s.Account, s.Reason, s.NextStep} {
@@ -62,7 +69,7 @@ func (s Sample) Valid() bool {
 		}
 	}
 	switch s.State {
-	case "ok", "idle", "disabled", "unauthorized", "incomplete", "no_results",
+	case "ok", "idle", "in_progress", "disabled", "unauthorized", "incomplete", "no_results",
 		"timeout", "missing_metadata", "capacity", "verification_failed",
 		"registration_failed", "pending_review", "failed":
 		return true
@@ -105,6 +112,11 @@ func (h *Stage) ObserveSample(at int64, s Sample, defaultInterval time.Duration)
 			s.State = "incomplete"
 		}
 	}
+	if s.State == "in_progress" {
+		h.LastAttemptAt = at
+		h.Sample = s
+		return
+	}
 	success := s.State == "ok" || s.State == "idle"
 	if !success {
 		if s.Reason == "" {
@@ -134,7 +146,7 @@ func (b *Report) Summary(now time.Time) string {
 		}
 		enabled = true
 		s.Stale = s.IntervalSeconds > 0 && now.Unix()-s.LastAttemptAt > 2*s.IntervalSeconds
-		if s.Stale && (s.State == "ok" || s.State == "idle") {
+		if s.Stale && (s.State == "ok" || s.State == "idle" || s.State == "in_progress") {
 			s.State, s.Reason, s.NextStep = "stale", "probe_stale", "check_scheduler"
 		}
 		stale = stale || s.Stale
