@@ -22,6 +22,7 @@ var (
 
 // SearchReport keeps private offers out of ordinary diagnostics.
 type SearchReport struct {
+	Next      SearchCursor   `json:"-"`
 	Results   []Result       `json:"-"`
 	Hints     []Hint         `json:"-"`
 	Sources   []SourceStatus `json:"sources,omitempty"`
@@ -125,30 +126,20 @@ func (b *builtinSearch) selectSources(cfg Config, rows []panwire.Source, report 
 	if b.sources == nil {
 		b.sources = make(map[string]health)
 	}
-	approved := map[string]bool{}
-	for _, id := range cfg.ApprovedSources {
-		approved[id] = true
-	}
-	for _, id := range cfg.DisabledSources {
-		delete(approved, id)
+	ids, err := selectedSources(cfg, rows)
+	if err != nil {
+		return nil, err
 	}
 	var ready []string
 	now := time.Now()
-	for _, row := range rows {
-		if !approved[row.ID] || !row.Selectable() {
-			continue
-		}
-		delete(approved, row.ID)
-		h := b.sources[row.ID]
+	for _, id := range ids {
+		h := b.sources[id]
 		if h.RetryAfter.After(now) {
 			report.Sources = append(report.Sources, h.SourceStatus)
 			report.Remaining++
 			continue
 		}
-		ready = append(ready, row.ID)
-	}
-	if len(approved) != 0 || (len(ready) == 0 && report.Remaining == 0) {
-		return nil, ErrBuiltinApproval
+		ready = append(ready, id)
 	}
 	if len(ready) == 0 {
 		report.Partial = true

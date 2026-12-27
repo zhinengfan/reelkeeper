@@ -73,6 +73,15 @@ func protocolPeer() {
 			s.Hits[0].Type = "unexpected"
 		case "bad URL":
 			s.Hits[0].URL = "file:///untrusted"
+		case "first fails":
+			for _, source := range BuiltinSources() {
+				if source.Selectable && strings.HasPrefix(source.ID, "tg:") {
+					if source.ID == id {
+						s.Status, s.Hits = panwire.RateLimited, nil
+					}
+					break
+				}
+			}
 		case "partial":
 			if i == 0 {
 				s.Status = panwire.RateLimited
