@@ -164,25 +164,7 @@ func (a *setupApplication) prepare(base *rules.Snapshot, d setup.Draft) (*setup.
 		}
 		d.ServeURL = ""
 	}
-	var migrated *config.Services
-	if d.MigrateBT {
-		old, err := config.ParseSources(base.Files[rules.SourcesFile])
-		if err != nil || len(old.BT) == 0 {
-			return nil, setup.ErrLegacy
-		}
-		opt := a.saves.opts
-		for _, site := range old.BT {
-			if site.Key == "" {
-				return nil, setup.ErrLegacy
-			}
-		}
-		catalog, err := legacyBT(old.BT, config.Credentials{DataDir: base.Dir}, 5*time.Second, opt.downloadSavePath, opt.downloadCategory)
-		if err != nil {
-			return nil, setup.ErrLegacy
-		}
-		migrated = &catalog
-	}
-	plan, err := setup.Prepare(base, d, migrated)
+	plan, err := setup.Prepare(base, d)
 	if err != nil {
 		return nil, err
 	}

@@ -22,7 +22,7 @@ export const drivers = {
 export const groups = {
   media_root: "媒体目录", serve_url: "播放地址", metadata: "TMDB 授权", library: "飞牛影视",
   cms: "CMS 片源", downloaders: "BT 下载器", indexers: "BT 索引器", drives: "网盘",
-  default_downloader_id: "默认下载器", migrate_bt: "迁移旧版 BT", builtin_search: "内置搜索",
+  default_downloader_id: "默认下载器", builtin_search: "内置搜索",
   search_permissions: "来源授权", saving: "保存规则", schedule: "后台检查"
 };
 
@@ -569,7 +569,7 @@ export function editor(status, onChange, authorize) {
   scanSummary();
   if (status.legacy_bt) {
     $("#legacy").hidden = false;
-    $("#legacy p").textContent = "检测到 " + status.legacy_bt + " 组旧版配置。请先预览并应用迁移，再分别设置下载器与索引器。";
+    $("#legacy p").textContent = "检测到 " + status.legacy_bt + " 组旧版配置。请停服后使用 rk db preflight 核对旧任务，再按升级指南用 rk db maintenance 备份并升级副本。";
     $("#devices").hidden = $("#catalogs").hidden = true;
   }
   const lists = ["cms", "downloaders", "indexers", "drives"];
@@ -608,7 +608,6 @@ export function editor(status, onChange, authorize) {
       }
       draft[control.name] = control.value;
     }
-    if (field($("#legacy"), "migrate_bt").checked) draft.migrate_bt = true;
     for (const key of ["metadata", "library", "saving", "schedule"]) {
       const box = $("#" + key);
       const data = values(box);

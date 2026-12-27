@@ -29,7 +29,6 @@ type Draft struct {
 	Schedule            *Schedule                 `json:"schedule,omitempty"`
 	Saving              *Saving                   `json:"saving,omitempty"`
 	TestPaths           bool                      `json:"test_paths,omitempty"`
-	MigrateBT           bool                      `json:"migrate_bt,omitempty"`
 	ConfirmRoutes       bool                      `json:"confirm_routes,omitempty"`
 	Takeover            string                    `json:"takeover,omitempty"`
 }

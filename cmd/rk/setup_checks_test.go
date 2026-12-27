@@ -99,7 +99,7 @@ func TestSetupDeviceReadsCompletedFile(t *testing.T) {
 		t.Fatal(err)
 	}
 	draft := setup.Draft{Downloaders: []setup.Downloader{{Driver: "qbittorrent", URL: srv.URL, ID: "device", Username: "trial", Password: "trial-pass", SavePath: folder, Category: "series"}}, DefaultDownloaderID: "device"}
-	p, err := setup.Prepare(base, draft, nil)
+	p, err := setup.Prepare(base, draft)
 	if err != nil {
 		t.Fatal(err)
 	}

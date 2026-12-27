@@ -24,7 +24,16 @@ type Plan struct {
 	retire         map[string]string
 }
 
-func Prepare(base *rules.Snapshot, draft Draft, migrated *config.Services) (*Plan, error) {
+func Prepare(base *rules.Snapshot, draft Draft) (*Plan, error) {
+	return prepare(base, draft, nil)
+}
+
+// SplitLegacyBT is used only while upgrading a paused database copy.
+func SplitLegacyBT(base *rules.Snapshot, catalog config.Services) (*Plan, error) {
+	return prepare(base, Draft{}, &catalog)
+}
+
+func prepare(base *rules.Snapshot, draft Draft, migrated *config.Services) (*Plan, error) {
 	sources, err := parse(base.Files[rules.SourcesFile])
 	if err != nil {
 		return nil, err
@@ -35,8 +44,11 @@ func Prepare(base *rules.Snapshot, draft Draft, migrated *config.Services) (*Pla
 	if err := yaml.Unmarshal([]byte(config.ExpandEnv(string(base.Files[rules.SourcesFile]))), old); err != nil {
 		return nil, ErrInvalid
 	}
-	if len(old.BT) > 0 && (draft.MigrateBT || len(draft.Indexers)+len(draft.Downloaders) > 0 || draft.DefaultDownloaderID != "") {
-		if !draft.MigrateBT || migrated == nil || len(old.Indexers)+len(old.Downloaders) != 0 || len(migrated.Downloaders) != len(old.BT) || len(migrated.Indexers) != len(old.BT) || migrated.Validate() != nil {
+	if len(old.BT) > 0 && (len(draft.Indexers)+len(draft.Downloaders) > 0 || draft.DefaultDownloaderID != "") {
+		return nil, ErrLegacy
+	}
+	if migrated != nil {
+		if len(old.BT) == 0 || len(old.Indexers)+len(old.Downloaders) != 0 || len(migrated.Downloaders) != len(old.BT) || len(migrated.Indexers) != len(old.BT) || migrated.Validate() != nil {
 			return nil, ErrLegacy
 		}
 		sources.remove(sources.root, "bt")

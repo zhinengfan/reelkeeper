@@ -3,7 +3,7 @@ import { $, driveDestination, element, groups, drivers } from "./editor.js";
 const reasons = {
   new_service_id_required: "服务地址、类型或网盘身份已变。请添加新实例，保留旧实例以便核对。",
   deployment_managed: "部分字段由部署管理。请在部署中调整后再试。",
-  migration_review_required: "请先核对并迁移旧版 BT 配置。检查实例 ID、地址、目录和分类是否完整。",
+  migration_review_required: "请停服并按升级指南用 rk db maintenance 升级副本。先核对原下载器、目录和分类。",
   invalid_setup: "配置未通过校验。请核对目录、地址、实例 ID、时区和授权范围。",
   external_sources: "服务使用外部配置文件。请先在部署中改回受管配置，再通过向导修改。",
   review_routes: "新的保存规则会影响已有规则，请核对下面的编号。",
@@ -431,7 +431,6 @@ function describe(key, value) {
       return "已选 " + (enabled.join("、") || "无") + " · 停用 " + (disabled.join("、") || "无");
     }
     case "builtin_search": return value ? "开启" : "关闭";
-    case "migrate_bt": return "拆分为独立下载器和索引器";
     default: return value;
   }
 }

@@ -106,7 +106,7 @@ func prepareLegacyBT(base *rules.Snapshot, old *config.Sources) (*setup.Plan, er
 	if err := catalog.Validate(); err != nil {
 		return nil, errors.New("bt[] has duplicate keys, repeated downloader devices or too many entries. Check every original instance")
 	}
-	plan, err := setup.Prepare(base, setup.Draft{MigrateBT: true}, &catalog)
+	plan, err := setup.SplitLegacyBT(base, catalog)
 	if err != nil {
 		return nil, errors.New("cannot split bt[] safely. Check sources.yaml for conflicts")
 	}
