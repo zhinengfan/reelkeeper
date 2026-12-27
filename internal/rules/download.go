@@ -4,6 +4,7 @@ import (
 	"errors"
 	"fmt"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -277,6 +278,10 @@ func decodeDownloadPercent(node *yaml.Node, path string) (float64, error) {
 		return 0, fmt.Errorf("%s fraction must be within 0..1 (or write an explicit percent)", path)
 	}
 	return value, nil
+}
+
+func (r DownloadRules) AllowsAutoGrant(grant string) bool {
+	return r.Auto && (len(r.AutoGrants) == 0 || slices.Contains(r.AutoGrants, grant))
 }
 
 // Effective returns a copy with absent values replaced by the fail-closed defaults.

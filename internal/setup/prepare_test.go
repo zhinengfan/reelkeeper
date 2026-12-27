@@ -198,6 +198,25 @@ func TestFavoriteDoesNotEnableOtherGrants(t *testing.T) {
 	}
 }
 
+func TestReadSavingHonorsManagedIntent(t *testing.T) {
+	for _, tc := range []struct {
+		name, routing string
+		want          bool
+	}{
+		{"disabled", "managed_by: setup, purpose: save, grant: intent, action: stream", false},
+		{"enabled", "managed_by: setup, purpose: save, grant: intent, action: download, prefer: [bt]", true},
+		{"legacy", "action: download, prefer: [bt]", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			raw := []byte("download: {auto: true, kinds: [bt], auto_grants: [intent]}\nrouting: [{" + tc.routing + "}]\n")
+			s, err := ReadSaving(raw)
+			if err != nil || s.Intent != tc.want {
+				t.Fatalf("intent=%t, want %t: %v", s.Intent, tc.want, err)
+			}
+		})
+	}
+}
+
 func TestAutomationGrantFilter(t *testing.T) {
 	s := emptyConfig(t)
 	raw := []byte("download: {auto: true, kinds: [bt], auto_grants: [follow_favorite]}\nrouting: [{action: download, prefer: [bt]}]\n")

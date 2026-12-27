@@ -138,33 +138,39 @@ func (p *Plan) saveRules(raw []byte, v Saving) error {
 }
 
 func ReadSaving(raw []byte) (Saving, error) {
-	var set rules.RuleSet
-	if err := yaml.Unmarshal(raw, &set); err != nil {
-		return Saving{}, ErrInvalid
-	}
-	s := Saving{SkipFailedSources: set.Download.SkipFailedSources, Kinds: set.Download.Kinds, Packs: set.Download.AllowPack.Allows(true)}
-	if set.Download.Auto {
-		s.Intent = len(set.Download.AutoGrants) == 0 || slices.Contains(set.Download.AutoGrants, "intent")
-	}
 	doc, err := parse(raw)
 	if err != nil {
 		return Saving{}, err
+	}
+	var set rules.RuleSet
+	if err := doc.root.Decode(&set); err != nil {
+		return Saving{}, ErrInvalid
+	}
+	d := set.Download
+	s := Saving{
+		SkipFailedSources: d.SkipFailedSources, Kinds: d.Kinds, Packs: d.AllowPack.Allows(true),
+		Intent: d.AllowsAutoGrant("intent"),
 	}
 	list := field(doc.root, "routing")
 	if list == nil {
 		return s, nil
 	}
 	for _, row := range list.Content {
-		if value(row, "managed_by") != "setup" || value(row, "action") != rules.ActionDownload {
+		if value(row, "managed_by") != "setup" || value(row, "purpose") != "save" {
 			continue
 		}
-		switch value(row, "grant") {
+		enabled := value(row, "action") == rules.ActionDownload
+		switch grant := value(row, "grant"); grant {
 		case "manual":
-			s.Manual = true
+			s.Manual = enabled
+		case "intent":
+			s.Intent = enabled && d.AllowsAutoGrant(grant)
 		case "follow_favorite":
-			s.Follow = set.Download.Auto && (len(set.Download.AutoGrants) == 0 || slices.Contains(set.Download.AutoGrants, "follow_favorite"))
+			s.Follow = enabled && d.AllowsAutoGrant(grant)
 		}
-		s.Preferred, s.Minimum = value(row, "preferred_quality"), value(row, "min_quality")
+		if enabled {
+			s.Preferred, s.Minimum = value(row, "preferred_quality"), value(row, "min_quality")
+		}
 	}
 	return s, nil
 }
