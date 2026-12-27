@@ -53,7 +53,9 @@ rk db maintenance restore --config ./backup --to ./restored \
 
 `upgrade` 在副本上迁至 v4。配置变更记录和数据库升级事件使用同一个 `migration_id`。核对新配置里的实例和 `default_downloader_id`。在 `--json` 报告中检查 `registry.unbound_jobs`。
 
-`upgrade` 核实私有文件的 SHA-256 后，把指向原 `downloads/private/` 的绝对 `payload_ref` 改为文件名 `<摘要>.payload`，已完成任务也会转换。文件缺失、摘要不符或引用指向别处时，迁移会停止。新程序从副本的私有目录读取文件。放行后再次备份时，把 `--config` 指向升级目录，`--program-version` 换成新程序版本，并为 `--to` 选择新目录。
+新任务用文件名 `<SHA-256>.payload` 引用当前配置目录下的 `downloads/private/` 文件。即使任务还没有尝试记录，备份和验证也会核对手动种子、目录交接和网盘分享的私有输入。文件缺失、链接指向其他文件、摘要不符或引用指向别处时，检查会失败。
+
+`upgrade` 只在升级副本中转换旧路径。核实文件后，程序把指向原私有目录的 BT 尝试和手动种子的绝对引用改为文件名，保留原下载器、选集和任务历史。已完成任务也会转换。放行后再次备份时，把 `--config` 指向升级目录，`--program-version` 换成新程序版本，并为 `--to` 选择新目录。
 
 `restore` 保留原库格式和配置，退回时使用配套的原程序。两种操作都先暂停派发。中断后保留现场，从已验证的备份另选新目录重做。不要删掉 `.rk-maintenance` 或手动复制放行记录。
 
@@ -66,7 +68,7 @@ rk db check --config ./restored
 rk db maintenance verify --config ./restored --migration "$id" --json
 ```
 
-**有绝对载荷路径时，先核实挂载。** 旧版只识别绝对路径。`restore` 不改路径，`verify` 只核实副本内容。在隔离环境中把恢复副本挂到原程序使用的路径。用挂载后的路径替换下面的 `./restored`，启动原程序时也使用该路径。不要覆盖原库或借用原库的私有文件。原路径无法解析到恢复副本的 `downloads/private/` 目录时，`reconcile` 会拒绝放行。
+**退回时先核实挂载。** `restore` 不改路径，`verify` 只核实副本内容。v4 的相对引用可在新目录使用。只要还有绝对引用，包括尚未发出的手动种子，就要在隔离环境中把恢复副本挂到原配置目录的路径，否则 `reconcile` 会拒绝放行。用挂载后的路径替换下面的 `./restored`，启动原程序时也使用该路径。不要覆盖原库或借用原库的私有文件。v3 及更早的程序只识别绝对引用，遇到相对引用时保持停机。
 
 恢复数据库 v3 时，旧表没有 `route` 列，核对后 `registry.unbound_jobs` 仍显示原计数。核对只记录放行结果，不改旧库历史。有未绑定任务时，先确认以下条件。
 

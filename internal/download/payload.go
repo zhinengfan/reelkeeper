@@ -6,11 +6,13 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strings"
 
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
+	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
 // FilePayloadStore keeps exact magnet/.torrent bytes private. Files are 0600,
@@ -25,7 +27,20 @@ func NewFilePayloadStore(dir string) (*FilePayloadStore, error) {
 	return &FilePayloadStore{dir: filepath.Clean(dir)}, nil
 }
 
-func (s *FilePayloadStore) Put(ctx context.Context, key string, payload []byte) (StoredPayload, error) {
+func (s *FilePayloadStore) checkDir() error {
+	for _, dir := range []string{filepath.Dir(s.dir), s.dir} {
+		info, err := os.Lstat(dir)
+		if errors.Is(err, os.ErrNotExist) {
+			continue
+		}
+		if err != nil || !info.IsDir() {
+			return errors.New("download: invalid private payload directory")
+		}
+	}
+	return nil
+}
+
+func (s *FilePayloadStore) Put(ctx context.Context, _ string, payload []byte) (StoredPayload, error) {
 	if err := ctx.Err(); err != nil {
 		return StoredPayload{}, err
 	}
@@ -36,6 +51,9 @@ func (s *FilePayloadStore) Put(ctx context.Context, key string, payload []byte) 
 	digest := hex.EncodeToString(sum[:])
 	name := digest + ".payload"
 	path := filepath.Join(s.dir, name)
+	if err := s.checkDir(); err != nil {
+		return StoredPayload{}, err
+	}
 	if err := os.MkdirAll(s.dir, 0o700); err != nil {
 		return StoredPayload{}, err
 	}
@@ -60,80 +78,55 @@ func (s *FilePayloadStore) Put(ctx context.Context, key string, payload []byte) 
 		}
 	} else if !os.IsExist(err) {
 		return StoredPayload{}, fmt.Errorf("download: create payload: %w", err)
-	} else {
-		info, statErr := os.Lstat(path)
-		if statErr != nil || !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
-			return StoredPayload{}, errors.New("download: existing payload is not a private 0600 regular file")
-		}
 	}
-	stored, err := s.Read(ctx, path, digest)
+	stored, err := s.Read(ctx, name, digest)
 	if err != nil {
 		return StoredPayload{}, err
 	}
 	if string(stored) != string(payload) {
 		return StoredPayload{}, errors.New("download: payload digest collision or changed file")
 	}
-	_ = key // key is diagnostic only; content identity prevents duplicate files.
-	return StoredPayload{Ref: path, SHA256: digest, Bytes: int64(len(payload))}, nil
+	return StoredPayload{Ref: name, SHA256: digest, Bytes: int64(len(payload))}, nil
 }
 
 func (s *FilePayloadStore) Read(ctx context.Context, ref, expectedSHA256 string) ([]byte, error) {
 	if err := ctx.Err(); err != nil {
 		return nil, err
 	}
-	if len(expectedSHA256) == sha256.Size*2 && ref == expectedSHA256+".payload" && filepath.Base(ref) == ref {
-		ref = filepath.Join(s.dir, ref)
+	if !store.ValidPayloadRef(ref, expectedSHA256, s.dir) {
+		return nil, errors.New("download: invalid private payload reference")
 	}
-	if !filepath.IsAbs(ref) {
-		return nil, errors.New("download: payload ref must be absolute")
+	if err := s.checkDir(); err != nil {
+		return nil, err
 	}
-	clean := filepath.Clean(ref)
-	root, err := filepath.EvalSymlinks(s.dir)
-	if err != nil {
-		return nil, fmt.Errorf("download: resolve payload directory: %w", err)
-	}
-	real, err := filepath.EvalSymlinks(clean)
-	if err != nil {
-		return nil, fmt.Errorf("download: resolve payload ref: %w", err)
-	}
-	if !libraryfile.WithinRoot(root, real) {
-		return nil, errors.New("download: payload ref escapes private directory")
-	}
-	info, err := os.Lstat(clean)
+	root, err := libraryfile.NewRootGuard(s.dir)
 	if err != nil {
 		return nil, err
 	}
-	if !info.Mode().IsRegular() || info.Mode().Perm() != 0o600 {
+	file, err := root.OpenRegular(filepath.Join(s.dir, expectedSHA256+".payload"))
+	if err != nil {
+		return nil, err
+	}
+	defer file.Close()
+	info, err := file.Stat()
+	if err != nil || !store.PrivatePayloadFile(info) {
 		return nil, errors.New("download: payload is not a private 0600 regular file")
 	}
-	data, err := os.ReadFile(clean)
+	data, err := io.ReadAll(file)
 	if err != nil {
 		return nil, err
 	}
 	sum := sha256.Sum256(data)
-	if !strings.EqualFold(hex.EncodeToString(sum[:]), strings.TrimSpace(expectedSHA256)) {
+	if hex.EncodeToString(sum[:]) != expectedSHA256 {
 		return nil, errors.New("download: payload sha256 mismatch")
 	}
 	return data, nil
 }
 
 func (s *FilePayloadStore) Remove(ctx context.Context, ref string) error {
-	if err := ctx.Err(); err != nil {
+	sum := strings.TrimSuffix(filepath.Base(ref), ".payload")
+	if _, err := s.Read(ctx, ref, sum); err != nil {
 		return err
 	}
-	if !filepath.IsAbs(ref) {
-		return errors.New("download: payload ref must be absolute")
-	}
-	root, err := filepath.EvalSymlinks(s.dir)
-	if err != nil {
-		return err
-	}
-	real, err := filepath.EvalSymlinks(ref)
-	if err != nil {
-		return err
-	}
-	if !libraryfile.WithinRoot(root, real) {
-		return errors.New("download: payload ref escapes private directory")
-	}
-	return os.Remove(ref)
+	return os.Remove(filepath.Join(s.dir, sum+".payload"))
 }

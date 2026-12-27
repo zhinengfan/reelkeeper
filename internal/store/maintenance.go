@@ -346,7 +346,7 @@ func (m Maintenance) Upgrade(ctx context.Context) (MaintenanceReport, error) {
 
 func (m Maintenance) stage(ctx context.Context, operation string) (MaintenanceReport, error) {
 	var out MaintenanceReport
-	dir, manifest, err := m.verified(ctx)
+	dir, manifest, err := m.verified(ctx, false)
 	if err != nil {
 		return out, err
 	}
@@ -426,14 +426,14 @@ func (m Maintenance) matchTarget(manifest maintenanceManifest) error {
 }
 
 func (m Maintenance) Verify(ctx context.Context) (MaintenanceReport, error) {
-	_, manifest, err := m.verified(ctx)
+	_, manifest, err := m.verified(ctx, false)
 	if err != nil {
 		return MaintenanceReport{}, err
 	}
 	return manifest.MaintenanceReport, nil
 }
 
-func (m Maintenance) verified(ctx context.Context) (string, maintenanceManifest, error) {
+func (m Maintenance) verified(ctx context.Context, forDispatch bool) (string, maintenanceManifest, error) {
 	var manifest maintenanceManifest
 	dir, err := maintenanceSource(m.Dir, true)
 	if err != nil {
@@ -446,7 +446,7 @@ func (m Maintenance) verified(ctx context.Context) (string, maintenanceManifest,
 	if manifest.MigrationID == "" || manifest.MigrationID != m.MigrationID || manifest.Operation == "backup" && manifest.Digest != manifest.MigrationID {
 		return "", manifest, errors.New("migration ID does not match the backup")
 	}
-	if err := manifest.verify(ctx, dir); err != nil {
+	if err := manifest.verify(ctx, dir, forDispatch); err != nil {
 		return "", manifest, err
 	}
 	if CheckDispatch(dir) == nil {
@@ -470,7 +470,7 @@ func (manifest maintenanceManifest) digest() string {
 
 func (manifest maintenanceManifest) seal(ctx context.Context, dir string) (MaintenanceReport, error) {
 	var out MaintenanceReport
-	if err := manifest.verify(ctx, dir); err != nil {
+	if err := manifest.verify(ctx, dir, false); err != nil {
 		return out, err
 	}
 	manifest.Digest = manifest.digest()
@@ -491,7 +491,7 @@ func (manifest maintenanceManifest) seal(ctx context.Context, dir string) (Maint
 	return manifest.MaintenanceReport, nil
 }
 
-func (manifest maintenanceManifest) verify(ctx context.Context, dir string) error {
+func (manifest maintenanceManifest) verify(ctx context.Context, dir string, forDispatch bool) error {
 	files, err := maintenanceFiles(ctx, dir, "", true)
 	if err != nil {
 		return err
@@ -505,6 +505,14 @@ func (manifest maintenanceManifest) verify(ctx context.Context, dir string) erro
 	}
 	if snap.revision != manifest.ConfigRevision || !reflect.DeepEqual(snap.registry, manifest.Registry) {
 		return errMaintenanceCopy
+	}
+	if forDispatch && manifest.Operation == "restore" {
+		if snap.relative && snap.registry.Version < 4 {
+			return fmt.Errorf("%w. The original program requires absolute payload references", ErrMaintenance)
+		}
+		if snap.absolute && dir != manifest.OriginalDir {
+			return fmt.Errorf("%w. Mount the restored private downloads at the original path before reconciliation", ErrMaintenance)
+		}
 	}
 	for _, use := range credentialUses(snap.sources) {
 		if _, ok := manifest.Keys[use.ref]; !ok {
@@ -524,7 +532,7 @@ var clearReview = MaintenanceReview{"clear", "clear", "clear", "clear"}
 
 func (m Maintenance) Reconcile(ctx context.Context, review MaintenanceReview) (MaintenanceReport, error) {
 	var out MaintenanceReport
-	dir, manifest, err := m.verified(ctx)
+	dir, manifest, err := m.verified(ctx, true)
 	if err != nil {
 		return out, err
 	}
@@ -544,11 +552,6 @@ func (m Maintenance) Reconcile(ctx context.Context, review MaintenanceReview) (M
 	}
 	if r.Unbound > 0 {
 		if err := m.checkUnboundJobs(ctx, dir, manifest); err != nil {
-			return out, err
-		}
-	}
-	if manifest.Operation == "restore" && r.Attempts > 0 {
-		if err := manifest.checkRestoredPayloads(ctx, dir); err != nil {
 			return out, err
 		}
 	}

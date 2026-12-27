@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"database/sql"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"maps"
@@ -121,5 +122,156 @@ func TestMaintenanceV3RestoreRequiresAbsolutePayloads(t *testing.T) {
 	m.Dir = m.Target
 	if _, err := m.Reconcile(ctx, clearReview); !errors.Is(err, ErrMaintenance) || !errors.Is(CheckDispatch(m.Dir), ErrMaintenance) {
 		t.Fatal("released a payload the v3 reader cannot open", err)
+	}
+}
+
+func pendingPayload(t *testing.T) (Maintenance, string, string) {
+	t.Helper()
+	m := maintenanceFixture(t, 3)
+	if err := upgradeFixture(t, filepath.Join(m.Dir, "registry.db"), 3); err != nil {
+		t.Fatal(err)
+	}
+	path, sum := legacyPayload(t, m.Dir, "original")
+	return m, path, sum
+}
+
+func setPendingRoute(t *testing.T, m Maintenance, route string) {
+	t.Helper()
+	db, err := sql.Open("sqlite", filepath.Join(m.Dir, "registry.db"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	_, err = db.Exec("UPDATE download_job SET state='requested',route=? WHERE id=1", route)
+	if err = errors.Join(err, db.Close()); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func torrentRoute(ref, sum string) string {
+	raw, _ := json.Marshal(map[string]any{
+		"kinds": []string{"bt"}, "instance": "original", "category": "tv",
+		"torrent": map[string]any{"ref": ref, "sha256": sum, "bytes": len("original")},
+	})
+	return string(raw)
+}
+
+func TestMaintenancePendingPayloads(t *testing.T) {
+	for _, name := range []string{"missing", "changed", "different root", "traversal", "bad digest", "wrong size",
+		"symlink", "hardlink", "malformed", "empty input", "missing handoff", "missing share", "different attempt"} {
+		t.Run(name, func(t *testing.T) {
+			m, path, sum := pendingPayload(t)
+			route := torrentRoute(filepath.Base(path), sum)
+			var err error
+			switch name {
+			case "missing":
+				err = os.Remove(path)
+			case "changed":
+				err = os.WriteFile(path, []byte("replaced"), 0600)
+			case "different root":
+				other, _ := legacyPayload(t, t.TempDir(), "original")
+				route = torrentRoute(other, sum)
+			case "traversal":
+				route = torrentRoute("../private/"+filepath.Base(path), sum)
+			case "bad digest":
+				route = torrentRoute(path, strings.Repeat("a", 64))
+			case "wrong size":
+				route = strings.Replace(route, `"bytes":8`, `"bytes":7`, 1)
+			case "symlink":
+				if err = os.Rename(path, path+".held"); err == nil {
+					err = os.Symlink(path+".held", path)
+				}
+			case "hardlink":
+				err = os.Link(path, filepath.Join(t.TempDir(), "alias"))
+			case "malformed":
+				route = `{"torrent":`
+			case "empty input":
+				route = `{"kinds":["bt"],"torrent":{}}`
+			case "missing handoff":
+				route = strings.Replace(route, "torrent", "handoff", 1)
+				err = os.Remove(path)
+			case "missing share":
+				route = `{"kinds":["pan"],"share_ref":"` + sum + `"}`
+				err = os.Remove(path)
+			case "different attempt":
+				other, digest := legacyPayload(t, m.Dir, "different")
+				addLegacyPayloadAttempt(t, m.Dir, other, digest)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			setPendingRoute(t, m, route)
+			if _, err := m.Backup(t.Context()); err == nil {
+				t.Fatal("backup accepted an unverifiable private input")
+			}
+		})
+	}
+}
+
+func TestMaintenanceV4AbsoluteTorrent(t *testing.T) {
+	ctx := t.Context()
+	for _, withAttempt := range []bool{false, true} {
+		t.Run(fmt.Sprintf("attempt=%t", withAttempt), func(t *testing.T) {
+			src, path, sum := pendingPayload(t)
+			setPendingRoute(t, src, torrentRoute(path, sum))
+			if withAttempt {
+				addLegacyPayloadAttempt(t, src.Dir, path, sum)
+			}
+			original := registryDigests(t, filepath.Join(src.Dir, "registry.db"))
+			m := src.makeBackup(t)
+			backup := registryDigests(t, filepath.Join(m.Dir, "registry.db"))
+			if _, err := m.Restore(ctx); err != nil {
+				t.Fatal(err)
+			}
+			review := m
+			review.Dir = m.Target
+			if _, err := review.Reconcile(ctx, clearReview); !errors.Is(err, ErrMaintenance) || !errors.Is(CheckDispatch(review.Dir), ErrMaintenance) {
+				t.Fatal("released a restore still pointing at the original volume", err)
+			}
+			if !maps.Equal(original, registryDigests(t, filepath.Join(src.Dir, "registry.db"))) {
+				t.Fatal("maintenance changed the source")
+			}
+			if err := os.Rename(src.Dir, src.Dir+"-offline"); err != nil {
+				t.Fatal(err)
+			}
+			m.Target = filepath.Join(filepath.Dir(m.Dir), "upgrade")
+			if _, err := m.Upgrade(ctx); err != nil {
+				t.Fatal(err)
+			}
+			upgraded := m
+			upgraded.Dir = m.Target
+			if _, err := upgraded.Reconcile(ctx, clearReview); err != nil {
+				t.Fatal(err)
+			}
+			db, err := sql.Open("sqlite", filepath.Join(upgraded.Dir, "registry.db"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var route string
+			if err := db.QueryRow("SELECT route FROM download_job WHERE id=1").Scan(&route); err != nil || route != torrentRoute(filepath.Base(path), sum) {
+				t.Fatal("upgrade changed more than the reference or kept the old path", err)
+			}
+			if _, err := db.Exec("UPDATE download_job SET route=''"); err == nil {
+				t.Fatal("the upgraded route can be changed")
+			}
+			if err := db.Close(); err != nil {
+				t.Fatal(err)
+			}
+			upgraded.Target = filepath.Join(filepath.Dir(m.Dir), "second")
+			second := upgraded.makeBackup(t)
+			if _, err := second.Verify(ctx); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.Rename(review.Dir, src.Dir); err != nil {
+				t.Fatal(err)
+			}
+			review.Dir = src.Dir
+			if _, err := review.Reconcile(ctx, clearReview); err != nil {
+				t.Fatal(err)
+			}
+			if !maps.Equal(backup, registryDigests(t, filepath.Join(m.Dir, "registry.db"))) ||
+				!maps.Equal(backup, registryDigests(t, filepath.Join(review.Dir, "registry.db"))) {
+				t.Fatal("rewrote the backup or the restored history")
+			}
+		})
 	}
 }

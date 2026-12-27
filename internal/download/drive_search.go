@@ -22,15 +22,14 @@ func (r *Runner) privateRecord(ctx context.Context, v any) (StoredPayload, error
 		return StoredPayload{}, errDeliveryRecord
 	}
 	stored, err := r.cfg.Payloads.Put(ctx, "delivery", raw)
-	if err != nil || filepath.Base(stored.Ref) != stored.SHA256+".payload" {
+	if err != nil || !store.ValidPayloadRef(stored.Ref, stored.SHA256, "") {
 		return StoredPayload{}, errDeliveryRecord
 	}
-	stored.Ref = filepath.Base(stored.Ref)
 	return stored, nil
 }
 
 func (r *Runner) readPrivate(ctx context.Context, ref, sha string, v any) error {
-	if len(sha) != 64 || ref != sha+".payload" || filepath.Base(ref) != ref {
+	if !store.ValidPayloadRef(ref, sha, "") {
 		return errDeliveryRecord
 	}
 	raw, err := r.cfg.Payloads.Read(ctx, ref, sha)

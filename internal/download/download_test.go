@@ -876,11 +876,15 @@ func TestCandidatePolicyAndPrivatePayload(t *testing.T) {
 			t.Fatalf("attempts=%+v err=%v", attempts, err)
 		}
 		attempt := attempts[0]
-		info, err := os.Stat(*attempt.PayloadRef)
-		if err != nil || info.Mode().Perm() != 0o600 {
-			t.Fatalf("payload mode=%v err=%v", info.Mode(), err)
+		if attempt.PayloadRef == nil || attempt.PayloadSHA256 == nil || *attempt.PayloadRef != *attempt.PayloadSHA256+".payload" {
+			t.Fatal("attempt did not save a portable payload reference")
 		}
-		data, err := os.ReadFile(*attempt.PayloadRef)
+		path := filepath.Join(f.privateDir, *attempt.PayloadRef)
+		info, err := os.Stat(path)
+		if err != nil || info.Mode().Perm() != 0o600 {
+			t.Fatal("payload is not private", err)
+		}
+		data, err := os.ReadFile(path)
 		if err != nil || string(data) != string(f.payload) {
 			t.Fatal("payload bytes changed")
 		}

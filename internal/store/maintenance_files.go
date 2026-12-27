@@ -221,7 +221,8 @@ func maintenanceFiles(ctx context.Context, dir, target string, sealed bool) (map
 		if err != nil {
 			return err
 		}
-		private := sealed || libraryfile.WithinRoot(filepath.Join("downloads", "private"), rel)
+		payload := libraryfile.WithinRoot(filepath.Join("downloads", "private"), rel)
+		private := sealed || payload
 		if entry.IsDir() {
 			if private && info.Mode().Perm() != 0700 {
 				return errMaintenanceCopy
@@ -236,7 +237,7 @@ func maintenanceFiles(ctx context.Context, dir, target string, sealed bool) (map
 			}
 			return nil
 		}
-		if !info.Mode().IsRegular() || private && info.Mode().Perm() != 0600 {
+		if !info.Mode().IsRegular() || private && info.Mode().Perm() != 0600 || payload && !PrivatePayloadFile(info) {
 			return errMaintenanceCopy
 		}
 		// Rule backups and their proof files must remain hard links.

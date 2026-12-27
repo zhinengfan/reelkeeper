@@ -34,6 +34,10 @@ const legacyBindingJobs = `INSERT INTO download_job(media_type,tmdb_id,season,ep
  INSERT INTO download_attempt(job_id,generation,downloader_kind,downloader_instance_id,save_path,category,submission_state,created_at,updated_at)
  VALUES(3,1,'bt','second','/downloads','tv','submitted',3,4);`
 
+func legacyTestRoute(id string) string {
+	return fmt.Sprintf(`{"kinds":["bt"],"instance":%q}`, id)
+}
+
 func TestLegacyBindingVersionsAndConflicts(t *testing.T) {
 	ctx := context.Background()
 	for _, version := range []int{1, 2, 3} {
@@ -44,9 +48,9 @@ func TestLegacyBindingVersionsAndConflicts(t *testing.T) {
 			m.Migrate = func(ctx context.Context, dir, id string) error {
 				return m.FillLegacyBTRoutes(ctx, dir, id, func(a *registry.DownloadAttempt) (string, error) {
 					if a == nil {
-						return "first", nil
+						return legacyTestRoute("first"), nil
 					}
-					return a.DownloaderInstanceID, nil
+					return legacyTestRoute(a.DownloaderInstanceID), nil
 				})
 			}
 			report, err := m.Upgrade(ctx)
@@ -60,8 +64,8 @@ func TestLegacyBindingVersionsAndConflicts(t *testing.T) {
 			}
 			jobs, err := s.ListJobs(ctx, JobFilter{})
 			s.Close()
-			if err != nil || len(jobs) != 3 || jobs[0].Route != "" || jobs[1].Route != "first" ||
-				jobs[2].Route != "second" || jobs[2].Version != 1 || jobs[2].UpdatedAt != 3 {
+			if err != nil || len(jobs) != 3 || jobs[0].Route != "" || jobs[1].Route != legacyTestRoute("first") ||
+				jobs[2].Route != legacyTestRoute("second") || jobs[2].Version != 1 || jobs[2].UpdatedAt != 3 {
 				t.Fatal("migration changed history or selected the wrong device", err)
 			}
 			for _, dir := range []string{source.Dir, m.Dir} {
@@ -119,7 +123,7 @@ func TestLegacyBindingOnlyDuringUpgrade(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	resolve := func(*registry.DownloadAttempt) (string, error) { return "bound", nil }
+	resolve := func(*registry.DownloadAttempt) (string, error) { return legacyTestRoute("bound"), nil }
 	refuse := func(op Maintenance, dir, id string) {
 		t.Helper()
 		if err := op.FillLegacyBTRoutes(ctx, dir, id, resolve); err == nil {
@@ -174,11 +178,20 @@ func TestLegacyBindingVerifyRejectsReplacedRoute(t *testing.T) {
 	if err := upgradeFixture(t, filepath.Join(src.Dir, "registry.db"), 3); err != nil {
 		t.Fatal(err)
 	}
-	legacyBindingSQL(t, src.Dir, "UPDATE download_job SET route='original'")
+	legacyBindingSQL(t, src.Dir, "UPDATE download_job SET route='"+legacyTestRoute("original")+"'")
 	m := src.makeBackup(t)
 	m.Migrate = func(_ context.Context, dir, id string) error {
-		legacyBindingSQL(t, dir, "DROP TRIGGER download_route_immutable; UPDATE download_job SET route='replaced'")
-		return nil
+		db, err := sql.Open("sqlite", filepath.Join(dir, "registry.db"))
+		if err != nil {
+			return err
+		}
+		defer db.Close()
+		var trigger string
+		if err := db.QueryRow("SELECT sql FROM sqlite_schema WHERE name='download_route_immutable'").Scan(&trigger); err != nil {
+			return err
+		}
+		_, err = db.Exec("DROP TRIGGER download_route_immutable; UPDATE download_job SET route=?; "+trigger, legacyTestRoute("replaced"))
+		return err
 	}
 	if _, err := m.Upgrade(ctx); err == nil || !strings.Contains(err.Error(), "download_job history changed") || !errors.Is(CheckDispatch(m.Target), ErrMaintenance) {
 		t.Fatal("upgrade accepted a rewritten nonempty route")

@@ -75,18 +75,16 @@ func (backup maintenanceManifest) upgradeMaintenanceDB(ctx context.Context, back
 	}
 	s := Store{db: db, path: "registry.db"}
 	if err = s.installSchema(ctx, backup.Registry.Version); err == nil {
-		// The copied files already match the verified backup, including their SHA-256.
-		prefix := filepath.Join(backup.OriginalDir, "downloads", "private") + string(filepath.Separator)
-		_, err = db.ExecContext(ctx, `UPDATE download_attempt SET payload_ref=payload_sha256||'.payload'
- WHERE payload_ref=?||payload_sha256||'.payload'`, prefix)
+		err = s.withTx(ctx, backup.makePayloadsPortable)
 	}
 	return errors.Join(err, s.Close())
 }
 
 type maintenanceSnapshot struct {
-	registry Preflight
-	revision string
-	sources  *config.Sources
+	registry           Preflight
+	revision           string
+	sources            *config.Sources
+	absolute, relative bool
 }
 
 func (manifest maintenanceManifest) inspect(ctx context.Context, dir string) (maintenanceSnapshot, error) {
@@ -139,61 +137,14 @@ func (manifest maintenanceManifest) inspect(ctx context.Context, dir string) (ma
 			return snap, errors.New("registry authorization triggers are missing or changed")
 		}
 	}
-	if err := manifest.verifyPayloadRefs(ctx, db, r.Version); err != nil {
-		return snap, err
-	}
-	return maintenanceSnapshot{registry: r, revision: documents.Revision(), sources: sources}, nil
-}
-
-func (manifest maintenanceManifest) verifyPayloadRefs(ctx context.Context, db *sql.DB, version int) error {
-	query := `SELECT payload_ref,payload_sha256 FROM download_attempt WHERE coalesce(payload_ref,'')!='' OR coalesce(payload_sha256,'')!=''`
-	if version >= 4 {
-		query += ` UNION SELECT receipt_ref,receipt_sha256 FROM download_delivery WHERE receipt_ref!='' OR receipt_sha256!=''`
-	}
-	rows, err := db.QueryContext(ctx, query)
-	if err != nil {
-		return err
-	}
-	defer rows.Close()
-	for rows.Next() {
-		var ref, sum string
-		if err := rows.Scan(&ref, &sum); err != nil {
-			return err
-		}
-		name := sum + ".payload"
-		file := filepath.Join("downloads", "private", name)
-		legacy := manifest.Operation != "upgrade" && filepath.IsAbs(ref) && ref == filepath.Join(manifest.OriginalDir, file)
-		if !deliveryDigest(sum) || ref != name && !legacy {
-			return errors.New("invalid private payload reference")
-		}
-		if manifest.Files != nil && manifest.Files[file] != sum {
-			return errors.New("missing or changed private payload")
+	if r.Version >= 4 {
+		if _, err := routeTrigger(ctx, db); err != nil {
+			return snap, err
 		}
 	}
-	return rows.Err()
-}
-
-func (manifest maintenanceManifest) checkRestoredPayloads(ctx context.Context, dir string) error {
-	db := sql.OpenDB(readOnlyRegistry{path: filepath.Join(dir, "registry.db")})
-	defer db.Close()
-	var absolute, relative bool
-	if err := db.QueryRowContext(ctx, `SELECT
- EXISTS(SELECT 1 FROM download_attempt WHERE payload_ref!='' AND payload_ref!=payload_sha256||'.payload'),
- EXISTS(SELECT 1 FROM download_attempt WHERE payload_ref=payload_sha256||'.payload')`).Scan(&absolute, &relative); err != nil {
-		return err
-	}
-	if relative && manifest.Registry.Version < 4 {
-		return fmt.Errorf("%w. The original program requires absolute payload references", ErrMaintenance)
-	}
-	if !absolute {
-		return nil
-	}
-	original, err := filepath.EvalSymlinks(filepath.Join(manifest.OriginalDir, "downloads", "private"))
-	current, resolveErr := filepath.EvalSymlinks(filepath.Join(dir, "downloads", "private"))
-	if err != nil || resolveErr != nil || original != current {
-		return fmt.Errorf("%w. Mount the restored private downloads at the original path before reconciliation", ErrMaintenance)
-	}
-	return nil
+	snap = maintenanceSnapshot{registry: r, revision: documents.Revision(), sources: sources}
+	err = snap.verifyPayloadRefs(ctx, db, manifest, dir)
+	return snap, err
 }
 
 // Compare every original column, allowing only empty routes to be filled
@@ -232,12 +183,15 @@ func confirmUpgrade(ctx context.Context, backup, target, migrationID string, ori
 		}
 		query := fmt.Sprintf(`SELECT (SELECT count(*) FROM original.%[1]s) != (SELECT count(*) FROM main.%[1]s)
  OR EXISTS(SELECT %[3]s FROM original.%[1]s EXCEPT SELECT %[2]s FROM main.%[1]s)`, table, columns, expected)
+		var args []any
 		if originalVersion >= 4 && table == "download_job" {
-			query += ` OR EXISTS(SELECT id,route FROM original.download_job WHERE route!=''
+			query += ` OR EXISTS(SELECT id,CASE WHEN ` + legacyTorrent + ` THEN ` + portableTorrent + ` ELSE route END
+ FROM original.download_job WHERE route!=''
  EXCEPT SELECT id,route FROM main.download_job)`
+			args = append(args, manifest.payloadPrefix())
 		}
 		var changed bool
-		if err := s.db.QueryRowContext(ctx, query).Scan(&changed); err != nil {
+		if err := s.db.QueryRowContext(ctx, query, args...).Scan(&changed); err != nil {
 			return err
 		}
 		if changed {
