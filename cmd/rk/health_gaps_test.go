@@ -4,6 +4,8 @@ package main
 
 import (
 	"context"
+	"os"
+	"path/filepath"
 	"slices"
 	"testing"
 	"time"
@@ -220,5 +222,54 @@ func TestMaintenanceHealthPartialVerification(t *testing.T) {
 	if stage.State != "ok" || !stage.Complete || stage.ConsecutiveFailures != 0 || stage.RecoveredAt == 0 ||
 		stage.NextRetryAt != 0 || stage.Reason != "" || stage.LastSuccessAt == 0 || stage.LastCompleteAt == 0 {
 		t.Errorf("recovery: %+v", stage)
+	}
+}
+
+func TestMaintenanceHealthMissingMountDuringCooldown(t *testing.T) {
+	clearFNTvEnv(t)
+	t.Setenv("RK_SOURCES", "")
+	env := newFullSeasonEnv(t, "one", "two")
+	env.maintainLimit = 1
+	site := env.addSite(t, fakeCMSSite{key: "demo", vodID: 1204, title: "示例节目", episodes: 2, actor: "示例甲"})
+	seedAvailableWithEpisode(t, env, 905, site.title, site.vodID, []int{2})
+	stack := env.newStack(t, 0)
+	c := healthController(t, env.dir)
+	now := time.Now()
+	stack.maintenance.now = func() time.Time { return now }
+	detached := filepath.Join(t.TempDir(), "detached")
+	if err := os.Rename(env.mediaRoot, detached); err != nil {
+		t.Fatal(err)
+	}
+	run := func() *pipeline.MaintainReport {
+		t.Helper()
+		r := env.runRound(t, stack)
+		c.recordMaintenance(r, nil)
+		return r.Maintain
+	}
+	first := run()
+	if first.Failed != 1 || len(first.Rows) != 1 || first.Rows[0].RetryAt == nil {
+		t.Fatalf("expected one failed write with a retry: %+v", first)
+	}
+	retry := *first.Rows[0].RetryAt
+	failed := sharedHealthStage(t, c, "maintenance", "degraded")
+	if cool := run(); cool.Cooling != 1 || cool.Failed != 0 {
+		t.Fatalf("expected backoff without a new attempt: %+v", cool)
+	}
+	held := sharedHealthStage(t, c, "maintenance", "degraded")
+	if held.Complete || held.RecoveredAt != 0 || held.ConsecutiveFailures != 1 ||
+		held.LastAttemptAt != failed.LastAttemptAt || held.Reason != failed.Reason ||
+		failed.NextRetryAt != retry.Unix() || held.NextRetryAt != retry.Unix() {
+		t.Fatalf("incorrect cooldown: first=%+v next=%+v", failed, held)
+	}
+	if err := os.Rename(detached, env.mediaRoot); err != nil {
+		t.Fatal(err)
+	}
+	now = retry
+	if fixed := run(); fixed.Filled != 1 {
+		t.Fatalf("expected recovery: %+v", fixed)
+	}
+	stage := sharedHealthStage(t, c, "maintenance", "ok")
+	if !stage.Complete || stage.RecoveredAt == 0 || stage.NextRetryAt != 0 {
+		t.Fatalf("expected confirmed recovery: %+v", stage)
 	}
 }

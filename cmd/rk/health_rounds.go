@@ -245,36 +245,37 @@ func downloadIssue(result download.RunReport) string {
 }
 
 func maintenanceSample(report *pipeline.RunReport, interval time.Duration) health.Sample {
-	count := report.Materialized + report.Available
-	failed := report.Failed > 0 || len(report.Errors) > 0
 	m := report.Maintain
-	if m != nil {
-		count += m.Filled
-		failed = failed || m.Failed > 0
-		retry := m.CoolingVerificationAt
-		failedVerification := false
-		for _, row := range m.Rows {
-			if row.Reason == "verification" {
-				failedVerification = true
-				retry = earlierRetry(retry, row.RetryAt)
-			}
+	if m == nil {
+		m = &pipeline.MaintainReport{}
+	}
+	count := report.Materialized + report.Available + m.Filled
+	failed := report.Failed > 0 || len(report.Errors) > 0 || m.Failed > 0
+	reason := ""
+	retry := m.CoolingRetryAt
+	verification := false
+	for _, row := range m.Rows {
+		if row.Action == maintainActionFailed || row.Reason == "verification" {
+			retry = earlierRetry(retry, row.RetryAt)
 		}
-		if failedVerification || m.Reasons["verification"] > 0 && !failed {
-			sample := roundSample("maintenance", interval, count, "verification")
-			sample.Cooling = !failedVerification
-			if retry != nil {
-				sample.NextRetryAt = retry.Unix()
-			}
-			return sample
+		if row.Reason == "verification" {
+			verification = true
 		}
 	}
-	reason := ""
-	if failed {
+	switch {
+	case verification || m.Reasons["verification"] > 0 && !failed:
+		reason = "verification"
+	case failed || m.CoolingFailure:
 		reason = "maintenance_failed"
-	} else if m != nil && m.NoSource > 0 {
+	case m.NoSource > 0:
 		reason = "no_source"
 	}
-	return roundSample("maintenance", interval, count, reason)
+	sample := roundSample("maintenance", interval, count, reason)
+	sample.Cooling = m.CoolingFailure && !failed && !verification
+	if retry != nil {
+		sample.NextRetryAt = retry.Unix()
+	}
+	return sample
 }
 
 func (c *saveController) recordMaintenance(report *pipeline.RunReport, err error) {

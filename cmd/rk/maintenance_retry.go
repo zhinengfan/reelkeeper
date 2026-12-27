@@ -40,6 +40,7 @@ type seasonHistory struct {
 	favorite      bool
 	recovered     int
 	stage, reason string
+	failed        bool
 	failures      int
 	retryAt       *time.Time
 }
@@ -101,8 +102,9 @@ func earlierRetry(first, next *time.Time) *time.Time {
 func (h seasonHistory) recordCooling(report *pipeline.MaintainReport) {
 	report.Cooling++
 	report.Reasons[h.reason]++
-	if h.reason == "verification" {
-		report.CoolingVerificationAt = earlierRetry(report.CoolingVerificationAt, h.retryAt)
+	if h.failed || h.reason == "verification" {
+		report.CoolingFailure = true
+		report.CoolingRetryAt = earlierRetry(report.CoolingRetryAt, h.retryAt)
 	}
 }
 
@@ -127,6 +129,7 @@ func (m *maintainer) record(c maintainCandidate, row *pipeline.MaintainRow) {
 	}
 	h.last, h.favorite, h.recovered = s.round, c.favorited, s.recovered
 	h.reason, h.stage, h.missing = row.Reason, row.Stage, slices.Clone(c.missing)
+	h.failed = row.Action == maintainActionFailed
 	h.failures++
 	switch row.Reason {
 	case "permission", "disabled", "preflight", "path_conflict", "access_denied":
