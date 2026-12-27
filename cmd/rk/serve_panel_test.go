@@ -134,7 +134,7 @@ func TestServeFirstSetupAndReopen(t *testing.T) {
 	var initial setupStatus
 	request("status", nil, 200, &initial)
 	change := panel.Change[setup.Draft]{RequestID: "first-setup", BaseRevision: initial.Revision, Draft: &setup.Draft{
-		CMS:      []setup.CMS{{ID: "local", Name: "Fixture", URL: upstream.URL + "/api.php/provide/vod/"}},
+		CMS:      []setup.CMS{{ID: "local", URL: upstream.URL + "/api.php/provide/vod/"}},
 		ServeURL: "http://player.invalid:7570", MediaRoot: filepath.Join(parent, "media"),
 	}}
 	var preview, applied setupReport
@@ -194,6 +194,11 @@ func TestServeFirstSetupAndReopen(t *testing.T) {
 	request("status", nil, http.StatusUnauthorized, nil)
 	request("pair", map[string]string{"code": previous}, http.StatusUnauthorized, nil)
 	pair()
+	var reopened setupStatus
+	request("status", nil, 200, &reopened)
+	if len(reopened.Draft.CMS) != 1 || reopened.Draft.CMS[0].Name != "local" {
+		t.Fatal("expected the CMS ID to be used as the default name")
+	}
 	if err := ctrl.Close(ctx); err != nil {
 		t.Fatal(err)
 	}

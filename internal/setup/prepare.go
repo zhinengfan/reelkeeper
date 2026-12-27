@@ -112,6 +112,9 @@ func (p *Plan) edit(s *document, old *config.Sources, d Draft) error {
 				return ErrInvalid
 			}
 		}
+		if strings.TrimSpace(c.Name) == "" {
+			c.Name = c.ID
+		}
 		row := s.instance("cms", "key", c.ID)
 		s.set(row, "api", c.URL)
 		s.set(row, "name", c.Name)
