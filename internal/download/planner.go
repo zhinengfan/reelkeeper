@@ -37,6 +37,8 @@ type planScope struct {
 	tmdb            int64
 	season, episode int
 	preview         bool
+	takeover        *store.FavoritePreview
+	held            map[registry.EpisodeKey]bool
 }
 
 // PlanSelection narrows an existing grant to one registered episode or season.
@@ -95,14 +97,21 @@ func (r *Runner) plan(ctx context.Context, now time.Time, scope planScope) (Plan
 	if err != nil {
 		return report, fmt.Errorf("download: plan active jobs: %w", err)
 	}
-	active := make(map[string]registry.DownloadJob, len(activeJobs))
+	active := make(map[registry.EpisodeKey]bool, len(activeJobs))
 	for _, job := range activeJobs {
-		active[jobCoordinateKey(job)] = job
+		if job.Season != nil && job.Episode != nil {
+			active[registry.EpisodeKey{MediaType: job.MediaType, TMDBID: job.TMDBID, Season: *job.Season, Episode: *job.Episode}] = true
+		}
 	}
 
+	targets := intents
+	if scope.takeover != nil {
+		targets = proposedIntents(scope.takeover)
+		intents = append(intents, targets...)
+	}
 	checks := map[seasonKey]string{}
 	plans := map[seasonKey][]trace.Episode{}
-	for _, intent := range intents {
+	for _, intent := range targets {
 		if err := ctx.Err(); err != nil {
 			return report, err
 		}
@@ -119,10 +128,16 @@ func (r *Runner) plan(ctx context.Context, now time.Time, scope planScope) (Plan
 			continue
 		}
 		grant := AuthGrant{FollowFavorite: intent.Mode == registry.SaveModeFollowFavorite, Kind: registry.JobAuthorizationIntent, IntentID: intent.ID, IntentRevision: intent.Revision}
-		auth, err := r.route(ctx, policy, title, grant)
-		if err != nil {
-			report.Errors = append(report.Errors, err.Error())
-			continue
+		var auth jobAuthorization
+		if scope.takeover != nil {
+			auth = routeFor(policy, title, grant, true)
+			auth.proposed = &scope.takeover.Policy
+		} else {
+			auth, err = r.route(ctx, policy, title, grant)
+			if err != nil {
+				report.Errors = append(report.Errors, err.Error())
+				continue
+			}
 		}
 		if title.MediaType != "tv" {
 			report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Scope: intent.Scope, Reason: "unsupported_media_type", Detail: "BT plans require TV episodes"})
@@ -156,6 +171,8 @@ func (r *Runner) plan(ctx context.Context, now time.Time, scope planScope) (Plan
 			if !ok || selected.ID != intent.ID {
 				if !ok && grant.FollowFavorite {
 					report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Season: coord.season, Episode: coord.episode, Scope: intent.Scope, Reason: "favorite_season_not_allowed"})
+				} else if scope.takeover != nil && selected.Mode != registry.SaveModeFollowFavorite {
+					report.Skipped = append(report.Skipped, PlanSkip{TMDBID: intent.TMDBID, Season: coord.season, Episode: coord.episode, Scope: selected.Scope, Reason: "manual_decision"})
 				}
 				// A broader intent may enumerate an episode governed by a more
 				// specific intent. That specific row performs the decision once.
@@ -166,9 +183,8 @@ func (r *Runner) plan(ctx context.Context, now time.Time, scope planScope) (Plan
 				State: registry.JobRequested, Authorization: grant.Kind, IntentID: &grant.IntentID, IntentRevision: &grant.IntentRevision,
 				CreatedAt: now.Unix(), UpdatedAt: now.Unix(),
 			}
-			key := jobCoordinateKey(candidate)
-			_, exists := active[key]
-			gate, err := r.evaluateGate(ctx, auth, gateInput{coord: coord, intent: &selected, episode: &episode, now: now, active: exists})
+			key := registry.EpisodeKey{MediaType: title.MediaType, TMDBID: title.TMDBID, Season: coord.season, Episode: coord.episode}
+			gate, err := r.evaluateGate(ctx, auth, gateInput{coord: coord, intent: &selected, episode: &episode, now: now, active: active[key] || scope.held[key]})
 			if err != nil {
 				report.Errors = append(report.Errors, err.Error())
 				continue
@@ -202,29 +218,42 @@ func (r *Runner) plan(ctx context.Context, now time.Time, scope planScope) (Plan
 				skip(gate.skip, gate.detail)
 				continue
 			}
+			if scope.takeover != nil && gate.upgrade != nil {
+				skip("upgrade_only", "")
+				continue
+			}
 			missing := gate.missing
 			snapshotQuality(&candidate, gate.quality)
 			candidate.UpgradeFrom = gate.upgrade
 			capacity, err := r.cfg.Capacity.Check(ctx, r.cfg.MediaRoot, CapacityPolicy{RequiredFreeBytes: cfg.RequiredFreeBytes(0)})
 			if err != nil {
+				if scope.takeover != nil && ctx.Err() == nil {
+					skip("capacity_unknown", "")
+					continue
+				}
 				report.Errors = append(report.Errors, err.Error())
 				continue
 			}
-			// Re-read the selected intent immediately before the Registry write.
-			current, err := r.cfg.Store.GetSaveIntent(ctx, selected.ID)
-			if err != nil && !errors.Is(err, store.ErrNotFound) {
-				report.Errors = append(report.Errors, err.Error())
-				continue
-			}
-			if err != nil || current.Revision != selected.Revision || current.State != registry.SaveIntentActive || current.Mode != selected.Mode {
-				skip("intent_changed", "")
-				continue
+			if scope.takeover == nil {
+				// A takeover proposal has no stored intent until confirmation.
+				current, err := r.cfg.Store.GetSaveIntent(ctx, selected.ID)
+				if err != nil && !errors.Is(err, store.ErrNotFound) {
+					report.Errors = append(report.Errors, err.Error())
+					continue
+				}
+				if err != nil || current.Revision != selected.Revision || current.State != registry.SaveIntentActive || current.Mode != selected.Mode {
+					skip("intent_changed", "")
+					continue
+				}
 			}
 			effective := auth.decision
 			effective.DownloadKinds = gate.allowedKinds
 			candidate.Route = r.snapshot(effective)
 			if scope.preview {
 				report.Created = append(report.Created, candidate)
+				if scope.takeover != nil && !capacity.Sufficient {
+					report.Waiting = append(report.Waiting, PlanWait{TMDBID: title.TMDBID, Season: coord.season, Episode: coord.episode, Reason: "capacity"})
+				}
 				continue
 			}
 			job, err := r.cfg.Store.CreateJob(ctx, candidate)
@@ -236,7 +265,7 @@ func (r *Runner) plan(ctx context.Context, now time.Time, scope planScope) (Plan
 				report.Errors = append(report.Errors, err.Error())
 				continue
 			}
-			active[key] = job
+			active[key] = true
 			if !capacity.Sufficient {
 				next := now.Add(cfg.PollInterval)
 				job, err = r.wait(ctx, job, "capacity", fmt.Sprintf("free=%d required=%d", capacity.FreeBytes, capacity.RequiredBytes), next)

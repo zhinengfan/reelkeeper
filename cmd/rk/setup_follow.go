@@ -2,12 +2,10 @@ package main
 
 import (
 	"context"
-	"crypto/sha256"
-	"encoding/json"
 	"errors"
-	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/lifecycle"
@@ -26,6 +24,7 @@ type followView struct {
 	LastSuccess int64                `json:"last_success,omitempty"`
 	Takeover    string               `json:"takeover,omitempty"`
 	Plans       []store.FavoritePlan `json:"plans,omitempty"`
+	Estimate    *followEstimate      `json:"estimate,omitempty"`
 }
 
 func readAccount(ctx context.Context, p *setup.Plan) (registry.FavoriteSnapshot, error) {
@@ -87,11 +86,6 @@ func (a *setupApplication) withReader(read func(*store.Store) error) error {
 	return read(st)
 }
 
-func takeoverDigest(preview store.FavoritePreview) string {
-	b, _ := json.Marshal(preview)
-	return fmt.Sprintf("%x", sha256.Sum256(b))
-}
-
 func (a *setupApplication) favoriteStatus(ctx context.Context) *followView {
 	v := &followView{}
 	err := a.withReader(func(st *store.Store) error {
@@ -104,7 +98,8 @@ func (a *setupApplication) favoriteStatus(ctx context.Context) *followView {
 			return nil
 		}
 		p, err := st.PreviewFavoriteTakeover(ctx)
-		if err != nil {
+		if err != nil || state.Version() != p.Version {
+			v.Reason = store.FavoriteSyncRequired
 			return nil
 		}
 		v.Count = len(p.Members)
@@ -116,10 +111,24 @@ func (a *setupApplication) favoriteStatus(ctx context.Context) *followView {
 				v.Unmatched++
 			}
 		}
-		if v.Ignored > 0 {
-			v.Takeover = takeoverDigest(p)
-			v.Plans = append(p.Plans, p.UpdatedPlans...)
+		if v.Ignored == 0 || state.Reason != "" {
+			return nil
 		}
+		base, err := rules.ReadSnapshot(a.dir)
+		if err != nil {
+			return err
+		}
+		v.Estimate, v.Takeover, err = a.estimateTakeover(ctx, st, base, p)
+		if err != nil {
+			v.Reason = setupIssue(err)
+			return nil
+		}
+		current, err := st.FavoriteStatus(ctx)
+		if err != nil || current.Version() != p.Version || current.Reason != "" {
+			v.Takeover, v.Estimate, v.Reason = "", nil, store.FavoriteSyncRequired
+			return nil
+		}
+		v.Plans = slices.Concat(p.Plans, p.UpdatedPlans)
 		return nil
 	})
 	if err != nil {
@@ -130,7 +139,7 @@ func (a *setupApplication) favoriteStatus(ctx context.Context) *followView {
 
 func (a *setupApplication) takeover(ctx context.Context, base *rules.Snapshot, r setupReport, id string, rec *setup.Receipt) (any, error) {
 	v := a.favoriteStatus(ctx)
-	if v == nil || id != v.Takeover {
+	if v == nil || id == "" || id != v.Takeover {
 		return nil, panel.ErrConflict
 	}
 	r.Favorites = v
@@ -161,14 +170,27 @@ func (a *setupApplication) takeover(ctx context.Context, base *rules.Snapshot, r
 	}
 	defer st.Close()
 	p, err := st.PreviewFavoriteTakeover(ctx)
-	if err != nil || takeoverDigest(p) != id {
+	if err != nil {
+		return nil, panel.ErrConflict
+	}
+	stillCurrent := func() bool {
+		_, digest, err := a.estimateTakeover(ctx, st, current, p)
+		return err == nil && digest == id
+	}
+	if !stillCurrent() {
 		return nil, panel.ErrConflict
 	}
 	if err = rec.Start(); err != nil {
 		return nil, err
 	}
 	result, err := st.ConfirmFavoriteTakeover(ctx, p, func(ctx context.Context) (registry.FavoriteSnapshot, error) {
-		return readAccount(ctx, &setup.Plan{Vault: config.Credentials{DataDir: a.dir}, Sources: doc})
+		snapshot, err := readAccount(ctx, &setup.Plan{Vault: config.Credentials{DataDir: a.dir}, Sources: doc})
+		// The account read runs outside the registry transaction. Local episode
+		// dates, files and manual decisions may have changed during that call.
+		if err == nil && !stillCurrent() {
+			return registry.FavoriteSnapshot{}, store.ErrVersionConflict
+		}
+		return snapshot, err
 	})
 	r.Favorites = &followView{Count: result.Count, Reason: result.Reason}
 	if err != nil {

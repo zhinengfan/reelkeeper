@@ -27,6 +27,7 @@ type AuthGrant struct {
 
 type jobAuthorization struct {
 	grant        AuthGrant
+	proposed     *registry.FavoritePolicy
 	title        *registry.Title
 	config       rules.DownloadRules
 	decision     rules.RouteDecision
@@ -35,6 +36,14 @@ type jobAuthorization struct {
 }
 
 func (r *Runner) route(ctx context.Context, policy rules.DownloadPolicy, title *registry.Title, grant AuthGrant) (jobAuthorization, error) {
+	favorite, err := r.cfg.Store.IsFavorited(ctx, title.TMDBID)
+	if err != nil {
+		return jobAuthorization{}, err
+	}
+	return routeFor(policy, title, grant, favorite), nil
+}
+
+func routeFor(policy rules.DownloadPolicy, title *registry.Title, grant AuthGrant, favorite bool) jobAuthorization {
 	mode := rules.RouteSave
 	if grant.FollowFavorite {
 		mode = rules.RouteFavorite
@@ -42,11 +51,7 @@ func (r *Runner) route(ctx context.Context, policy rules.DownloadPolicy, title *
 	if grant.Kind == registry.JobAuthorizationManual {
 		mode = rules.RouteManual
 	}
-	favorite, err := r.cfg.Store.IsFavorited(ctx, title.TMDBID)
-	if err != nil {
-		return jobAuthorization{}, err
-	}
-	return jobAuthorization{grant: grant, title: title, config: policy.DownloadConfig().Effective(), decision: policy.RouteFor(title, favorite, mode)}, nil
+	return jobAuthorization{grant: grant, title: title, config: policy.DownloadConfig().Effective(), decision: policy.RouteFor(title, favorite, mode)}
 }
 
 type gateInput struct {
@@ -118,9 +123,15 @@ func (r *Runner) evaluateGate(ctx context.Context, auth jobAuthorization, in gat
 		return result, err
 	}
 	if planning && grant.FollowFavorite {
-		decision, err := r.cfg.Store.DecideEpisodeSave(ctx, registry.EpisodeKey{MediaType: auth.title.MediaType, TMDBID: auth.title.TMDBID, Season: coord.season, Episode: coord.episode})
-		if err != nil {
-			return result, err
+		var decision registry.SaveDecision
+		if auth.proposed != nil {
+			decision = registry.SaveDecision{Authorization: grant.Kind, Intent: *in.intent, Favorite: auth.proposed}
+		} else {
+			var err error
+			decision, err = r.cfg.Store.DecideEpisodeSave(ctx, registry.EpisodeKey{MediaType: auth.title.MediaType, TMDBID: auth.title.TMDBID, Season: coord.season, Episode: coord.episode})
+			if err != nil {
+				return result, err
+			}
 		}
 		if decision.Reason != "" {
 			return deny(decision.Reason)
