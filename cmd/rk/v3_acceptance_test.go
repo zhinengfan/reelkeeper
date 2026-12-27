@@ -266,10 +266,16 @@ func (f *v3Run) stopFollowing(t *testing.T, done map[int]registry.DownloadJob, w
 }
 
 func TestV3AcceptanceFavoriteToLibrary(t *testing.T) {
-	pack := v3Torrent("1080p", 5, 3, 2, 1)
-	single := v3Torrent("2160p", 2)
-	next := v3Torrent("2160p", 4)
-	f := newV3Run(t, true, pack, single, next)
+	v3Tools(t)
+	testFavoriteBTSwitch(t, "", "")
+}
+
+func testFavoriteBTSwitch(t *testing.T, uhd, hd string) {
+	t.Helper()
+	pack := v3TorrentWithVideo("1080p", hd, 5, 3, 2, 1)
+	single := v3TorrentWithVideo("2160p", uhd, 2)
+	next := v3TorrentWithVideo("2160p", uhd, 4)
+	f := v3Services(t, true, pack, single, next)
 	original := f.planMissingEpisodes(t)
 	f.a.loseReceipt.Store(true)
 	waiting := f.until(t, map[int]registry.JobState{2: registry.JobWaiting, 3: registry.JobWaiting})

@@ -31,6 +31,10 @@ type v3Release struct {
 }
 
 func v3Torrent(quality string, episodes ...int) v3Release {
+	return v3TorrentWithVideo(quality, "", episodes...)
+}
+
+func v3TorrentWithVideo(quality, video string, episodes ...int) v3Release {
 	title := "Harbor Lights S02 Complete " + quality
 	if len(episodes) == 1 {
 		title = fmt.Sprintf("Harbor Lights S02E%02d %s", episodes[0], quality)
@@ -43,7 +47,10 @@ func v3Torrent(quality string, episodes ...int) v3Release {
 	}
 	for i, ep := range episodes {
 		name := fmt.Sprintf("Harbor Lights S02E%02d.%s.mp4", ep, quality)
-		body := fmt.Sprintf("S02E%02d %s %s\n", ep, quality, title)
+		body := video
+		if body == "" {
+			body = fmt.Sprintf("S02E%02d %s %s\n", ep, quality, title)
+		}
 		if len(episodes) == 1 {
 			fmt.Fprintf(&info, "6:lengthi%de4:name%d:%s", len(body), len(name), name)
 		} else {
@@ -58,7 +65,11 @@ func v3Torrent(quality string, episodes ...int) v3Release {
 		fmt.Fprintf(&info, "e4:name%d:%s", len(title), title)
 	}
 	piece := sha1.Sum([]byte(strings.Join(r.contents, "")))
-	fmt.Fprintf(&info, "12:piece lengthi16384e6:pieces20:%se", piece[:])
+	length := int64(16384)
+	for length < r.size {
+		length *= 2
+	}
+	fmt.Fprintf(&info, "12:piece lengthi%de6:pieces20:%se", length, piece[:])
 	sum := sha1.Sum([]byte(info.String()))
 	r.hash = fmt.Sprintf("%x", sum)
 	r.torrent = []byte("d4:info" + info.String() + "e")

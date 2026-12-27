@@ -94,6 +94,12 @@ download:
 
 func newV3Run(t *testing.T, slow bool, releases ...v3Release) *v3Run {
 	t.Helper()
+	v3Tools(t)
+	return v3Services(t, slow, releases...)
+}
+
+func v3Services(t *testing.T, slow bool, releases ...v3Release) *v3Run {
+	t.Helper()
 	clearFNTvEnv(t)
 	setTestAuthX(t)
 	t.Setenv("FNTV_TOKEN", v3Token)
@@ -102,7 +108,6 @@ func newV3Run(t *testing.T, slow bool, releases ...v3Release) *v3Run {
 	t.Setenv("WIRING_PROWLARR_KEY", wiringProwlarrKey)
 	t.Setenv("WIRING_QB_USER", wiringQBUser)
 	t.Setenv("WIRING_QB_PASS", wiringQBPass)
-	v3Tools(t)
 	f := &v3Run{ctx: context.Background(), media: t.TempDir(), drives: map[string]string{}}
 	prev := rklog.Default()
 	rklog.SetDefault(rklog.New(&f.log, rklog.LevelInfo))

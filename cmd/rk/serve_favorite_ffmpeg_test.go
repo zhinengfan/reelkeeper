@@ -37,5 +37,7 @@ func TestFFmpegServeFavoriteFollow(t *testing.T) {
 		}
 		return body
 	}
-	testServeFavoriteFollow(t, clip("3840x2160"), clip("1920x1080"))
+	uhd, hd := clip("3840x2160"), clip("1920x1080")
+	t.Run("closed_panel", func(t *testing.T) { testServeFavoriteFollow(t, uhd, hd) })
+	t.Run("bt_switch", func(t *testing.T) { testFavoriteBTSwitch(t, string(uhd), string(hd)) })
 }
