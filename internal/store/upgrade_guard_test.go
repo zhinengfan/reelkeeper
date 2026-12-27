@@ -268,3 +268,44 @@ func TestConcurrentRegistryInitialization(t *testing.T) {
 		t.Fatalf("startup events = %d, want %d: %v", count, writers, err)
 	}
 }
+
+func TestStartupWaitsForFirstSQLiteCommit(t *testing.T) {
+	dir := t.TempDir()
+	path := filepath.Join(dir, "registry.db")
+	db, err := sql.Open("sqlite", path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.Begin()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	if _, err := tx.Exec(fmt.Sprintf("PRAGMA user_version=%d", registrySchemaVersion)); err != nil {
+		t.Fatal(err)
+	}
+	if info, err := os.Stat(path); err != nil || info.Size() != 0 {
+		t.Fatal("expected the first page to be uncommitted", err)
+	}
+	if _, err := os.Stat(path + "-journal"); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Millisecond)
+	defer cancel()
+	if err := CheckConfigWrite(ctx, dir); !errors.Is(err, context.DeadlineExceeded) {
+		t.Fatal("a pending first commit should respect the caller's deadline", err)
+	}
+	commit := make(chan error, 1)
+	go func() {
+		time.Sleep(20 * time.Millisecond)
+		commit <- tx.Commit()
+	}()
+	err = CheckConfigWrite(context.Background(), dir)
+	if commitErr := <-commit; commitErr != nil {
+		t.Fatal(commitErr)
+	}
+	if err != nil {
+		t.Fatal("first commit misidentified as a lost database", err)
+	}
+}

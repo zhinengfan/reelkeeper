@@ -75,15 +75,19 @@ type maintenanceManifest struct {
 // created before the database. Only an explicit review links the sealed
 // manifest to the approval name, so interruption never implies approval.
 func CheckDispatch(dataDir string) error {
+	return checkDispatch(context.Background(), dataDir)
+}
+
+func checkDispatch(ctx context.Context, dataDir string) error {
 	if strings.TrimSpace(dataDir) == "" {
 		return ErrMaintenance
 	}
-	return checkDispatchFile(filepath.Join(dataDir, "registry.db"), true)
+	return checkDispatchFile(ctx, filepath.Join(dataDir, "registry.db"), true)
 }
 
 // CheckConfigWrite covers commands that can update files without opening a writer.
 func CheckConfigWrite(ctx context.Context, dir string) error {
-	if err := CheckDispatch(dir); err != nil {
+	if err := checkDispatch(ctx, dir); err != nil {
 		return err
 	}
 	return checkVersionBeforeWrite(ctx, filepath.Join(dir, "registry.db"))
@@ -92,7 +96,7 @@ func CheckConfigWrite(ctx context.Context, dir string) error {
 // CheckStartup blocks known version mismatches. Individual commands still
 // diagnose missing columns and unreadable files, and playback can degrade.
 func CheckStartup(ctx context.Context, dir string) error {
-	if err := CheckDispatch(dir); err != nil {
+	if err := checkDispatch(ctx, dir); err != nil {
 		return err
 	}
 	if err := checkVersionBeforeWrite(ctx, filepath.Join(dir, "registry.db")); errors.Is(err, errWrongVersion) {
@@ -101,7 +105,7 @@ func CheckStartup(ctx context.Context, dir string) error {
 	return nil
 }
 
-func checkDispatchFile(path string, beforeOpen bool) error {
+func checkDispatchFile(ctx context.Context, path string, beforeOpen bool) error {
 	// A symlink to the database alone would leave its barrier behind.
 	db, err := os.Lstat(path)
 	if err == nil {
@@ -115,7 +119,7 @@ func checkDispatchFile(path string, beforeOpen bool) error {
 	info, err := os.Lstat(control)
 	if errors.Is(err, os.ErrNotExist) {
 		if db == nil || db.Size() == 0 {
-			return checkNewRegistry(path)
+			return checkNewRegistry(ctx, path)
 		}
 		return nil
 	}
@@ -133,7 +137,7 @@ func checkDispatchFile(path string, beforeOpen bool) error {
 	return nil
 }
 
-func checkNewRegistry(path string) error {
+func checkNewRegistry(ctx context.Context, path string) error {
 	evidence := []string{path + "-wal", path + "-shm", path + "-journal"}
 	if filepath.Base(path) == "registry.db" {
 		dir := filepath.Dir(path)
@@ -149,13 +153,40 @@ func checkNewRegistry(path string) error {
 				continue
 			}
 		}
-		// Another process may just have created the database and its WAL.
-		if db, err := os.Lstat(path); err == nil && db.Mode().IsRegular() && db.Size() > 0 {
+		db, statErr := os.Lstat(path)
+		if statErr != nil || !db.Mode().IsRegular() {
+			return ErrRegistryLost
+		}
+		if db.Size() > 0 {
 			return nil
 		}
-		return ErrRegistryLost
+		if name != path+"-journal" || err != nil || !info.Mode().IsRegular() {
+			return ErrRegistryLost
+		}
+		return waitForFirstPage(ctx, path, db)
 	}
 	return nil
+}
+
+// SQLite can create a rollback journal before committing the first page.
+// A vanished journal alone never justifies recreating a missing database.
+func waitForFirstPage(ctx context.Context, path string, empty os.FileInfo) error {
+	deadline := time.Now().Add(500 * time.Millisecond)
+	for time.Now().Before(deadline) {
+		select {
+		case <-ctx.Done():
+			return ctx.Err()
+		case <-time.After(10 * time.Millisecond):
+		}
+		db, err := os.Lstat(path)
+		if err != nil || !os.SameFile(empty, db) {
+			return ErrRegistryLost
+		}
+		if db.Size() > 0 {
+			return nil
+		}
+	}
+	return ErrRegistryLost
 }
 
 func (s *Store) CheckDispatch() error {
@@ -179,7 +210,7 @@ func checkWritableRegistry(ctx context.Context, path string, beforeOpen bool) er
 			return ErrMaintenance
 		}
 	}
-	if err := checkDispatchFile(path, beforeOpen); err != nil || !beforeOpen {
+	if err := checkDispatchFile(ctx, path, beforeOpen); err != nil || !beforeOpen {
 		return err
 	}
 	return checkVersionBeforeWrite(ctx, path)
