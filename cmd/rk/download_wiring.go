@@ -183,10 +183,10 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 	return runner, result, nil
 }
 
-func legacyBTPair(site config.BTSource) (config.Indexer, config.Downloader) {
+func legacyBTPair(n int, site config.BTSource) (config.Indexer, config.Downloader, error) {
 	id := strings.TrimSpace(site.Key)
 	if id == "" {
-		id = "bt"
+		return config.Indexer{}, config.Downloader{}, fmt.Errorf("bt[%d] has no key. Verify the original instance before using it", n)
 	}
 	i := config.Indexer{ID: id, Driver: "prowlarr", URL: site.URL, APIKeyEnv: site.APIKeyEnv}
 	if i.APIKeyEnv == "" {
@@ -201,15 +201,18 @@ func legacyBTPair(site config.BTSource) (config.Indexer, config.Downloader) {
 	if d.PasswordEnv == "" {
 		d.PasswordEnv = defaultQBPassEnv
 	}
-	return i, d
+	return i, d, nil
 }
 
 func legacyBT(sites []config.BTSource, vault config.Credentials, timeout time.Duration, savePath, category string) (config.Services, error) {
 	var catalog config.Services
 	var reasons []string
 	seen := map[string]bool{}
-	for _, site := range sites {
-		i, d := legacyBTPair(site)
+	for n, site := range sites {
+		i, d, err := legacyBTPair(n, site)
+		if err != nil {
+			return catalog, err
+		}
 		if seen[d.ID] {
 			return catalog, fmt.Errorf("bt[] repeats downloader id %q; reconcile the old instances first", d.ID)
 		}

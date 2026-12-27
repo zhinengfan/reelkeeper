@@ -21,6 +21,7 @@ import (
 )
 
 var (
+	ErrRegistryLost    = errors.New("registry.db is missing or empty but earlier data remains. Check the config volume and recover the original registry before starting")
 	ErrMaintenance     = errors.New("dispatch paused for maintenance: verify the isolated copy and reconcile external work first")
 	ErrMaintenanceKeys = errors.New("missing or mismatched private credentials: supply the original private data directory")
 	errMaintenanceCopy = errors.New("incomplete or changed maintenance copy: keep dispatch paused and use a fresh target")
@@ -82,7 +83,8 @@ func CheckDispatch(dataDir string) error {
 
 func checkDispatchFile(path string, beforeOpen bool) error {
 	// A symlink to the database alone would leave its barrier behind.
-	if db, err := os.Lstat(path); err == nil {
+	db, err := os.Lstat(path)
+	if err == nil {
 		if !db.Mode().IsRegular() {
 			return ErrMaintenance
 		}
@@ -92,9 +94,12 @@ func checkDispatchFile(path string, beforeOpen bool) error {
 	control := filepath.Join(filepath.Dir(path), maintenanceDir)
 	info, err := os.Lstat(control)
 	if errors.Is(err, os.ErrNotExist) {
+		if db == nil || db.Size() == 0 {
+			return checkNewRegistry(path)
+		}
 		return nil
 	}
-	if err != nil || !info.IsDir() || info.Mode().Perm() != 0700 {
+	if err != nil || db == nil || db.Size() == 0 || !info.IsDir() || info.Mode().Perm() != 0700 {
 		return ErrMaintenance
 	}
 	checked, err := os.Lstat(filepath.Join(control, approvalName))
@@ -104,6 +109,26 @@ func checkDispatchFile(path string, beforeOpen bool) error {
 	manifest, err := os.Lstat(filepath.Join(control, manifestName))
 	if err != nil || !os.SameFile(checked, manifest) {
 		return ErrMaintenance
+	}
+	return nil
+}
+
+func checkNewRegistry(path string) error {
+	evidence := []string{path + "-wal", path + "-shm", path + "-journal"}
+	if filepath.Base(path) == "registry.db" {
+		dir := filepath.Dir(path)
+		for _, name := range []string{"db-snapshots", "downloads"} {
+			evidence = append(evidence, filepath.Join(dir, name))
+		}
+	}
+	for _, name := range evidence {
+		if _, err := os.Lstat(name); !errors.Is(err, os.ErrNotExist) {
+			// Another process may just have created the database and its WAL.
+			if db, err := os.Lstat(path); err == nil && db.Mode().IsRegular() && db.Size() > 0 {
+				return nil
+			}
+			return ErrRegistryLost
+		}
 	}
 	return nil
 }

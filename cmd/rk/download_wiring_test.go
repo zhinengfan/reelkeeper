@@ -565,3 +565,18 @@ func TestDriveOnlyAndNamedDevices(t *testing.T) {
 		})
 	}
 }
+
+func TestLegacyBTRequiresUnambiguousKeysBeforeDispatch(t *testing.T) {
+	e := newWiringEnv(t)
+	e.writeRules(t, "download:\n  auto: true\n  kinds: [bt]\n")
+	deps := e.deps(t)
+	for _, key := range []string{"''", "'  '", "broken-first"} {
+		e.sourcesYAML(t, strings.Replace(e.goodBTEntries(), "key: good-second", "key: "+key, 1))
+		if r, _, err := buildDownloadRunner(deps); err == nil || r != nil || !strings.Contains(err.Error(), "bt[") {
+			t.Fatalf("key %q: runner=%v err=%v", key, r != nil, err)
+		}
+	}
+	if searches, calls := e.counts(); searches != 0 || len(calls) != 0 {
+		t.Fatal("ambiguous bt[] contacted a service")
+	}
+}

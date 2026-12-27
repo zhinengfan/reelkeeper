@@ -561,3 +561,43 @@ func TestMaintenanceUnknownDriveReceipt(t *testing.T) {
 		t.Fatal("unconfirmed transfer released")
 	}
 }
+
+func TestLostRegistryStopsNewWrites(t *testing.T) {
+	for _, name := range []string{"registry.db-wal", "registry.db-shm", "registry.db-journal", "db-snapshots", "downloads", maintenanceDir} {
+		t.Run(name, func(t *testing.T) {
+			dir := t.TempDir()
+			path := filepath.Join(dir, "registry.db")
+			remnant := filepath.Join(dir, name)
+			want := ErrRegistryLost
+			if name == maintenanceDir {
+				want = ErrMaintenance
+			}
+			if strings.HasPrefix(name, "registry.db-") {
+				if err := os.WriteFile(remnant, []byte("untouched"), 0600); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := os.Mkdir(remnant, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckDispatch(dir); !errors.Is(err, want) {
+				t.Errorf("dispatch without original registry: %v", err)
+			}
+			if st, err := Open(path); err == nil {
+				st.Close()
+				t.Fatal("created a replacement registry")
+			}
+			if _, err := os.Lstat(path); !errors.Is(err, os.ErrNotExist) {
+				t.Fatal("database created during check")
+			}
+			if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 || entries[0].Name() != name {
+				t.Fatal("changed original files")
+			}
+			if err := os.WriteFile(path, nil, 0600); err != nil {
+				t.Fatal(err)
+			}
+			if err := CheckDispatch(dir); !errors.Is(err, want) {
+				t.Errorf("empty registry with old data: %v", err)
+			}
+		})
+	}
+}

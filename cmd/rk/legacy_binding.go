@@ -86,10 +86,10 @@ func prepareLegacyBT(base *rules.Snapshot, old *config.Sources) (*setup.Plan, er
 		if original.BT[n] == nil || *original.BT[n] != site {
 			return nil, fmt.Errorf("bt[%d] requires literal settings and credential environment names only", n)
 		}
-		if strings.TrimSpace(site.Key) == "" {
-			return nil, fmt.Errorf("bt[%d] has no key. Verify the original instance before migrating", n)
+		i, d, err := legacyBTPair(n, site)
+		if err != nil {
+			return nil, err
 		}
-		i, d := legacyBTPair(site)
 		d.SavePath = filepath.Clean(strings.TrimSpace(d.SavePath))
 		d.Category = strings.TrimSpace(d.Category)
 		if d.Driver != "qbittorrent" || d.Validate() != nil || i.Validate() != nil {
