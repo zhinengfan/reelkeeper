@@ -230,6 +230,9 @@ func (r *Runner) fail(ctx context.Context, job registry.DownloadJob, class, deta
 		return out, err
 	}
 	a := attempts[0]
+	if a.SubmissionState == registry.SubmissionSubmitted || a.SubmissionState == registry.SubmissionUnknown {
+		return out, nil
+	}
 	if a.Generation == job.AttemptNo && a.ExternalID != nil && a.FailureClass != nil && *a.FailureClass == "selection_pending" && r.matchesAttemptTarget(a) {
 		if err := r.releaseSelection(ctx, *a.ExternalID); err != nil {
 			return out, fmt.Errorf("%w: %s", ErrSelectionPending, selectionReason(err))

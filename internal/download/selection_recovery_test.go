@@ -169,10 +169,16 @@ func TestSharedReadbackConfirmsSubmitterWaitingForVisibility(t *testing.T) {
 	ids := packJobs(t, f, 12, 13)
 	packStep(t, f, ids, 0)
 	a.hide = true
-	if got := packStep(t, f, ids, 0); got.State != registry.JobWaiting {
+	got := packStep(t, f, ids, 0)
+	if got.State != registry.JobWaiting || got.NextAttemptAt == nil {
 		t.Fatal(got.State)
 	}
 	a.hide = false
+	if sibling := packStep(t, f, ids, 1); sibling.State != registry.JobWaiting || sibling.NextAttemptAt == nil || *sibling.NextAttemptAt != *got.NextAttemptAt || a.starts != 0 {
+		t.Fatal("sibling bypassed original receipt backoff")
+	}
+	f.cfg.Now = func() time.Time { return time.Unix(*got.NextAttemptAt, 0) }
+	packStep(t, f, ids, 1)
 	packStep(t, f, ids, 1)
 	for _, job := range f.jobs(t) {
 		if job.State != registry.JobDownloading || a.submit != 1 || a.starts != 1 || !slices.Equal(a.selected(h), []int{12, 13}) {

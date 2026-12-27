@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/download/decision"
 	rklog "github.com/zhinengfan/reelkeeper/internal/log"
@@ -453,11 +454,36 @@ func (r *Runner) awaitReceipt(ctx context.Context, job registry.DownloadJob, att
 	if err != nil {
 		return job, "add_unknown", fmt.Errorf("mark attempt %d unreconciled: %w", attempt.ID, err)
 	}
-	if a.Rechecks >= r.policyConfig().MaxAttempts {
-		return r.failStep(ctx, job, "receipt_required", "check the original downloader and resolve the recorded attempt before retrying")
+	return r.holdReceipt(ctx, job, a)
+}
+
+func (r *Runner) deferReceipt(owner registry.DownloadAttempt) bool {
+	return owner.SubmissionState == registry.SubmissionUnknown && (owner.Rechecks >= r.policyConfig().MaxAttempts || r.receiptDue(owner).After(r.now()))
+}
+
+func (r *Runner) receiptDue(owner registry.DownloadAttempt) time.Time {
+	if owner.LastSeenAt == nil || owner.Rechecks == 0 {
+		return time.Time{}
 	}
-	out, err := r.wait(ctx, job, "add_unknown", "submitted task not confirmed", r.now().Add(r.backoff(a.Rechecks)))
-	return out, "add_unknown", err
+	return time.Unix(*owner.LastSeenAt, 0).Add(r.backoff(owner.Rechecks)).Truncate(time.Second)
+}
+
+func (r *Runner) holdReceipt(ctx context.Context, job registry.DownloadJob, owner registry.DownloadAttempt) (registry.DownloadJob, string, error) {
+	if owner.Rechecks < r.policyConfig().MaxAttempts {
+		reason, detail := "add_unknown", "waiting for the original add receipt"
+		if owner.FailureClass != nil && *owner.FailureClass == "external_conflict" {
+			reason, detail = "external_conflict", "same infohash exists without matching downloader ownership"
+		}
+		out, err := r.wait(ctx, job, reason, detail, r.receiptDue(owner))
+		return out, reason, err
+	}
+	const reason = "receipt_required"
+	const message = "check the original downloader and resolve the recorded attempt before retrying"
+	if owner.JobID == job.ID {
+		return r.failStep(ctx, job, reason, message)
+	}
+	out, err := r.wait(ctx, job, reason, message, r.now().Add(r.backoff(owner.Rechecks)))
+	return out, reason, err
 }
 
 func (r *Runner) reconcileAfterSubmit(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, submitErr error) (registry.DownloadJob, string, error) {
@@ -483,7 +509,6 @@ func (r *Runner) confirmObservedTorrent(ctx context.Context, job registry.Downlo
 	if c.Selective {
 		return r.confirmSelected(ctx, job, attempt, state)
 	}
-	detail := "same infohash exists with another instance/path/category"
 	if exactExternalState(state, handle, r.cfg.SavePath, r.cfg.Category) {
 		owned, err := r.hasSubmissionTag(ctx, attempt, handle, state.Tags)
 		if err != nil {
@@ -492,16 +517,11 @@ func (r *Runner) confirmObservedTorrent(ctx context.Context, job registry.Downlo
 		if owned {
 			return r.confirmManagedTorrent(ctx, job, attempt, state)
 		}
-		detail = "same infohash already exists without ReelKeeper ownership evidence"
 	}
 	if c.Manifest && attempt.SubmittedAt == nil {
 		return r.rejectFile(ctx, job, attempt, registry.DownloadAttemptEpisode{}, "external_conflict", true)
 	}
-	if _, err := r.cfg.Store.MarkDownloadUnknown(ctx, attempt.ID, r.now().Unix(), "external_conflict"); err != nil {
-		return job, "external_conflict", err
-	}
-	out, err := r.wait(ctx, job, "external_conflict", detail, r.now().Add(r.policyConfig().PollInterval))
-	return out, "external_conflict", err
+	return r.awaitReceipt(ctx, job, attempt, "external_conflict")
 }
 
 func (r *Runner) hasSubmissionTag(ctx context.Context, a registry.DownloadAttempt, handle ExternalHandle, tags []string) (bool, error) {
@@ -611,6 +631,9 @@ func (r *Runner) queuedDenial(ctx context.Context, job registry.DownloadJob, a r
 	if !deniedGrant(cause) || a.SubmissionState == registry.SubmissionPending {
 		return r.authorizationFailure(ctx, job, cause)
 	}
+	if r.deferReceipt(a) {
+		return r.holdReceipt(ctx, job, a)
+	}
 	state, owned, err := r.inspectQueuedOwnership(ctx, a)
 	if err != nil {
 		return job, "torrent_ownership", err
@@ -634,6 +657,9 @@ func (r *Runner) advanceQueued(ctx context.Context, job registry.DownloadJob) (r
 	if attempt.ExternalID == nil || attempt.PayloadRef == nil || attempt.PayloadSHA256 == nil {
 		return r.failStep(ctx, job, "attempt_evidence", "external id/payload evidence missing")
 	}
+	if r.deferReceipt(attempt) {
+		return r.holdReceipt(ctx, job, attempt)
+	}
 	authorization, candidate, err := r.authorizeAttempt(ctx, job, attempt)
 	if err != nil {
 		return r.queuedDenial(ctx, job, attempt, err)
@@ -642,6 +668,16 @@ func (r *Runner) advanceQueued(ctx context.Context, job registry.DownloadJob) (r
 		return r.waitForAttemptTarget(ctx, job)
 	}
 	handle := r.adapterHandle(*attempt.ExternalID)
+	var pack *transfer
+	if candidate.Selective && attempt.SubmissionState == registry.SubmissionPending {
+		pack, err = r.loadTransfer(ctx, handle.ID)
+		if err != nil {
+			return job, "selection_pending", err
+		}
+		if id := pack.unconfirmedAdd(); id != 0 {
+			return r.probeSharedAdd(ctx, job, attempt, pack, id)
+		}
+	}
 	state, found, inspectErr := r.cfg.Adapter.Inspect(ctx, handle)
 	if !found && (attempt.SubmissionState != registry.SubmissionPending || attempt.SubmittedAt != nil) {
 		return r.awaitReceipt(ctx, job, attempt, "add_unreconciled")
@@ -661,16 +697,12 @@ func (r *Runner) advanceQueued(ctx context.Context, job registry.DownloadJob) (r
 		}
 		return r.rejectFile(ctx, job, attempt, registry.DownloadAttemptEpisode{}, "manifest_unavailable", true)
 	}
-	if candidate.Selective {
-		t, err := r.loadTransfer(ctx, handle.ID)
-		if err != nil {
-			return job, "selection_pending", err
-		}
-		if t.submitted() || t.row.SelectionState != "staged" || t.row.Ownership != registry.TorrentOwnershipUnresolved {
+	if pack != nil {
+		if pack.submitted() || pack.row.SelectionState != "staged" || pack.row.Ownership != registry.TorrentOwnershipUnresolved {
 			out, err := r.wait(ctx, job, "add_unknown", "previous add has no confirmed external state", r.now().Add(r.policyConfig().PollInterval))
 			return out, "add_unknown", err
 		}
-		if err := t.readManifest(ctx); err != nil {
+		if err := pack.readManifest(ctx); err != nil {
 			return r.failStep(ctx, job, "invalid_manifest", "cannot verify bound files")
 		}
 	}

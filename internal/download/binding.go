@@ -330,13 +330,30 @@ func (r *Runner) reconcileAttempt(ctx context.Context, job registry.DownloadJob,
 		}
 		return true
 	}
-	state, owned, err := bound.inspectQueuedOwnership(ctx, a)
+	unlock, err := r.lockJob(ctx, job)
+	if err != nil {
+		report.Errors = append(report.Errors, err.Error())
+		return false
+	}
+	defer unlock()
+	current, err := r.cfg.Store.GetAttempt(ctx, a.ID)
+	if err != nil {
+		report.Errors = append(report.Errors, err.Error())
+		return false
+	}
+	if current.SubmissionState != a.SubmissionState || current.Rechecks != a.Rechecks {
+		return false
+	}
+	state, owned, err := bound.inspectQueuedOwnership(ctx, current)
 	if err != nil {
 		report.Errors = append(report.Errors, err.Error())
 	}
-	if err := r.cfg.Store.RecordClosedProbe(ctx, a, now.Unix(), owned && state.Complete); err != nil {
+	// A matching receipt lets file selection recovery proceed, even if
+	// the original stopped add hasn't downloaded anything yet.
+	reconciled := owned && (state.Complete || a.FailureClass != nil && *a.FailureClass == "selection_pending")
+	if err := r.cfg.Store.RecordClosedProbe(ctx, a, now.Unix(), reconciled); err != nil {
 		report.Errors = append(report.Errors, err.Error())
-	} else if owned && state.Complete {
+	} else if reconciled {
 		report.Reconciled++
 	}
 	return true

@@ -45,6 +45,7 @@ type TorrentBinding struct {
 	Season, Episode           int
 	JobState                  registry.JobState
 	LedgerState               string
+	SubmissionState           string
 	Current, Submitted        bool
 	Tag, Name, Quality        string
 	Bytes                     int64
@@ -53,7 +54,7 @@ type TorrentBinding struct {
 }
 
 func (s *Store) TorrentBindings(ctx context.Context, t registry.DownloadTorrent) ([]TorrentBinding, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT j.id,a.id,j.tmdb_id,e.season,e.episode,j.state,e.state,
+	rows, err := s.db.QueryContext(ctx, `SELECT j.id,a.id,j.tmdb_id,e.season,e.episode,j.state,e.state,a.submission_state,
  a.generation=j.attempt_no,a.submitted_at IS NOT NULL,COALESCE(a.tags,''),COALESCE(e.source_rel_path,''),COALESCE(e.bytes,0),e.source_file_index,
  COALESCE(a.payload_ref,''),COALESCE(a.payload_sha256,''),j.route, j.authorization, COALESCE(json_extract(a.candidate_snapshot, '$.quality'),'')
  FROM download_attempt a
@@ -68,7 +69,7 @@ func (s *Store) TorrentBindings(ctx context.Context, t registry.DownloadTorrent)
 	var out []TorrentBinding
 	for rows.Next() {
 		var b TorrentBinding
-		if err := rows.Scan(&b.JobID, &b.AttemptID, &b.TMDBID, &b.Season, &b.Episode, &b.JobState, &b.LedgerState, &b.Current, &b.Submitted, &b.Tag, &b.Name, &b.Bytes, &b.Index, &b.PayloadRef, &b.PayloadSHA256, &b.Route, &b.Authorization, &b.Quality); err != nil {
+		if err := rows.Scan(&b.JobID, &b.AttemptID, &b.TMDBID, &b.Season, &b.Episode, &b.JobState, &b.LedgerState, &b.SubmissionState, &b.Current, &b.Submitted, &b.Tag, &b.Name, &b.Bytes, &b.Index, &b.PayloadRef, &b.PayloadSHA256, &b.Route, &b.Authorization, &b.Quality); err != nil {
 			return nil, err
 		}
 		out = append(out, b)
@@ -114,9 +115,13 @@ func markSelectionPending(ctx context.Context, tx *sql.Tx, job registry.Download
 }
 
 func (s *Store) PendingSelections(ctx context.Context, kind, instance string) ([]string, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT external_id FROM download_attempt
- WHERE downloader_kind=? AND downloader_instance_id=? AND failure_class='selection_pending' AND external_id IS NOT NULL
- ORDER BY external_id`, kind, instance)
+	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT a.external_id FROM download_attempt a
+ WHERE a.downloader_kind=? AND a.downloader_instance_id=? AND a.failure_class='selection_pending' AND a.external_id IS NOT NULL
+ AND NOT EXISTS (
+  SELECT 1 FROM download_attempt pending JOIN download_attempt_episode e ON e.attempt_id=pending.id
+  WHERE pending.downloader_kind=a.downloader_kind AND pending.downloader_instance_id=a.downloader_instance_id
+   AND pending.external_id=a.external_id AND pending.submission_state IN ('submitted','unknown') AND e.state!='rejected')
+ ORDER BY a.external_id`, kind, instance)
 	if err != nil {
 		return nil, err
 	}

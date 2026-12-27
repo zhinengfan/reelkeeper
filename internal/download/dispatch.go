@@ -210,14 +210,6 @@ func (r *Runner) withRecovery(ctx context.Context, cfg rules.DownloadRules, acti
 			continue
 		}
 		due = append(due, dueJob{kind: recoveryWork, job: job, resource: attemptKey(a), recover: func(ctx context.Context, report *RecoveryReport) {
-			if !a.IsDelivery() {
-				unlock, err := r.lockJob(ctx, job)
-				if err != nil {
-					report.Errors = append(report.Errors, err.Error())
-					return
-				}
-				defer unlock()
-			}
 			r.reconcileAttempt(ctx, job, a, now, report)
 		}})
 	}

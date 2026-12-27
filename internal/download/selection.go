@@ -271,8 +271,13 @@ func (r *Runner) confirmSelected(ctx context.Context, job registry.DownloadJob, 
 		}
 	}
 	reason := selectionReason(err)
-	if t != nil && errors.Is(err, unowned) && !t.submitted() {
-		return r.rejectFile(ctx, job, attempt, registry.DownloadAttemptEpisode{}, reason, true)
+	if errors.Is(err, unowned) {
+		if t != nil && !t.submitted() {
+			return r.rejectFile(ctx, job, attempt, registry.DownloadAttemptEpisode{}, reason, true)
+		}
+		if attempt.SubmissionState == registry.SubmissionSubmitted || attempt.SubmissionState == registry.SubmissionUnknown {
+			return r.awaitReceipt(ctx, job, attempt, reason)
+		}
 	}
 	// Only a proven stopped, never-started add can be abandoned. A lost
 	// start reply or a manual pause needs reconciliation, not a second add.
@@ -340,10 +345,40 @@ func (t *transfer) confirmBindings(ctx context.Context, primary registry.Downloa
 	return primary, "downloading", nil
 }
 
+// A second episode in the same pack can recover the original add. All
+// episodes use the submitting attempt's deadline and remaining checks.
+func (r *Runner) probeSharedAdd(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, pack *transfer, id int64) (registry.DownloadJob, string, error) {
+	owner, err := r.cfg.Store.GetAttempt(ctx, id)
+	if err != nil {
+		return job, "attempt", err
+	}
+	if r.deferReceipt(owner) {
+		return r.holdReceipt(ctx, job, owner)
+	}
+	state, err := pack.inspect(ctx)
+	if err != nil {
+		return r.awaitReceipt(ctx, job, owner, selectionReason(err))
+	}
+	return r.confirmSelected(ctx, job, attempt, state)
+}
+
+func (t *transfer) unconfirmedAdd() int64 {
+	for _, b := range t.bindings {
+		if b.LedgerState != registry.AttemptEpisodeRejected && (b.SubmissionState == registry.SubmissionSubmitted || b.SubmissionState == registry.SubmissionUnknown) {
+			return b.AttemptID
+		}
+	}
+	return 0
+}
+
 func (r *Runner) releaseSelection(ctx context.Context, hash string) error {
 	t, err := r.loadTransfer(ctx, hash)
 	if err != nil {
 		return err
+	}
+	// An unknown add has one probe budget, including after cancellation.
+	if t.unconfirmedAdd() != 0 {
+		return ErrSelectionPending
 	}
 	if t.submitted() {
 		state, err := t.inspect(ctx)
