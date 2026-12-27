@@ -28,6 +28,13 @@ func validateNetwork(opts *Options) error {
 	if err != nil || addr.Addr().Zone() != "" {
 		return errors.New("set a numeric setup listen address and port")
 	}
+	if opts.HostGateway.IsValid() {
+		opts.HostGateway = opts.HostGateway.Unmap()
+		if !opts.HostGateway.Is4() || !opts.HostGateway.IsPrivate() || opts.TrustedProxy.IsValid() ||
+			opts.TLSConfig != nil || opts.Origin == "" || !addr.Addr().IsUnspecified() || !addr.Addr().Is4() {
+			return errors.New("a host gateway requires an IPv4 container listener and a loopback HTTP origin")
+		}
+	}
 	if opts.TrustedProxy.IsValid() {
 		opts.TrustedProxy = opts.TrustedProxy.Unmap()
 		if opts.TLSConfig != nil || opts.TrustedProxy.IsUnspecified() || opts.TrustedProxy.IsMulticast() || opts.Origin == "" {
@@ -45,7 +52,7 @@ func validateNetwork(opts *Options) error {
 		scheme = "https"
 	} else if opts.TrustedProxy.IsValid() {
 		scheme = "https"
-	} else if !addr.Addr().IsLoopback() {
+	} else if !addr.Addr().IsLoopback() && !opts.HostGateway.IsValid() {
 		return errors.New("non-loopback setup requires TLS or a trusted HTTPS proxy")
 	}
 	if opts.Origin == "" && !addr.Addr().IsUnspecified() {
@@ -63,6 +70,9 @@ func validateNetwork(opts *Options) error {
 		}
 	}
 	host, _ := netip.ParseAddr(u.Hostname())
+	if opts.HostGateway.IsValid() && (!host.IsLoopback() || !host.Is4()) {
+		return errors.New("Docker host HTTP is limited to a numeric IPv4 loopback origin")
+	}
 	if host.IsUnspecified() || (scheme == "http" && !host.IsLoopback() && u.Hostname() != "localhost") {
 		return errors.New("use a loopback origin for local HTTP or set up HTTPS")
 	}
@@ -96,6 +106,14 @@ func (s *Service) allowed(origin *url.URL, r *http.Request) bool {
 	}
 	if len(proto) != 0 || len(host) != 0 || len(r.Header.Values("X-Forwarded-For")) != 0 {
 		return false
+	}
+	if s.opts.HostGateway.IsValid() {
+		for key := range r.Header {
+			if strings.HasPrefix(strings.ToLower(key), "x-forwarded-") {
+				return false
+			}
+		}
+		return r.TLS == nil && origin.Scheme == "http" && peer.Addr().Unmap() == s.opts.HostGateway
 	}
 	return r.TLS != nil || origin.Scheme == "http" && peer.Addr().IsLoopback()
 }

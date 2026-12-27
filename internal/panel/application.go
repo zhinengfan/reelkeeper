@@ -111,6 +111,11 @@ func readJSON(w http.ResponseWriter, r *http.Request, limit int64, dst any) bool
 		return false
 	}
 	if r.ContentLength > limit {
+		// Drain small overruns without decoding them. Otherwise a connection
+		// closing during the last write can hide the 413 from the browser.
+		if r.ContentLength <= 2*limit && r.Header.Get("Expect") == "" {
+			_, _ = io.CopyN(io.Discard, r.Body, r.ContentLength)
+		}
 		reject(w, http.StatusRequestEntityTooLarge)
 		return false
 	}

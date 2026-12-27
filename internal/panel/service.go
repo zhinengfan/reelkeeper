@@ -29,6 +29,7 @@ type Options struct {
 	DataDir      string
 	Addr         string
 	Origin       string     // Exact public origin, required behind a reverse proxy.
+	HostGateway  netip.Addr // Explicit Docker host peer for a loopback-only port mapping.
 	TrustedProxy netip.Addr // One HTTPS terminator. It must overwrite X-Forwarded-Proto.
 	TLSConfig    *tls.Config
 	Assets       fs.FS // Root contains index.html and its local assets.
