@@ -316,12 +316,16 @@ func (r *Runner) authorizeGrant(ctx context.Context, job registry.DownloadJob, p
 	return auth, nil
 }
 
+func pendingGrant(err error) bool {
+	return errors.Is(err, errFavoritePending) || errors.Is(err, errEpisodePending)
+}
+
 func deniedGrant(err error) bool {
 	return errors.Is(err, ErrAuthorization) || errors.Is(err, ErrUnsupported)
 }
 
 func (r *Runner) authorizationFailure(ctx context.Context, job registry.DownloadJob, err error) (registry.DownloadJob, string, error) {
-	if errors.Is(err, errFavoritePending) || errors.Is(err, errEpisodePending) {
+	if pendingGrant(err) {
 		reason := store.FavoriteSyncRequired
 		if errors.Is(err, errEpisodePending) {
 			reason = "episode_date_pending"

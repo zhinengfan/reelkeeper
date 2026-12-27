@@ -188,3 +188,44 @@ func TestV3AcceptanceDownloadFollowRevoked(t *testing.T) {
 		t.Fatal("manual work or a revoked retry queried favorites or submitted again")
 	}
 }
+
+func TestV3AcceptanceManualFirstDuringSyncOutage(t *testing.T) {
+	release := v3Torrent("1080p", 1, 2, 3)
+	f := newV3Run(t, false, release)
+	rules := strings.Replace(v3Rules("bt", "1080p"), "prefer: [bt, pan]", "prefer: [bt]", 1)
+	f.rules(t, strings.Replace(rules, "poll_interval: 1ns", "poll_interval: 30s", 1))
+	f.open(t, "a")
+	f.episode(t, 3, strPtr("20240101"))
+	_, err := f.stack.downloadRunner.(*download.Runner).PlanEpisodes(f.ctx, time.Now(), download.ManualRequest{
+		TMDBID: v3Title, Season: 2, Episodes: []int{3}, Source: "bt",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err = f.downloadCLI(t, "run", "--once"); err != nil {
+		t.Fatal(err)
+	}
+	f.follow(t, 2)
+	f.plan(t, 2)
+	before := f.jobs(t)
+	if before[3].State != registry.JobSearching || before[2].Route != before[3].Route {
+		t.Fatal("expected a manual search with a matching follow peer")
+	}
+	f.favorites.Store("")
+	for range 10 {
+		if err = f.downloadCLI(t, "run", "--once"); err != nil {
+			t.Fatal(err)
+		}
+		if f.jobs(t)[3].State == registry.JobDownloading {
+			break
+		}
+	}
+	after := f.jobs(t)
+	if after[3].State != registry.JobDownloading || f.a.counts()["torrents/add"] != 1 {
+		t.Fatalf("manual=%s follow=%s", after[3].State, after[2].State)
+	}
+	if attempts, err := f.stack.store.ListAttempts(f.ctx, after[2].ID); err != nil || len(attempts) != 0 {
+		t.Fatal("untrusted follow episode joined the search", err)
+	}
+	f.a.checkStart(t, release, 2)
+}

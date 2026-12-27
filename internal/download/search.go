@@ -181,7 +181,7 @@ func (r *Runner) seasonNeeds(ctx context.Context, first searchNeed, scope []int6
 		}
 		auth, err := r.authorize(ctx, peer)
 		if err != nil {
-			if deniedGrant(err) {
+			if deniedGrant(err) || pendingGrant(err) {
 				continue
 			}
 			return nil, err
