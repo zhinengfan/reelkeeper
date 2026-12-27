@@ -36,6 +36,18 @@ type jobRoute struct {
 	Category string         `json:"category,omitempty"`
 }
 
+// BoundBTInstanceID reads the saved BT target without resolving a default.
+func BoundBTInstanceID(job registry.DownloadJob) string {
+	var route jobRoute
+	if json.Unmarshal([]byte(job.Route), &route) != nil || !slices.Contains(route.Kinds, rules.SourceKindBT) {
+		return ""
+	}
+	if len(route.Kinds) == 1 || len(route.Kinds) == 2 && slices.Contains(route.Kinds, rules.SourceKindPan) {
+		return route.Instance
+	}
+	return ""
+}
+
 func (r *Runner) snapshot(decision rules.RouteDecision) string {
 	route := jobRoute{Kinds: r.availableKinds(decision.DownloadKinds), Torrent: r.input, Handoff: r.handoff, ShareRef: r.shareRef}
 	if slices.Contains(route.Kinds, rules.SourceKindPan) {

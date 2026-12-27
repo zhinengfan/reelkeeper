@@ -7,7 +7,7 @@ description: 用 ReelKeeper 查询业务状态、解释某一集、按已授权�
 
 用户已完成初始化时，在工具环境里运行 `rk agent status --json`。从结果取得 `revision`、`running_revision`、`downloaders` 和 `business_health`。面板可以保持关闭。只使用用户授权的范围。无需向用户索取令牌、私有配置、日志或数据库。
 
-- 解释某一集先执行 `rk agent preview --action why --tmdb 123 --season 2 --episode 3 --json`，换成实际作品和季集。优先说清现在卡在哪里、是否会自动重试、还需什么操作。
+- 解释某一集先执行 `rk agent preview --action why --tmdb 123 --season 2 --episode 3 --json`，换成实际作品和季集。用 `why.reason`、`why.next_step` 和可用的 `why.next_check_at` 说明阻塞原因、下一步和核对时间。按 `why.instance_id` 找原实例。若 `why.submission_state` 为 `unknown`，只核对本次尝试，不改用新默认下载器重发。
 - 将单个变更写入自己的 JSON 草稿。用 `rk agent preview --stdin --base-revision "$rev" --request-id "$req" --json < change.json` 核对范围。执行已获准的变更时用 `apply` 替换 `preview`，其他参数和草稿保持相同。执行后复查。仅写文件不会提交。
 - 已验证的下载器用 `{"default_downloader_id":"office"}` 切换。单集提交用 `{"action":"submit","tmdb":123,"season":2,"episode":3}`。仅在用户要求整季时省略集号。暂停或重试用 `pause` 或 `retry` 并附 `job_id` 和最新 `if_version`。改偏好用 `{"action":"preference","preferred":"1080p"}`。
 - 版本冲突先重新查询。回执不明先核对任务，保留原编号，避免重复提交。缺授权、变更账号、挂载、扩大范围或接管旧收藏，交给用户从本机终端打开 `rk panel open` 处理。不要尝试读取服务私有卷或改用管理命令绕过限制。

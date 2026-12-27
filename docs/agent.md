@@ -31,7 +31,11 @@ rk agent status --json
 rk agent preview --action why --tmdb 123 --season 2 --episode 3 --json
 ```
 
-状态包含 `revision`、`running_revision`、已验证下载器列表及 `business_health`。诊断可返回原因、任务编号和任务版本。配置修订与任务版本分别保护不同的操作。服务不可达、版本不一致、`reason` 提示维护或重载失败时，先查清原因。
+状态包含 `revision`、`running_revision`、已验证下载器列表及 `business_health`。配置修订与任务版本分别保护不同的操作。服务不可达、版本不一致、`reason` 提示维护或重载失败时，先查清原因。
+
+单集查询先看 `why.reason` 和 `why.next_step`。有任务时还会返回 `job_id`、`version` 和 `state`。如果已绑定下载器或网盘，按 `why.instance_id` 找原实例，不能根据当前默认下载器猜测去向。
+
+例如用户把默认下载器从书房切到客厅，之前有一集还没有回执。`why.attempt_id` 标记这次尝试。看到 `why.submission_state` 为 `unknown`，应在原实例核对是否接单，避免再提交一份。若有 `why.last_seen_at` 或 `why.next_check_at`，分别表示上次确认外部状态和下次计划核对的时间，单位为 Unix 秒。没有时间证据时不要承诺自动完成。
 
 ## 预览和提交
 

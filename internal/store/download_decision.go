@@ -83,6 +83,8 @@ WHERE e.topic GLOB 'download.decision.*' AND e.topic = ? AND e.id < ? ORDER BY e
 // remote identifiers, rollback reason and error details never leave SQLite.
 type DownloadJobStatus struct {
 	ID              int64                   `json:"id"`
+	Version         int64                   `json:"-"`
+	AttemptID       int64                   `json:"-"` // A search can advance attempt_no without creating an attempt.
 	State           string                  `json:"state"`
 	Authorization   string                  `json:"authorization"`
 	TargetQuality   string                  `json:"target_quality"`
@@ -130,7 +132,9 @@ func (s *Store) DownloadDecisionContext(ctx context.Context, tmdbID int64, seaso
 // DownloadDecisionJobs returns active jobs first, then newest history.
 func (s *Store) DownloadDecisionJobs(ctx context.Context, tmdbID int64, season, episode int) ([]DownloadJobStatus, int, error) {
 	rows, err := s.db.QueryContext(ctx, `
-SELECT id, state, authorization, target_quality, COALESCE(wait_reason, ''),
+SELECT id, version, COALESCE((SELECT a.id FROM download_attempt a
+       WHERE a.job_id = download_job.id AND a.generation = download_job.attempt_no), 0),
+       state, authorization, target_quality, COALESCE(wait_reason, ''),
        next_attempt_at, COALESCE(error_class, ''), `+s.jobQualityColumns()+`, count(*) OVER ()
 FROM download_job WHERE media_type = 'tv' AND tmdb_id = ? AND season = ? AND episode = ?
 ORDER BY state IN ('completed', 'failed', 'canceled'), id DESC LIMIT 10`, tmdbID, season, episode)
@@ -143,7 +147,7 @@ ORDER BY state IN ('completed', 'failed', 'canceled'), id DESC LIMIT 10`, tmdbID
 	for rows.Next() {
 		j := DownloadJobStatus{Attempts: []DownloadAttemptStatus{}, Ingests: []DownloadIngestStatus{}}
 		var revision string
-		if err := rows.Scan(&j.ID, &j.State, &j.Authorization, &j.TargetQuality, &j.WaitReason,
+		if err := rows.Scan(&j.ID, &j.Version, &j.AttemptID, &j.State, &j.Authorization, &j.TargetQuality, &j.WaitReason,
 			&j.NextAttemptAt, &j.ErrorClass, &j.MinQuality, &j.QualityUpgrade, &revision,
 			&j.MinWidth, &j.MinHeight, &j.LegacyQuality, &count); err != nil {
 			return nil, 0, err

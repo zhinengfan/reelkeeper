@@ -4,9 +4,12 @@ import (
 	"context"
 	"io"
 	"net/http"
+	"strings"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
+	"github.com/zhinengfan/reelkeeper/internal/download/decision"
 	"github.com/zhinengfan/reelkeeper/internal/health"
+	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 )
 
@@ -37,6 +40,7 @@ type AgentDraft struct {
 // AgentReport carries identifiers and reason codes, never setup forms or raw diagnostics.
 type AgentReport struct {
 	BusinessHealth      *health.Report `json:"business_health,omitempty"`
+	Why                 *AgentWhy      `json:"why,omitempty"`
 	Revision            string         `json:"revision"`
 	RunningRevision     string         `json:"running_revision,omitempty"`
 	DefaultDownloaderID string         `json:"default_downloader_id,omitempty"`
@@ -49,9 +53,100 @@ type AgentReport struct {
 	Count               int            `json:"count,omitempty"`
 }
 
-func (r AgentReport) safe() bool {
+// AgentWhy describes the job and version on AgentReport. Times are Unix seconds.
+type AgentWhy struct {
+	Reason          string `json:"reason,omitempty"`
+	NextStep        string `json:"next_step,omitempty"`
+	AttemptID       int64  `json:"attempt_id,omitempty"`
+	Channel         string `json:"channel,omitempty"`
+	InstanceID      string `json:"instance_id,omitempty"`
+	SubmissionState string `json:"submission_state,omitempty"`
+	LastSeenAt      int64  `json:"last_seen_at,omitempty"`
+	NextCheckAt     int64  `json:"next_check_at,omitempty"`
+}
+
+// A well-formed code can still contain private data. Only known decisions
+// and public service identifiers may cross the agent socket.
+func (w AgentWhy) Sanitized() AgentWhy {
+	switch w.Reason {
+	case "title_unregistered", "episode_unregistered", "episode_dates_missing", "episode_unaired",
+		"episode_unaired_or_unknown", "episode_date_pending", "episode_metadata", "episode_conflict",
+		"withdrawn", "excluded", "withdrawal", "exclusion", "intent_missing", "intent_off", "intent_paused",
+		"intent_stale", "intent_changed", "intent_not_active_on", "route_permission", "authorization", "channel_not_allowed",
+		"favorite_season_not_allowed", "favorite_unmatched", "favorite_sync_required", "favorite_syncing",
+		"favorite_disabled", "favorite_baseline_pending", "favorite_identity_unverified", "favorite_incomplete",
+		"favorite_removal_unconfirmed", "favorite_unavailable", "manual_delivery_required",
+		"local_present", "local_changed", "local_conflict", "local_unmanaged", "local_missing", "local_quality_unknown",
+		"target_met", "target_quality_unknown", "repair_disabled", "repair_grace", "upgrade_path_conflict",
+		"capacity", "capacity_candidate", "quality_unspecified", "quality_policy_changed", "quality_unknown",
+		"below_min_quality", "below_target_quality", "no_candidate", "search_failed", "hash_unknown", "title_metadata",
+		registry.PausedByAgent, "manual_pause", "selection_pending", "selection_unconfirmed", "selection_changed",
+		"add_unknown", "add_unreconciled", "add_unknown_after_error", "receipt_required", "action_open",
+		"external_conflict", "torrent_missing", "torrent_error", "torrent_changed", "invalid_torrent_file",
+		"inspect_failed", "file_selection_unavailable", "files_failed", "file_not_ready", "stall",
+		"drive_search_failed", "drive_search_partial", "drive_unavailable", "drive_evidence", "drive_authorization",
+		"drive_confirmation", "drive_isolation", "drive_quota", "drive_busy", "delivery_missing", "delivery_policy",
+		"delivery_record", "handoff_unconfirmed", "handoff_invalid", "handoff_changed", "transfer_unknown",
+		"transfer_not_sent", "transfer_unconfirmed", "transfer_unresolved", "fetch_not_sent", "fetch_unknown",
+		"fetch_invalid", "fetch_unresolved", "verification", "invalid_media", "verifier_unavailable", "staging_filesystem",
+		"registration_retry", "registration_review", "destination_exists", "ingest_rollback":
+	default:
+		w.Reason = ""
+	}
+	switch w.NextStep {
+	case "check_registration", "check_downloader", "check_drive", "check_environment", "review_withdrawal",
+		"review_exclusion", "review_plan", "review_conflict", "review_failure", "await_scan_confirmation",
+		"no_action", "scheduled_retry", "run_executor", "await_plan", "explicit_authorization", "resume_job":
+	default:
+		w.NextStep = ""
+	}
+	switch w.SubmissionState {
+	case registry.SubmissionPending, registry.SubmissionSubmitted, registry.SubmissionUnknown,
+		registry.SubmissionConfirmed, registry.SubmissionFailed:
+	default:
+		w.SubmissionState = ""
+	}
+	if w.Channel != rules.SourceKindBT && w.Channel != rules.SourceKindPan {
+		w.Channel = ""
+	}
+	id := w.InstanceID
+	if w.Channel == "" || !config.ValidServiceID(id) || decision.DisplayName(id) != id || strings.Contains(strings.ToLower(id), "private") {
+		w.InstanceID = ""
+	}
+	if w.AttemptID <= 0 {
+		w.AttemptID, w.SubmissionState = 0, ""
+		if w.InstanceID == "" {
+			w.Channel = ""
+		}
+	}
+	if w.SubmissionState != registry.SubmissionConfirmed || w.Channel == "" || w.LastSeenAt < 0 {
+		w.LastSeenAt = 0
+	}
+	if w.NextCheckAt < 0 || w.Reason == registry.PausedByAgent || w.Reason == "manual_pause" {
+		w.NextCheckAt = 0
+	}
+	return w
+}
+
+// Safe validates the complete response before serving or printing it.
+func (r AgentReport) Safe() bool {
 	if !r.BusinessHealth.Safe() {
 		return false
+	}
+	if w := r.Why; w != nil {
+		if *w != w.Sanitized() || r.Reason != "" && r.Reason != w.Reason && r.Reason != w.NextStep {
+			return false
+		}
+		state := registry.JobState(r.State)
+		if state != "" && state != registry.JobWaiting && !state.ClosesCoordinate() && !registry.ValidJobResumeState(state) {
+			return false
+		}
+		if w.NextCheckAt != 0 && state != registry.JobWaiting || w.NextStep == "scheduled_retry" && w.NextCheckAt == 0 {
+			return false
+		}
+		if (w.AttemptID != 0 || w.InstanceID != "") && (r.JobID <= 0 || r.Version <= 0) {
+			return false
+		}
 	}
 	for _, code := range []string{r.Revision, r.RunningRevision, r.Reason, r.State} {
 		if code != "" && !revisionID.MatchString(code) {
@@ -165,7 +260,7 @@ func agentAPI(app Agent) http.HandlerFunc {
 			reject(w, http.StatusNotFound)
 			return
 		}
-		if err == nil && !report.safe() {
+		if err == nil && !report.Safe() {
 			err = ErrUnavailable
 		}
 		respond(w, report, err)

@@ -107,7 +107,8 @@ func newAgentChangeCmd(global *globalOptions, name, short string) *cobra.Command
 		Use: name, Short: short,
 		Long: short + ". Changes require --request-id and --base-revision.\n" +
 			"Select a downloader or submit one action. Use --stdin for a single JSON draft instead of action flags.\n" +
-			"Preview also supports status and why. Use why with --tmdb, --season and --episode.",
+			"Preview also supports status and why. Use why with --tmdb, --season and --episode.\n" +
+			"Why reads the recorded blocker, original target and check times without contacting a downloader.",
 		Example: example,
 		RunE: func(cmd *cobra.Command, _ []string) error {
 			if stdin {
@@ -140,7 +141,7 @@ func newAgentChangeCmd(global *globalOptions, name, short string) *cobra.Command
 	flags.StringVar(&change.BaseRevision, "base-revision", "", "Expected revision from rk agent status")
 	flags.StringVar(&change.RequestID, "request-id", "", "Unique change ID. Reuse only for the same change")
 	flags.StringVar(&draft.DefaultDownloaderID, "downloader", "", "Approved ID from rk agent status")
-	flags.StringVar(&action, "action", "", "submit, pause, retry or preference")
+	flags.StringVar(&action, "action", "", "submit, pause, retry or preference. Preview also accepts status and why")
 	flags.Int64Var(&draft.TMDBID, "tmdb", 0, "TMDB ID for a submission or query")
 	flags.IntVar(&draft.Season, "season", 0, "Season for a submission or query")
 	flags.IntVar(&draft.Episode, "episode", 0, "Episode number. Omit to submit the season")
@@ -156,22 +157,24 @@ func newAgentChangeCmd(global *globalOptions, name, short string) *cobra.Command
 }
 
 func printAgentReport(cmd *cobra.Command, asJSON bool, report panel.AgentReport) error {
+	if report.Why != nil && !report.Safe() {
+		return panel.ErrUnavailable
+	}
 	if asJSON {
 		return encodeJSON(cmd.OutOrStdout(), report)
 	}
 	var text strings.Builder
-	for _, line := range []struct{ label, value string }{
-		{"Revision", report.Revision},
-		{"Running revision", report.RunningRevision},
-		{"Default downloader", report.DefaultDownloaderID},
-		{"Approved downloaders", strings.Join(report.Downloaders, ", ")},
-		{"State", report.State},
-		{"Reason", report.Reason},
-	} {
-		if line.value != "" {
-			fmt.Fprintf(&text, "%s  %s\n", line.label, line.value)
+	line := func(label, value string) {
+		if value != "" {
+			fmt.Fprintf(&text, "%s  %s\n", label, value)
 		}
 	}
+	line("Revision", report.Revision)
+	line("Running revision", report.RunningRevision)
+	line("Default downloader", report.DefaultDownloaderID)
+	line("Approved downloaders", strings.Join(report.Downloaders, ", "))
+	line("State", report.State)
+	line("Reason", report.Reason)
 	if h := report.BusinessHealth; h != nil {
 		fmt.Fprintf(&text, "Business health  %s\nRegistry snapshots  %s (%d)\n", h.State, h.Snapshot.State, h.Snapshot.Count)
 		for _, s := range h.Stages {
@@ -180,6 +183,35 @@ func printAgentReport(cmd *cobra.Command, asJSON bool, report panel.AgentReport)
 	}
 	if report.JobID != 0 {
 		fmt.Fprintf(&text, "Job  %d (version %d)\n", report.JobID, report.Version)
+	}
+	if why := report.Why; why != nil {
+		if why.Reason != report.Reason {
+			line("Blocker", why.Reason)
+		}
+		if why.AttemptID != 0 {
+			fmt.Fprintf(&text, "Attempt  %d\n", why.AttemptID)
+		}
+		line("Channel", why.Channel)
+		line("Original instance", why.InstanceID)
+		line("Submission", why.SubmissionState)
+		if why.LastSeenAt != 0 {
+			line("Last seen", formatUnix(why.LastSeenAt))
+		}
+		if why.NextCheckAt != 0 {
+			line("Next check", formatUnix(why.NextCheckAt))
+		}
+		if why.NextStep != "" {
+			step := whyText(why.NextStep)
+			switch {
+			case why.NextStep == "resume_job":
+				step = "Use retry to resume this paused job."
+			case why.NextStep == "check_drive":
+				step = "Check the original drive account for the transfer or fetch."
+			case why.NextStep == "check_downloader" && why.SubmissionState == "unknown":
+				step = "Check the original downloader for the missing receipt. Do not submit a second request."
+			}
+			line("Next step", step)
+		}
 	}
 	if report.Count != 0 {
 		fmt.Fprintf(&text, "Count  %d\n", report.Count)

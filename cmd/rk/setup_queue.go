@@ -29,23 +29,107 @@ func explainEpisode(ctx context.Context, st *store.Store, out *panel.AgentReport
 	if err != nil {
 		return err
 	}
-	out.Reason = report.Current.NextStep
 	if len(report.Jobs) == 0 {
 		grant, err := st.DecideEpisodeSave(ctx, episodeKey(d))
-		if err == nil && grant.Reason != "" {
-			out.Reason = grant.Reason
+		if err != nil {
+			return err
 		}
-		return err
+		why := planExplanation(report, grant).Sanitized()
+		out.Why, out.Reason = &why, why.Reason
+		if out.Reason == "" {
+			out.Reason = why.NextStep
+		}
+		return nil
 	}
-	job, err := st.GetJob(ctx, report.Jobs[0].ID)
+	job := report.Jobs[0]
+	why, err := jobExplanation(ctx, st, job, report.JobNextStep(job))
 	if err != nil {
 		return err
 	}
-	out.JobID, out.Version, out.State = job.ID, job.Version, string(job.State)
-	if job.Paused() {
+	why = why.Sanitized()
+	out.JobID, out.Version, out.State = job.ID, job.Version, job.State
+	out.Why, out.Reason = &why, why.NextStep
+	if why.Reason == registry.PausedByAgent {
 		out.Reason = registry.PausedByAgent
 	}
 	return nil
+}
+
+func planExplanation(report decision.Report, grant registry.SaveDecision) panel.AgentWhy {
+	why := panel.AgentWhy{Reason: grant.Reason, NextStep: report.Current.NextStep}
+	if len(report.Rounds) > 0 {
+		e := report.Rounds[0]
+		samePlan := grant.Reason == "" && e.IntentID != nil && e.IntentRevision != nil &&
+			*e.IntentID == grant.Intent.ID && *e.IntentRevision == grant.Intent.Revision
+		manual := grant.Reason == "intent_missing" && e.Authorization == "manual"
+		if (samePlan || manual) && e.JobID == 0 && (e.Outcome == "not_searched" || e.Outcome == "waiting") {
+			why.Reason = e.Reason
+		}
+	}
+	switch why.Reason {
+	case "route_permission", "channel_not_allowed", "intent_stale", "intent_changed", "favorite_unmatched", "favorite_season_not_allowed":
+		why.NextStep = "review_plan"
+	case "local_present", "target_met":
+		why.NextStep = "no_action"
+	}
+	return why
+}
+
+func jobExplanation(ctx context.Context, st *store.Store, job store.DownloadJobStatus, next string) (panel.AgentWhy, error) {
+	why := panel.AgentWhy{NextStep: next}
+	switch registry.JobState(job.State) {
+	case registry.JobWaiting:
+		why.Reason = job.WaitReason
+		switch {
+		case job.WaitReason == registry.PausedByAgent:
+			why.NextStep = "resume_job"
+		case job.WaitReason == "manual_pause":
+			why.NextStep = "check_downloader"
+		case job.NextAttemptAt != nil && *job.NextAttemptAt > 0:
+			why.NextCheckAt = *job.NextAttemptAt
+		case next == "scheduled_retry":
+			why.NextStep = "review_failure"
+		}
+	case registry.JobFailed:
+		why.Reason = job.ErrorClass
+	}
+	if job.AttemptID == 0 {
+		bound, err := st.GetJob(ctx, job.ID)
+		if err != nil {
+			return why, err
+		}
+		if id := download.BoundBTInstanceID(bound); id != "" {
+			why.Channel, why.InstanceID = rules.SourceKindBT, id
+		}
+		return why, nil
+	}
+	a, err := st.GetAttempt(ctx, job.AttemptID)
+	if err != nil {
+		return why, err
+	}
+	why.AttemptID, why.Channel, why.InstanceID = a.ID, a.Channel(), a.DownloaderInstanceID
+	why.SubmissionState = a.SubmissionState
+	failure := derefString(a.FailureClass)
+	// Send markers and unsuccessful probes also update last_seen_at.
+	external := a.DownloaderKind == rules.SourceKindBT ||
+		a.DownloaderKind == rules.SourceKindPan && derefString(a.ExternalState) == "transfer_confirmed"
+	if external && a.LastSeenAt != nil && a.SubmissionState == registry.SubmissionConfirmed && failure != "action_open" {
+		why.LastSeenAt = *a.LastSeenAt
+	}
+	unresolved := a.SubmissionState == registry.SubmissionSubmitted || a.SubmissionState == registry.SubmissionUnknown ||
+		failure == "action_open" || failure == "selection_pending"
+	if unresolved && why.Reason != registry.PausedByAgent && next != "check_registration" {
+		if why.Reason == "" {
+			why.Reason = failure
+		}
+		switch why.Channel {
+		case rules.SourceKindBT:
+			why.NextStep = "check_downloader"
+		case rules.SourceKindPan:
+			why.NextStep = "check_drive"
+		}
+	}
+	return why, nil
 }
 
 func (a *setupApplication) agentTransition(ctx context.Context, st *store.Store, out *panel.AgentReport, d panel.AgentDraft, rec *setup.Receipt) error {

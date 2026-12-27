@@ -212,6 +212,24 @@ func (e event) forEpisode(number int, id, at int64) Entry {
 	return entry
 }
 
+// JobNextStep excludes recovery evidence from other jobs and older generations.
+func (r Report) JobNextStep(job store.DownloadJobStatus) string {
+	current := job
+	current.Attempts, current.Ingests = nil, nil
+	for _, a := range job.Attempts {
+		if a.ID == job.AttemptID {
+			current.Attempts = []store.DownloadAttemptStatus{a}
+		}
+	}
+	for _, i := range job.Ingests {
+		if i.AttemptID == job.AttemptID {
+			current.Ingests = append(current.Ingests, i)
+		}
+	}
+	r.Jobs = []store.DownloadJobStatus{current}
+	return r.nextStep()
+}
+
 func (r Report) nextStep() string {
 	for _, job := range r.Jobs {
 		if job.WaitReason == "registration_review" || job.WaitReason == "registration_retry" {
