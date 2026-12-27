@@ -140,6 +140,8 @@ type Store interface {
 	GetTitle(ctx context.Context, tmdbID int64) (*registry.Title, error)
 	ListTitlesByState(ctx context.Context, state registry.State, limit int) ([]registry.Title, error)
 	TransitionTitle(ctx context.Context, tmdbID int64, to registry.State) error
+	// SaveProtected checks the whole title when season and episode are both zero.
+	SaveProtected(ctx context.Context, tmdbID int64, season, episode int) (bool, error)
 	UpsertSource(ctx context.Context, source *registry.Source) (int64, error)
 	PushDecision(ctx context.Context, kind string, payload any) (int64, error)
 }
@@ -1285,9 +1287,8 @@ func (e *Engine) landingComplete(ctx context.Context, title *registry.Title, sou
 	expected := len(missing)
 	for _, row := range rows {
 		ref, ok := artifactEpisode(row)
-		// The registry uses "mp4" for local video, including other containers.
 		if !ok || !missing[ref] || row.TMDBID == nil || *row.TMDBID != title.TMDBID ||
-			row.Kind == nil || !strings.EqualFold(strings.TrimSpace(*row.Kind), "mp4") ||
+			!artifactKindIsLocalVideo(row.Kind) ||
 			row.Path == nil || !filepath.IsAbs(*row.Path) || !libraryfile.IsVideoExt(*row.Path) {
 			continue
 		}
@@ -1998,6 +1999,11 @@ func sourceEpisodeExact(source registry.Source) (EpisodeRef, bool) {
 
 func artifactKindIsStrm(kind *string) bool {
 	return kind != nil && strings.EqualFold(strings.TrimSpace(*kind), "strm")
+}
+
+// The registry uses the "mp4" kind for local video, including MKV files.
+func artifactKindIsLocalVideo(kind *string) bool {
+	return kind != nil && strings.EqualFold(strings.TrimSpace(*kind), "mp4")
 }
 
 type materializedStore interface {

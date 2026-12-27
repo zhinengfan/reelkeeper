@@ -9,6 +9,7 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 
@@ -119,6 +120,67 @@ func TestCleanupSaveIntentProtectsCoveredCoordinates(t *testing.T) {
 			}
 			if applied.DeletedFiles != 1 {
 				t.Fatalf("deleted_files = %d, want only the unprotected neighbour", applied.DeletedFiles)
+			}
+		})
+	}
+}
+
+func TestCleanupKeepsInFlightEpisode(t *testing.T) {
+	for _, tc := range []struct{ name, submission string }{
+		{"submitted", registry.SubmissionSubmitted},
+		{"unknown receipt", registry.SubmissionUnknown},
+		{"pending ingest", registry.SubmissionConfirmed},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := context.Background()
+			f := seedSaveIntentCleanupFixture(t)
+			opts := LibraryCleanupOptions{MediaRoot: f.root}
+			_, plan := previewCleanup(t, f.engine(t), opts)
+
+			job, err := f.env.st.CreateJob(ctx, registry.DownloadJob{
+				MediaType: "tv", TMDBID: f.prunedID, Season: intPtr(1), Episode: intPtr(2),
+				Authorization: registry.JobAuthorizationManual, TargetQuality: "1080p",
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			attempt, err := f.env.st.CreateAttempt(ctx, registry.DownloadAttempt{
+				JobID: job.ID, DownloaderKind: "bt", DownloaderInstanceID: "fixture", SubmissionState: tc.submission,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			if tc.submission == registry.SubmissionConfirmed {
+				_, err := f.env.st.PrepareIngest(ctx, registry.LibraryIngest{
+					AttemptID: attempt.ID, MediaType: job.MediaType, TMDBID: job.TMDBID, Season: job.Season, Episode: job.Episode,
+					StagingPath: filepath.Join(t.TempDir(), "stage.mkv"), StagedDev: 1, StagedIno: 2,
+					StagedSHA256: "fixture", StagedBytes: 10, Format: "mkv",
+					FinalPath: strings.TrimSuffix(f.protectedStrm, ".strm") + ".mkv",
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+
+			wrapped := struct {
+				Store
+				artifactLister
+			}{f.env.st, f.env.st}
+			preview, _ := previewCleanup(t, New(wrapped, f.env.rules), opts)
+			action, ok := actionForPath(preview, f.protectedStrm)
+			if !ok || action.Action != CleanupActionSkip || action.Reason != ReasonSaveIntentProtected {
+				t.Fatalf("in-flight episode in preview: %+v", action)
+			}
+			report := applyCleanup(t, f.engine(t), opts, plan)
+			if report.DeletedFiles != 1 {
+				t.Fatalf("expected only the unprotected neighbor deleted: %+v", report)
+			}
+			assertFileBytes(t, f.protectedStrm, []byte(stableStrm(f.prunedID, 1, 2)))
+			if rows, err := f.env.st.ListArtifactsByPath(ctx, f.protectedStrm); err != nil || len(rows) != 1 {
+				t.Fatalf("lost registration: rows=%+v err=%v", rows, err)
+			}
+			if state := f.env.episodeState(t, f.prunedID, 1, 2); state != "materialized" {
+				t.Fatalf("in-flight episode state = %q, want materialized", state)
 			}
 		})
 	}
@@ -360,18 +422,17 @@ func TestCleanupApplySaveIntentLookupErrorFailsClosed(t *testing.T) {
 func TestCleanupPreviewAndApplySaveIntentLookupErrorFailsClosed(t *testing.T) {
 	f := seedSaveIntentCleanupFixture(t)
 	ctx := context.Background()
-	failing := &failingSaveIntentStore{Store: f.env.st, err: errors.New("save intent db down")}
-	engine := New(failing, f.env.rules,
-		WithUserStates(f.env.aux), WithArtifacts(f.env.aux), WithSourceRows(f.env.aux))
+	failure := errors.New("save intent db down")
+	engine := f.env.failingEngine(failure)
 
-	if _, err := engine.CleanupLibrary(ctx, LibraryCleanupOptions{MediaRoot: f.root}); err == nil {
-		t.Fatal("cleanup preview swallowed a save intent lookup error")
+	if _, err := engine.CleanupLibrary(ctx, LibraryCleanupOptions{MediaRoot: f.root}); !errors.Is(err, failure) {
+		t.Fatalf("cleanup preview error = %v, want %v", err, failure)
 	}
 	_, plan := previewCleanup(t, f.engine(t), LibraryCleanupOptions{MediaRoot: f.root})
 	if _, err := engine.CleanupLibrary(ctx, LibraryCleanupOptions{
 		MediaRoot: f.root, Apply: true, Plan: plan,
-	}); err == nil {
-		t.Fatal("cleanup apply swallowed a save intent lookup error")
+	}); !errors.Is(err, failure) {
+		t.Fatalf("cleanup apply error = %v, want %v", err, failure)
 	}
 	if _, statErr := os.Stat(f.neighbourStrm); statErr != nil {
 		t.Fatalf("failed lookup must not delete any file: %v", statErr)

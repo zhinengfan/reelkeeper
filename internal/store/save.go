@@ -135,12 +135,7 @@ func (s *Store) ListSaveIntents(ctx context.Context, tmdbID int64, includeCancel
 	return querySaveIntents(ctx, s.db, where, tmdbID, tmdbID)
 }
 
-// ListTitleSaveIntents reads the intents used to protect this registry title.
 // An orphaned artifact has no known media type, so keep same-ID protection.
-func (s *Store) ListTitleSaveIntents(ctx context.Context, tmdbID int64) ([]registry.LocalSaveIntent, error) {
-	return listTitleSaveIntents(ctx, s.db, tmdbID)
-}
-
 func listTitleSaveIntents(ctx context.Context, db queryer, tmdbID int64) ([]registry.LocalSaveIntent, error) {
 	return querySaveIntents(ctx, db, `tmdb_id = ? AND state <> 'canceled'
   AND NOT EXISTS (

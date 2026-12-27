@@ -13,6 +13,7 @@ import (
 	"testing"
 
 	"github.com/zhinengfan/reelkeeper/internal/registry"
+	"github.com/zhinengfan/reelkeeper/internal/store"
 )
 
 func saveIntentRow(tmdbID int64, scope string, season, episode *int, mode, state string, canceledAt *int64) registry.LocalSaveIntent {
@@ -55,26 +56,13 @@ VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)`,
 	}
 }
 
-// failingSaveIntentStore makes the narrow capability return an error while all
-// other store methods still work. The engine must never treat that as "no
-// intent".
 type failingSaveIntentStore struct {
-	Store
+	*store.Store
 	err error
 }
 
-func (s *failingSaveIntentStore) ListTitleSaveIntents(context.Context, int64) ([]registry.LocalSaveIntent, error) {
-	return nil, s.err
-}
-
-// Keep the other optional cleanup capabilities available so a test reaches the
-// intent check instead of stopping at a missing store method.
-func (s *failingSaveIntentStore) DeleteArtifactChecked(ctx context.Context, expected registry.Artifact) (bool, error) {
-	return s.Store.(artifactDeleter).DeleteArtifactChecked(ctx, expected)
-}
-
-func (s *failingSaveIntentStore) ResetEpisodeMaterialized(ctx context.Context, tmdbID int64, season, episode int) (bool, error) {
-	return s.Store.(episodeStateCorrector).ResetEpisodeMaterialized(ctx, tmdbID, season, episode)
+func (s *failingSaveIntentStore) SaveProtected(context.Context, int64, int, int) (bool, error) {
+	return false, s.err
 }
 
 func (env *testEnv) failingEngine(err error) *Engine {
@@ -224,21 +212,22 @@ func TestStalePruneSaveIntentLookupErrorFailsClosed(t *testing.T) {
 	env := newTestEnv(t, enabledPruneRules)
 	id := int64(8501)
 	seedStaleSaveIntentTitle(t, env, id)
-	engine := env.failingEngine(errors.New("registry read failed"))
+	failure := errors.New("registry read failed")
+	engine := env.failingEngine(failure)
 
-	if _, err := engine.PruneStale(ctx); err == nil {
-		t.Fatal("PruneStale swallowed a save intent lookup error")
+	if _, err := engine.PruneStale(ctx); !errors.Is(err, failure) {
+		t.Fatalf("PruneStale error = %v, want %v", err, failure)
 	}
 	if state := env.state(t, id); state != registry.StateStale {
 		t.Fatalf("title %d state = %s after lookup error, want Stale", id, state)
 	}
 
 	step, err := engine.Advance(ctx, id)
-	if step == nil || step.Action != ActionBlocked || step.Err == nil {
+	if step == nil || step.Action != ActionBlocked || !errors.Is(step.Err, failure) {
 		t.Fatalf("auto step = %+v (err %v), want a blocked step", step, err)
 	}
-	if err == nil {
-		t.Fatal("Advance swallowed a save intent lookup error")
+	if !errors.Is(err, failure) {
+		t.Fatalf("Advance error = %v, want %v", err, failure)
 	}
 	if state := env.state(t, id); state != registry.StateStale {
 		t.Fatalf("auto marked title %d as %s after lookup error", id, state)

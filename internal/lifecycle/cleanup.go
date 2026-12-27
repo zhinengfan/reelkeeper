@@ -420,7 +420,7 @@ func protectActionsBySaveIntent(ctx context.Context, st Store, report *LibraryCl
 		default:
 			continue
 		}
-		protected, err := saveIntentProtects(ctx, st, action.TMDBID, action.Season, action.Episode)
+		protected, err := st.SaveProtected(ctx, action.TMDBID, action.Season, action.Episode)
 		if err != nil {
 			return fmt.Errorf("library cleanup: %s: %w", ReasonSaveIntentLookupError, err)
 		}
@@ -740,7 +740,7 @@ func (p *cleanupPlan) applyDeletes(ctx context.Context) {
 		}
 		// Re-read at apply time: an intent created after preview must stop the
 		// delete; a failed read must never be treated as "no intent".
-		intentProtected, intentErr := saveIntentProtects(ctx, p.store, action.TMDBID, action.Season, action.Episode)
+		intentProtected, intentErr := p.store.SaveProtected(ctx, action.TMDBID, action.Season, action.Episode)
 		if intentErr != nil {
 			p.failAction(action, ReasonSaveIntentLookupError+": "+intentErr.Error())
 			p.deleteOutcome[action.ArtifactID] = "failed"
@@ -872,7 +872,7 @@ func (p *cleanupPlan) applyRemovals(ctx context.Context) {
 			p.skipAction(action, "title no longer Pruned (now "+orUnknown(state)+"), kept registration")
 			continue
 		}
-		intentProtected, intentErr := saveIntentProtects(ctx, p.store, action.TMDBID, action.Season, action.Episode)
+		intentProtected, intentErr := p.store.SaveProtected(ctx, action.TMDBID, action.Season, action.Episode)
 		if intentErr != nil {
 			p.failAction(action, ReasonSaveIntentLookupError+": "+intentErr.Error())
 			continue
@@ -932,7 +932,7 @@ func (p *cleanupPlan) applyResets(ctx context.Context) {
 			p.failAction(action, "store cannot reset episode status (ResetEpisodeMaterialized)")
 			continue
 		}
-		intentProtected, intentErr := saveIntentProtects(ctx, p.store, action.TMDBID, action.Season, action.Episode)
+		intentProtected, intentErr := p.store.SaveProtected(ctx, action.TMDBID, action.Season, action.Episode)
 		if intentErr != nil {
 			p.failAction(action, ReasonSaveIntentLookupError+": "+intentErr.Error())
 			continue

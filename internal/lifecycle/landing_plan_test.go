@@ -348,6 +348,38 @@ func TestSavePlansOnlyForExplicitOnIntent(t *testing.T) {
 	}
 }
 
+func TestLandingRequiresRegisteredLocalVideoKindForMKV(t *testing.T) {
+	const id = 799
+	ctx := context.Background()
+	env := newTestEnv(t, defaultRules)
+	env.seedTitle(t, id, registry.StateSourced, "本地视频")
+	env.seedCoordSource(t, id, "bt", "fixture", 1, 1, 10)
+	reports := &fixtureReports{reports: map[int64]download.PlanReport{id: {Considered: 1}}}
+	engine := env.newEngine(WithLandingReports(reports))
+
+	row := registry.Artifact{
+		TMDBID: int64Ptr(id), Season: intPtr(1), Episode: intPtr(1),
+		Path: stringPtr(filepath.Join(env.dir, "unknown.mkv")), Format: stringPtr("mkv"),
+	}
+	writeFile(t, *row.Path, "fixture")
+	if err := env.st.WriteArtifact(ctx, &row); err != nil {
+		t.Fatal(err)
+	}
+	path := filepath.Join(env.dir, "S01E01.mkv")
+	writeFile(t, path, "fixture")
+	if step, err := engine.Advance(ctx, id); err != nil || step.Reason != ReasonDownloadWaiting || env.state(t, id) != registry.StateSourced {
+		t.Fatalf("missing kind or unregistered file counted as landed: step=%+v err=%v", step, err)
+	}
+
+	row.Path, row.Kind = &path, stringPtr(" Mp4 ")
+	if err := env.st.WriteArtifact(ctx, &row); err != nil {
+		t.Fatal(err)
+	}
+	if step, err := engine.Advance(ctx, id); err != nil || step.To != registry.StateMaterialized || env.state(t, id) != registry.StateMaterialized {
+		t.Fatalf("registered MKV did not land: step=%+v err=%v", step, err)
+	}
+}
+
 func TestLandingRequiresVerifiedEpisodeFile(t *testing.T) {
 	for _, kind := range []string{"pan", "bt"} {
 		for _, tc := range []struct {

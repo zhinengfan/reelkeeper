@@ -90,6 +90,11 @@ func TestFavoriteRemovalStillProtectsStaleTitle(t *testing.T) {
 	if err != nil || len(report.Marked) != 0 || len(report.Skipped) != 1 || report.Skipped[0].Reason != ReasonSaveIntentProtected {
 		t.Fatalf("pruned retained title: %+v %v", report, err)
 	}
+	engine := New(struct{ Store }{env.st}, env.rules, WithUserStates(env.aux), WithArtifacts(env.aux))
+	step, err := engine.Advance(ctx, id)
+	if err != nil || step.Action != ActionNoop || step.To != registry.StateStale || !strings.Contains(step.Detail, ReasonSaveIntentProtected) {
+		t.Fatalf("auto prune missed retained file after favorite removal: step=%+v err=%v", step, err)
+	}
 	if err := env.st.TransitionTitle(ctx, id, registry.StatePruned); !errors.Is(err, store.ErrSaveIntentProtected) {
 		t.Fatalf("unprotected transition: %v", err)
 	}

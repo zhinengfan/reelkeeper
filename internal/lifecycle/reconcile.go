@@ -753,11 +753,9 @@ func (e *Engine) PruneStaleWith(ctx context.Context, opts StalePruneOptions) (*S
 // synced user_state, then a lifecycle.prune rule that says prune for a kind=mp4 artifact.
 // Missing user_state is treated as "may be a favorite we do not know about" and kept.
 //
-// An explicit active save intent at any scope keeps the whole title out of this terminal
-// transition; a failed intent read fails closed and is returned to the caller, never
-// treated as "no intent".
+// Protection on any episode blocks the terminal transition for the whole title.
 func (e *Engine) stalePruneEligibility(ctx context.Context, title *registry.Title) (bool, string, error) {
-	protected, intentErr := saveIntentProtectsTitle(ctx, e.store, title.TMDBID)
+	protected, intentErr := e.store.SaveProtected(ctx, title.TMDBID, 0, 0)
 	if intentErr != nil {
 		return false, "", fmt.Errorf("save intent protection check: %w", intentErr)
 	}
@@ -784,21 +782,21 @@ func (e *Engine) stalePruneEligibility(ctx context.Context, title *registry.Titl
 	if artifactsErr != nil {
 		return false, "", fmt.Errorf("list artifacts: %w", artifactsErr)
 	}
-	mp4 := 0
+	hasLocalVideo := false
 	for i := range artifacts {
 		artifact := artifacts[i]
-		if artifact.Kind == nil || !strings.EqualFold(strings.TrimSpace(*artifact.Kind), "mp4") {
+		if !artifactKindIsLocalVideo(artifact.Kind) {
 			continue
 		}
-		mp4++
+		hasLocalVideo = true
 		// ShouldPrune also enforces applies_to; the kind filter keeps the skip
 		// reason accurate and matches lifecycle.PruneReport's wording.
 		if e.rules.ShouldPrune(&artifact, &user) {
 			return true, fmt.Sprintf("lifecycle.prune rule matched mp4 artifact %s", derefString(artifact.Path)), nil
 		}
 	}
-	if mp4 == 0 {
-		return false, "no mp4 artifact (only local mp4 files qualify, excluding strm and cloud mounts)", nil
+	if !hasLocalVideo {
+		return false, "no mp4 artifact (only registered local videos qualify, excluding strm and cloud mounts)", nil
 	}
 	return false, "mp4 artifact exists but no lifecycle.prune rule asked to prune it (a keep rule matched or no rule matched)", nil
 }
