@@ -76,7 +76,9 @@ func (m *maintainer) run(ctx context.Context) (*pipeline.MaintainReport, error) 
 	report := &pipeline.MaintainReport{Limit: m.opts.limit, Reasons: map[string]int{}}
 	seed := m.roundSeed(ctx)
 	m.state.begin(seed)
-	pending, metadata, err := m.candidates(ctx, report)
+	// A due metadata check does not end search backoff unless it changes the gaps.
+	cooling := make(map[seasonKey]seasonHistory)
+	pending, metadata, err := m.candidates(ctx, report, cooling)
 	if err != nil {
 		return nil, err
 	}
@@ -98,13 +100,15 @@ func (m *maintainer) run(ctx context.Context) (*pipeline.MaintainReport, error) 
 				continue
 			}
 			if before.waiting(c, m.state.now(), m.state.recovered) {
-				before.recordCooling(report)
+				cooling[c.key()] = before
 				continue
 			}
+			delete(cooling, c.key())
 			pending = append(pending, c)
 			continue
 		}
 		if len(c.missing) == 0 {
+			delete(cooling, c.key())
 			if idx >= 0 {
 				pending = slices.Delete(pending, idx, idx+1)
 			}
@@ -118,6 +122,9 @@ func (m *maintainer) run(ctx context.Context) (*pipeline.MaintainReport, error) 
 			row.RetryAt = &before.metadataDue
 		}
 		checks = append(checks, row)
+	}
+	for _, history := range cooling {
+		history.recordCooling(report)
 	}
 	favorites, others, deferred := pickMaintainWindow(pending, m.opts.limit, seed)
 	report.Deferred = deferred
@@ -188,7 +195,7 @@ func addMaintainRow(report *pipeline.MaintainReport, row pipeline.MaintainRow) {
 
 // Inventory reads episodes, artifacts, favorites and active withdrawals in
 // one transaction. Each title offers its least recently visited pending season.
-func (m *maintainer) candidates(ctx context.Context, report *pipeline.MaintainReport) (pending, metadata []maintainCandidate, err error) {
+func (m *maintainer) candidates(ctx context.Context, report *pipeline.MaintainReport, cooling map[seasonKey]seasonHistory) (pending, metadata []maintainCandidate, err error) {
 	items, err := m.stack.store.Inventory(ctx, "", false)
 	if err != nil {
 		return nil, nil, fmt.Errorf("read maintenance inventory: %w", err)
@@ -233,6 +240,7 @@ func (m *maintainer) candidates(ctx context.Context, report *pipeline.MaintainRe
 			lastVisit = max(lastVisit, h.last)
 			if h.waiting(c, now, m.state.recovered) {
 				if h.recheckMetadata(now) {
+					cooling[c.key()] = h
 					due = append(due, c)
 					continue
 				}
