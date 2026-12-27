@@ -26,11 +26,17 @@ type prowlarrStatus struct {
 // Discovery must positively identify an enabled torrent indexer. A failed
 // health check permits only those IDs and leaves a diagnostic in the receipt.
 func (c *ProwlarrClient) discover(ctx context.Context) []sourceRun {
+	var discovery sourceRun
+	discovery.Stage = "indexers"
+	release, err := acquireSearchSlot(ctx)
+	if err != nil {
+		discovery.skipBudget(err)
+		return []sourceRun{discovery}
+	}
+	defer release()
 	deadline, _ := ctx.Deadline()
 	ctx, cancel := context.WithTimeout(ctx, min(3*time.Second, time.Until(deadline)/3))
 	defer cancel()
-	var discovery sourceRun
-	discovery.Stage = "indexers"
 	indexers, err := prowlarrList[prowlarrIndexer](ctx, c, "indexer")
 	if err != nil {
 		discovery.fail(err)
@@ -139,7 +145,7 @@ func (h *indexerHealth) schedule(runs []sourceRun) []*sourceRun {
 	return append(pending[start:], pending[:start]...)
 }
 
-func (h *indexerHealth) record(pending []*sourceRun) {
+func (h *indexerHealth) record(pending []*sourceRun, stopErr error) {
 	if len(pending) == 0 {
 		return
 	}
@@ -151,7 +157,7 @@ func (h *indexerHealth) record(pending []*sourceRun) {
 			if h.nextID == 0 {
 				h.nextID = r.IndexerID
 			}
-			r.Status, r.Reason, r.err = SourceSkipped, "search_budget", errSearchBudget
+			r.skipBudget(stopErr)
 			continue
 		}
 		if r.err == nil {
@@ -180,7 +186,7 @@ func (c *ProwlarrClient) SearchWithStatus(ctx context.Context, queries []string,
 	if len(queries) == 0 {
 		return SearchResult{Status: SearchFailed}, ErrSearchFailed
 	}
-	ctx, cancel := searchContext(ctx)
+	ctx, cancel := WithSearchBudget(ctx)
 	defer cancel()
 	runs := c.discover(ctx)
 	pending := c.health.schedule(runs)
@@ -192,10 +198,16 @@ launch:
 		case <-ctx.Done():
 			break launch
 		}
+		release, err := acquireSearchSlot(ctx)
+		if err != nil {
+			<-c.slots
+			break
+		}
 		wg.Add(1)
 		go func() {
 			defer wg.Done()
 			defer func() { <-c.slots }()
+			defer release()
 			if ctx.Err() != nil {
 				return
 			}
@@ -205,6 +217,6 @@ launch:
 		}()
 	}
 	wg.Wait()
-	c.health.record(pending)
+	c.health.record(pending, ctx.Err())
 	return searchResult(queries, runs, observe)
 }

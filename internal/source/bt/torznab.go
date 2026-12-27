@@ -165,11 +165,17 @@ func (c *TorznabClient) SearchWithStatus(ctx context.Context, queries []string, 
 	if len(queries) == 0 {
 		return SearchResult{Status: SearchFailed}, ErrSearchFailed
 	}
-	ctx, cancel := searchContext(ctx)
+	ctx, cancel := WithSearchBudget(ctx)
 	defer cancel()
+	run := sourceRun{SourceStatus: SourceStatus{Stage: "caps", Aggregate: c.aggregate}}
+	release, err := acquireSearchSlot(ctx)
+	if err != nil {
+		run.skipBudget(err)
+		return searchResult(queries, []sourceRun{run}, observe)
+	}
+	defer release()
 	ctx, stop := context.WithTimeout(ctx, sourceTimeout)
 	defer stop()
-	run := sourceRun{SourceStatus: SourceStatus{Stage: "caps", Aggregate: c.aggregate}}
 	var caps torznabCaps
 	if err := c.get(ctx, url.Values{"t": {"caps"}}, &caps); err != nil {
 		run.fail(err)

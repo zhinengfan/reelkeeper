@@ -58,12 +58,33 @@ var (
 	errUnsupportedSearch = errors.New("bt: unsupported search")
 )
 
-func searchContext(ctx context.Context) (context.Context, context.CancelFunc) {
+type searchSlotsKey struct{}
+
+// WithSearchBudget shares four slots and one deadline across a round. Nested
+// searches inherit the deadline so they don't reserve manifest time twice.
+func WithSearchBudget(ctx context.Context) (context.Context, context.CancelFunc) {
+	if ctx.Value(searchSlotsKey{}) != nil {
+		return context.WithCancel(ctx)
+	}
 	budget := SearchBudget
 	if deadline, ok := ctx.Deadline(); ok {
 		budget = min(budget, time.Until(deadline))
 	}
+	ctx = context.WithValue(ctx, searchSlotsKey{}, make(chan struct{}, 4))
 	return context.WithTimeout(ctx, budget-min(manifestReserve, budget/4))
+}
+
+func acquireSearchSlot(ctx context.Context) (func(), error) {
+	slots := ctx.Value(searchSlotsKey{}).(chan struct{})
+	select {
+	case slots <- struct{}{}:
+		if ctx.Err() == nil {
+			return func() { <-slots }, nil
+		}
+		<-slots
+	case <-ctx.Done():
+	}
+	return nil, ctx.Err()
 }
 
 func searchReason(err error) string {
@@ -97,6 +118,13 @@ type sourceRun struct {
 	groups   [][]Release
 	failedAt int
 	err      error
+}
+
+func (s *sourceRun) skipBudget(err error) {
+	s.Status, s.Reason, s.err = SourceSkipped, "search_budget", err
+	if errors.Is(err, context.Canceled) {
+		s.Reason = "canceled"
+	}
 }
 
 func (s *sourceRun) fail(err error) {

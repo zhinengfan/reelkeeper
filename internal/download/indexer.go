@@ -28,29 +28,23 @@ func (indexes Indexers) Search(ctx context.Context, query SearchQuery) ([]Candid
 	}
 	type result struct {
 		queries []queryResult
-		receipt *bt.SearchResult
+		receipt bt.SearchResult
 		offers  []Candidate
 		err     error
 	}
+	ctx, cancel := bt.WithSearchBudget(ctx)
+	defer cancel()
 	results := make([]result, len(indexes))
 	var group sync.WaitGroup
-	slots := make(chan struct{}, 4)
 	for i, index := range indexes {
 		group.Add(1)
 		go func() {
 			defer group.Done()
-			select {
-			case slots <- struct{}{}:
-				defer func() { <-slots }()
-			case <-ctx.Done():
-				results[i].err = ctx.Err()
-				return
-			}
 			q := query
 			q.Observe = func(text string, n int, err error) {
 				results[i].queries = append(results[i].queries, queryResult{text, n, err})
 			}
-			q.Receipt = func(_ string, receipt bt.SearchResult) { results[i].receipt = &receipt }
+			q.Receipt = func(_ string, receipt bt.SearchResult) { results[i].receipt = receipt }
 			results[i].offers, results[i].err = index.Search(ctx, q)
 		}()
 	}
@@ -64,10 +58,7 @@ func (indexes Indexers) Search(ctx context.Context, query SearchQuery) ([]Candid
 			}
 		}
 		if query.Receipt != nil {
-			if r.receipt == nil {
-				r.receipt = &bt.SearchResult{Status: bt.SearchFailed, Sources: []bt.SourceStatus{{Stage: "search", Status: bt.SearchFailed, Reason: "budget_exhausted"}}}
-			}
-			query.Receipt(indexes[i].ID, *r.receipt)
+			query.Receipt(indexes[i].ID, r.receipt)
 		}
 		offers = append(offers, r.offers...)
 		if r.err != nil {
