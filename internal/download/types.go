@@ -66,6 +66,7 @@ type Store interface {
 	ListJobs(context.Context, store.JobFilter) ([]registry.DownloadJob, error)
 	GetJob(context.Context, int64) (registry.DownloadJob, error)
 	CreateJob(context.Context, registry.DownloadJob) (registry.DownloadJob, error)
+	CreateAgentJob(context.Context, registry.DownloadJob) (registry.DownloadJob, error)
 	TransitionJob(context.Context, int64, int64, registry.JobState, registry.JobTransition) (registry.DownloadJob, error)
 	AppendEvent(context.Context, string, any) error
 	AppendDownloadPlan(context.Context, string, any) error

@@ -59,3 +59,24 @@ func TestLocalTorrentBypassesOnlyTheManualSeederFloor(t *testing.T) {
 		t.Fatalf("searches=%d submits=%d", f.adapter.search, f.adapter.submit)
 	}
 }
+
+func TestAgentTorrentChecksLiveSelectionBeforeSending(t *testing.T) {
+	f, a := packFixture(t)
+	a.addPack(t, f, "A", 11, 14)
+	req := ManualRequest{TMDBID: 101, Season: 1, Episodes: []int{12}, Torrent: a.candidates[0].Payload,
+		RestrictedAgent: true, AcceptUnknownSeeders: true}
+	batch, err := f.runner(t).PlanEpisodes(f.ctx, f.now, req)
+	if err != nil || len(batch.Plans) != 1 || !batch.Plans[0].Created {
+		t.Fatalf("queue handoff: %v", err)
+	}
+	a.unsupported = true
+	id := batch.Plans[0].Job.ID
+	for range 4 {
+		if _, _, err := f.runner(t).AdvanceJob(f.ctx, id); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if a.submit != 0 {
+		t.Fatal("submitted pack to a downloader without selection support")
+	}
+}

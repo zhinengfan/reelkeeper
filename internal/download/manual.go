@@ -33,6 +33,7 @@ type ManualRequest struct {
 	ShareRef             string `json:"-"`
 	File                 string `json:"-"`
 	LocalPreview         bool
+	RestrictedAgent      bool
 	Torrent              []byte `json:"-"`
 	AcceptUnknownSeeders bool
 	TMDBID               int64
@@ -170,6 +171,13 @@ func (r *Runner) planManual(ctx context.Context, now time.Time, req ManualReques
 	if err != nil {
 		return batch, err
 	}
+	var intents []registry.LocalSaveIntent
+	if req.RestrictedAgent {
+		intents, err = r.cfg.Store.ListSaveIntents(ctx, req.TMDBID, false)
+		if err != nil {
+			return batch, err
+		}
+	}
 	var needs []searchNeed
 	var skipped []decision.Episode
 	for _, ep := range episodes {
@@ -180,6 +188,9 @@ func (r *Runner) planManual(ctx context.Context, now time.Time, req ManualReques
 		quality := gate.quality.Preferred
 		blocked = gate.blocked
 		item := ManualPlan{ManualEpisode: ManualEpisode{TMDBID: req.TMDBID, Season: req.Season, Episode: ep, TargetQuality: quality, MinQuality: gate.quality.Minimum, Titles: titles, AliasSources: sources}, LocalQuality: gate.localQuality, SkipReason: gate.skip}
+		if req.RestrictedAgent && registry.BlocksAgentRequest(intents, req.TMDBID, req.Season, ep) {
+			item.SkipReason = "intent_not_active_on"
+		}
 		if item.SkipReason == "" {
 			job := registry.DownloadJob{
 				MediaType: "tv", TMDBID: req.TMDBID, Season: intPtr(req.Season), Episode: intPtr(ep),
@@ -197,7 +208,7 @@ func (r *Runner) planManual(ctx context.Context, now time.Time, req ManualReques
 			auth.localQuality = item.LocalQuality
 			auth.quality = auth.currentQuality(item.Job, nil)
 			item.MinQuality = auth.quality.Minimum
-			needs = append(needs, searchNeed{job: item.Job, auth: auth})
+			needs = append(needs, searchNeed{job: item.Job, auth: auth, localPreview: req.RestrictedAgent})
 			item.Job = registry.DownloadJob{}
 		}
 		batch.Plans = append(batch.Plans, item)
@@ -268,8 +279,12 @@ func (r *Runner) manualEpisode(ctx context.Context, req ManualRequest, job regis
 		item.Job = job
 		return nil
 	}
+	create := r.cfg.Store.CreateJob
+	if req.RestrictedAgent {
+		create = r.cfg.Store.CreateAgentJob
+	}
 	var err error
-	item.Job, err = r.cfg.Store.CreateJob(ctx, job)
+	item.Job, err = create(ctx, job)
 	if errors.Is(err, store.ErrExists) {
 		item.SkipReason = "active_job"
 		return nil

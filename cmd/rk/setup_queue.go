@@ -290,7 +290,7 @@ func (a *setupApplication) submit(ctx context.Context, base *rules.Snapshot, st 
 		return nil
 	}
 	key := episodeKey(d)
-	req := download.ManualRequest{TMDBID: d.TMDBID, Season: d.Season, DryRun: rec == nil, LocalPreview: d.InboxID == ""}
+	req := download.ManualRequest{TMDBID: d.TMDBID, Season: d.Season, DryRun: rec == nil, LocalPreview: d.InboxID == "", RestrictedAgent: true}
 	var planned bool
 	if d.InboxID == "" {
 		planned, req.Episodes, err = agentSubmitScope(ctx, st, key)
@@ -357,6 +357,10 @@ func (a *setupApplication) submit(ctx context.Context, base *rules.Snapshot, st 
 }
 
 func addManualPlans(out *panel.AgentReport, batch download.ManualBatch, err error) {
+	if errors.Is(err, download.ErrTorrentSelection) {
+		out.Reason = "torrent_selection_invalid"
+		return
+	}
 	if err != nil && !errors.Is(err, download.ErrAuthorization) && !errors.Is(err, download.ErrUnsupported) {
 		out.Reason = "plan_failed"
 	}
@@ -365,6 +369,9 @@ func addManualPlans(out *panel.AgentReport, batch download.ManualBatch, err erro
 			if out.Count == 0 && out.Reason == "" {
 				out.Reason = p.SkipReason
 			}
+			continue
+		}
+		if err != nil && p.Job.ID == 0 {
 			continue
 		}
 		if out.Count == 0 {

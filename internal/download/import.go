@@ -15,6 +15,8 @@ import (
 
 const MaxTorrentBytes = 16 << 20
 
+var ErrTorrentSelection = errors.New("download: torrent does not cover the eligible selection")
+
 type ImportFile struct {
 	Name     string `json:"name"`
 	Bytes    int64  `json:"bytes"`
@@ -90,11 +92,11 @@ func (r *Runner) importTorrent(ctx context.Context, now time.Time, req ManualReq
 		ep := byName[file.Name]
 		batch.Files = append(batch.Files, ImportFile{Name: decision.DisplayName(file.Name), Bytes: file.Size, Episode: ep, Selected: chosen[ep]})
 	}
-	if req.DryRun {
+	if req.DryRun && !req.RestrictedAgent {
 		return batch, nil
 	}
 	if len(chosen) == 0 {
-		return batch, errors.New("download: torrent has no eligible selected files; preview the selection before importing")
+		return batch, ErrTorrentSelection
 	}
 	var episodes []int
 	for _, item := range batch.Plans {
@@ -102,9 +104,12 @@ func (r *Runner) importTorrent(ctx context.Context, now time.Time, req ManualReq
 			continue
 		}
 		if !chosen[item.Episode] {
-			return batch, fmt.Errorf("download: episode %d is not eligible in this torrent", item.Episode)
+			return batch, fmt.Errorf("%w: episode %d is not eligible in this torrent", ErrTorrentSelection, item.Episode)
 		}
 		episodes = append(episodes, item.Episode)
+	}
+	if req.DryRun {
+		return batch, nil
 	}
 	stored, err := r.cfg.Payloads.Put(ctx, "import", req.Torrent)
 	if err != nil {

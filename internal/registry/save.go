@@ -205,6 +205,12 @@ func (intent LocalSaveIntent) covers(tmdbID int64, season, episode int) bool {
 	}
 }
 
+// A one-off request from the restricted Agent cannot override a pause or an off decision.
+func BlocksAgentRequest(intents []LocalSaveIntent, tmdbID int64, season, episode int) bool {
+	intent, found := ResolveSaveIntent(intents, "tv", tmdbID, season, episode)
+	return found && !SaveIntentProtecting(&intent)
+}
+
 // SaveIntentsCover reports whether any live intent covers the coordinate.
 func SaveIntentsCover(intents []LocalSaveIntent, tmdbID int64, season, episode int) bool {
 	for i := range intents {

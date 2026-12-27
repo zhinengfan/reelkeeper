@@ -5,6 +5,7 @@ package main
 import (
 	"bytes"
 	"context"
+	"crypto/sha256"
 	"encoding/json"
 	"fmt"
 	"io"
@@ -571,5 +572,99 @@ func agentCheck(t *testing.T, bin string) {
 	replay := cli.change(t, nil, "apply", rev, "check-one", draft)
 	if replay.State != queued.State || c.snapshot().Download.Last != 0 || env.feiniu.count() != 2*start || len(c.check) != 0 {
 		t.Fatal("replayed a check or woke a disabled stage")
+	}
+}
+
+func TestRestrictedAgentInboxSelection(t *testing.T) {
+	bin := buildAgentCLI(t)
+	for _, tc := range []struct {
+		name          string
+		episode, want int
+	}{
+		{"paused", 1, 0},
+		{"off", 1, 0},
+		{"wrong_episode", 1, 0},
+		{"season_missing_file", 0, 0},
+		{"season_with_pause", 0, 1},
+		{"changed_after_preview", 1, 0},
+		{"allowed", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ctx := t.Context()
+			a, _, services := agentFixture(t)
+			st := agentEpisodes(t, a)
+			if tc.name == "season_with_pause" {
+				applySetup(t, a, changeSetup(t, a, "packs", setup.Draft{Saving: &setup.Saving{
+					Manual: true, Intent: true, Packs: true, Kinds: []string{"bt"}, Preferred: "2160p", Minimum: "1080p",
+				}}))
+			}
+			cli, _ := startAgentSocket(t, bin, a)
+			rev := cli.call(t, nil, "", "status").Revision
+			pause := func() {
+				i, err := st.CreateSaveIntent(ctx, registry.LocalSaveIntent{TMDBID: 53, MediaType: "tv",
+					Scope: registry.SaveScopeEpisode, Season: intPtrCLI(2), Episode: intPtrCLI(1), Mode: registry.SaveModeOn, TargetQuality: "1080p"})
+				if err != nil {
+					t.Fatal(err)
+				}
+				if _, err := st.PauseSaveIntent(ctx, i.ID, i.Revision); err != nil {
+					t.Fatal(err)
+				}
+			}
+			episodes := []int{1}
+			switch tc.name {
+			case "season_with_pause":
+				episodes = append(episodes, 2)
+				pause()
+			case "paused":
+				pause()
+			case "off":
+				if _, err := st.CreateSaveOff(ctx, registry.SaveIntentKey{TMDBID: 53, MediaType: "tv", Scope: registry.SaveScopeEpisode, Season: 2, Episode: 1}); err != nil {
+					t.Fatal(err)
+				}
+			case "wrong_episode", "season_missing_file":
+				episodes = []int{2}
+			}
+			body := v3Torrent("1080p", episodes...).torrent
+			id := fmt.Sprintf("%x", sha256.Sum256(body))
+			inbox := filepath.Join(a.dir, "inbox")
+			if err := os.MkdirAll(inbox, 0700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(inbox, id+".torrent"), body, 0600); err != nil {
+				t.Fatal(err)
+			}
+			d, err := json.Marshal(panel.AgentDraft{Action: panel.ActionSubmit, TMDBID: 53, Season: 2, Episode: tc.episode,
+				InboxID: id, AcceptUnknownSeeders: true})
+			if err != nil {
+				t.Fatal(err)
+			}
+			before, counts := services.counts()
+			p := cli.change(t, nil, "preview", rev, "inbox", string(d))
+			if jobs, err := st.ListJobs(ctx, store.JobFilter{}); err != nil || len(jobs) != 0 {
+				t.Fatalf("preview changed queue: %v", err)
+			}
+			wantPreview := tc.want
+			if tc.name == "changed_after_preview" {
+				wantPreview = 1
+				pause()
+			}
+			r := cli.change(t, nil, "apply", rev, "inbox", string(d))
+			if p.Count != wantPreview || r.Count != tc.want || tc.want == 0 && (r.JobID != 0 || r.Reason == "") {
+				t.Fatalf("preview=%d/%s apply=%d/%s", p.Count, p.Reason, r.Count, r.Reason)
+			}
+			if again := cli.change(t, nil, "apply", rev, "inbox", string(d)); !reflect.DeepEqual(again, r) {
+				t.Fatal("replay returned a different result")
+			}
+			jobs, err := st.ListJobs(ctx, store.JobFilter{})
+			if err != nil || len(jobs) != tc.want {
+				t.Fatalf("jobs=%d err=%v", len(jobs), err)
+			}
+			if tc.want == 1 && (jobs[0].ID != r.JobID || *jobs[0].Episode != episodes[len(episodes)-1]) {
+				t.Fatal("unexpected episode queued")
+			}
+			if ps, qs := services.counts(); ps != before || !reflect.DeepEqual(qs, counts) {
+				t.Fatal("submission contacted a service")
+			}
+		})
 	}
 }

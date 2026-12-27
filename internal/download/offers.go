@@ -17,8 +17,9 @@ import (
 )
 
 type searchNeed struct {
-	job  registry.DownloadJob
-	auth jobAuthorization
+	localPreview bool
+	job          registry.DownloadJob
+	auth         jobAuthorization
 }
 type fileChoice struct {
 	candidate Candidate
@@ -160,6 +161,11 @@ func (r *Runner) assignFiles(ctx context.Context, p *searchPlan, needs []searchN
 		driver, ok := r.cfg.Adapter.(FileSelector)
 		if !ok {
 			return false
+		}
+		// An inbox preview only checks the local manifest. Execution checks
+		// the downloader's protocol version before submitting the pack.
+		if needs[0].localPreview {
+			return r.canUseBT()
 		}
 		supported, err := driver.SelectionSupported(ctx)
 		if err != nil {

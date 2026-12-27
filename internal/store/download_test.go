@@ -486,3 +486,20 @@ func TestRetryRechecksConsentAfterPreview(t *testing.T) {
 		})
 	}
 }
+
+func TestAgentJobRespectsLatestDecision(t *testing.T) {
+	s, ctx := newStore(t)
+	job := tvJob(8802, 2, 1, "1080p")
+	if _, err := s.CreateSaveOff(ctx, registry.SaveIntentKey{TMDBID: job.TMDBID, MediaType: "tv", Scope: registry.SaveScopeSeason, Season: 2}); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateAgentJob(ctx, job); !errors.Is(err, store.ErrVersionConflict) {
+		t.Fatalf("stale request passed a newer off decision: %v", err)
+	}
+	if _, err := s.CreateSaveIntent(ctx, intentRow(job.TMDBID, "episode", p(2), p(1))); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.CreateAgentJob(ctx, job); err != nil {
+		t.Fatalf("specific decision should allow the request: %v", err)
+	}
+}

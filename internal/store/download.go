@@ -46,6 +46,17 @@ AND ((j.id != ? AND `+activeJob+`) OR `+unresolvedJob+`) LIMIT 1`,
 
 // CreateJob preserves terminal jobs as history.
 func (s *Store) CreateJob(ctx context.Context, job registry.DownloadJob) (registry.DownloadJob, error) {
+	return s.createJob(ctx, job, false)
+}
+
+func (s *Store) CreateAgentJob(ctx context.Context, job registry.DownloadJob) (registry.DownloadJob, error) {
+	if job.MediaType != "tv" || job.Authorization != registry.JobAuthorizationManual || job.Season == nil || job.Episode == nil {
+		return registry.DownloadJob{}, ErrInvalidTransition
+	}
+	return s.createJob(ctx, job, true)
+}
+
+func (s *Store) createJob(ctx context.Context, job registry.DownloadJob, restricted bool) (registry.DownloadJob, error) {
 	if job.State == "" {
 		job.State = registry.JobRequested
 	}
@@ -97,6 +108,15 @@ func (s *Store) CreateJob(ctx context.Context, job registry.DownloadJob) (regist
 				return err
 			}
 			if d.Reason != "" || job.IntentID == nil || job.IntentRevision == nil || *job.IntentID != d.Intent.ID || *job.IntentRevision != d.Intent.Revision {
+				return ErrVersionConflict
+			}
+		}
+		if restricted {
+			intents, err := listTitleSaveIntents(ctx, tx, job.TMDBID)
+			if err != nil {
+				return err
+			}
+			if registry.BlocksAgentRequest(intents, job.TMDBID, *job.Season, *job.Episode) {
 				return ErrVersionConflict
 			}
 		}
