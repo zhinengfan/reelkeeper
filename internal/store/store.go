@@ -45,6 +45,9 @@ var pragmas = []string{
 // Open opens (and creates if missing) the registry database at path, applies
 // the PRAGMAs and initializes the schema of a new database.
 func Open(path string) (*Store, error) {
+	if err := checkWritableRegistry(path, true); err != nil {
+		return nil, err
+	}
 	db, err := sql.Open("sqlite", dataSourceName(path))
 	if err != nil {
 		return nil, fmt.Errorf("open store %q: %w", path, err)
@@ -73,6 +76,14 @@ func Open(path string) (*Store, error) {
 // OpenExisting opens a compatible registry for writes without creating or
 // migrating it if the data directory changed during a read-only preflight.
 func OpenExisting(ctx context.Context, path string) (*Store, error) {
+	if err := checkWritableRegistry(path, true); err != nil {
+		return nil, err
+	}
+	return openExisting(ctx, path)
+}
+
+// openExisting also serves the offline verifier inside a paused maintenance copy.
+func openExisting(ctx context.Context, path string) (*Store, error) {
 	absolute, err := filepath.Abs(path)
 	if err != nil {
 		return nil, err

@@ -7,11 +7,8 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	"net/url"
 	"os"
 	"time"
-
-	"modernc.org/sqlite"
 )
 
 func (r *SnapshotReport) create(ctx context.Context, path string, dirFD int) error {
@@ -48,24 +45,7 @@ func (r *SnapshotReport) create(ctx context.Context, path string, dirFD int) err
 	if err = markSnapshot(file); err != nil {
 		return err
 	}
-	dst := url.URL{Scheme: "file", Path: tmp, RawQuery: "mode=rw&_pragma=journal_mode(OFF)&_pragma=temp_store(2)"}
-	err = conn.Raw(func(driver any) error {
-		b, err := driver.(interface {
-			NewBackup(string) (*sqlite.Backup, error)
-		}).NewBackup(dst.String())
-		if err != nil {
-			return err
-		}
-		// Keep the read transaction pinned but let shutdown interrupt large copies.
-		for more := true; more && err == nil; {
-			if err = ctx.Err(); err != nil {
-				break
-			}
-			more, err = b.Step(256)
-		}
-		return errors.Join(err, b.Finish())
-	})
-	if err != nil {
+	if err = backupSQLite(ctx, conn, tmp); err != nil {
 		return err
 	}
 	if err = tx.Rollback(); err != nil {

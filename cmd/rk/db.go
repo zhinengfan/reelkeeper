@@ -23,7 +23,7 @@ func registryReadError(err error) error {
 
 func newDBCmd(opts *globalOptions) *cobra.Command {
 	db := &cobra.Command{Use: "db",
-		Short: "Check or snapshot the local registry"}
+		Short: "Check, snapshot or recover the local registry"}
 	check := &cobra.Command{
 		Use:   "check",
 		Short: "Check registry.db integrity without creating or migrating it",
@@ -82,7 +82,7 @@ func newDBCmd(opts *globalOptions) *cobra.Command {
 		},
 	}
 	snapshot.Flags().BoolVar(&list, "list", false, "List snapshots and space without creating or removing files")
-	db.AddCommand(check, snapshot, newPreflightCmd(opts))
+	db.AddCommand(check, snapshot, newPreflightCmd(opts), newDBMaintenanceCmd(opts))
 	return db
 }
 
