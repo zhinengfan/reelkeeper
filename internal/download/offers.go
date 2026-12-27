@@ -301,7 +301,7 @@ func (r *Runner) manifestOffer(ctx context.Context, needs []searchNeed, c *Candi
 			d.FileQualities[ep] = label
 		}
 		reason := n.auth.quality.Rejection(label)
-		previous := previousRejection(rejected, n.job.ID, ep, c.ExternalID, file.Name)
+		previous := n.previousRejection(rejected, c, file)
 		switch {
 		case !ok && invalid[ep] != "":
 			d.Reasons[ep] = invalid[ep]
@@ -409,14 +409,29 @@ func releaseReason(c Candidate, titles []string, n searchNeed) string {
 	return candidatePolicyReason(c, a.config.MaxPackBytes())
 }
 
-func previousRejection(rejected []store.RejectedDownload, jobID int64, ep int, hash, name string) string {
-	for _, reject := range rejected {
-		if (reject.Reason == "invalid_media" || reject.JobID == jobID) && reject.Episode == ep && reject.Hash == hash && (name == "" || reject.Name == name) {
-			if reject.Reason == "invalid_media" || reject.Reason == "verification" {
-				return "verification_failed"
-			}
-			return reject.Reason
+func (n searchNeed) previousRejection(rejected []store.RejectedDownload, c *Candidate, file pack.File) string {
+	for _, prior := range rejected {
+		if prior.Episode != *n.job.Episode || prior.Hash != c.ExternalID || prior.Name != file.Name {
+			continue
 		}
+		if prior.JobID != n.job.ID {
+			// Some downloaders omit the index for a single file.
+			bound := prior.Index != nil && (*prior.Index >= 0 || *prior.Index == -1 && !c.Selective)
+			// An explicit import can recheck the same torrent in a new job.
+			if c.Imported || !bound || prior.Bytes != file.Size {
+				continue
+			}
+			q := n.auth.quality
+			below := prior.Reason == "verification" && prior.MeasuredWidth > 0 && prior.MeasuredHeight > 0 &&
+				(prior.MeasuredWidth < q.MinWidth || prior.MeasuredHeight < q.MinHeight)
+			if prior.Reason != "invalid_media" && !below {
+				continue
+			}
+		}
+		if prior.Reason == "invalid_media" || prior.Reason == "verification" {
+			return "verification_failed"
+		}
+		return prior.Reason
 	}
 	return ""
 }

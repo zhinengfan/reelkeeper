@@ -10,17 +10,30 @@ import (
 )
 
 type RejectedDownload struct {
-	Episode            int
-	JobID              int64
-	Hash, Name, Reason string
+	Episode                       int
+	JobID                         int64
+	Hash, Name, Reason            string
+	Bytes                         int64
+	Index                         *int
+	MeasuredWidth, MeasuredHeight int
 }
 
-// Only confirmed invalid media is excluded across jobs. Policy may change.
+// A successful recheck supersedes earlier rejections of that exact file.
+// Keep the original rows for download history.
 func (s *Store) RejectedDownloads(ctx context.Context, tmdb int64, season int) ([]RejectedDownload, error) {
-	rows, err := s.db.QueryContext(ctx, `SELECT DISTINCT e.episode, j.id, a.external_id, COALESCE(e.source_rel_path,''), COALESCE(e.error_class,'verification')
+	rows, err := s.db.QueryContext(ctx, `SELECT e.episode, j.id, a.external_id, e.source_rel_path, COALESCE(e.error_class,'verification_failed'),
+ COALESCE(e.bytes,0), e.source_file_index, `+s.measuredDimensions()+`
 FROM download_job j JOIN download_attempt a ON a.job_id=j.id
-JOIN download_attempt_episode e ON e.attempt_id=a.id
-WHERE j.tmdb_id=? AND e.season=? AND e.state='rejected' AND a.external_id IS NOT NULL`, tmdb, season)
+JOIN download_attempt_episode e ON e.attempt_id=a.id AND e.season=j.season AND e.episode=j.episode
+WHERE j.tmdb_id=? AND e.season=? AND a.downloader_kind='bt' AND e.state='rejected'
+ AND a.external_id IS NOT NULL AND e.source_rel_path!=''
+ AND NOT EXISTS (
+   SELECT 1 FROM download_attempt newer JOIN download_job nj ON nj.id=newer.job_id
+   JOIN download_attempt_episode f ON f.attempt_id=newer.id
+   WHERE newer.downloader_kind='bt' AND newer.external_id=a.external_id AND newer.id>a.id
+     AND nj.tmdb_id=j.tmdb_id AND f.season=e.season AND f.episode=e.episode
+     AND f.source_rel_path=e.source_rel_path AND f.bytes=e.bytes
+     AND f.state IN ('verified','published','registered','retired'))`, tmdb, season)
 	if err != nil {
 		return nil, err
 	}
@@ -28,7 +41,7 @@ WHERE j.tmdb_id=? AND e.season=? AND e.state='rejected' AND a.external_id IS NOT
 	var out []RejectedDownload
 	for rows.Next() {
 		var v RejectedDownload
-		if err := rows.Scan(&v.Episode, &v.JobID, &v.Hash, &v.Name, &v.Reason); err != nil {
+		if err := rows.Scan(&v.Episode, &v.JobID, &v.Hash, &v.Name, &v.Reason, &v.Bytes, &v.Index, &v.MeasuredWidth, &v.MeasuredHeight); err != nil {
 			return nil, err
 		}
 		out = append(out, v)

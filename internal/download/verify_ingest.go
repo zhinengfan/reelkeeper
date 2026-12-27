@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"time"
@@ -192,8 +193,7 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 			return r.waitForVerifier(ctx, job, authorization.config)
 		}
 		reason := verificationRejection(verification, err, digest)
-		class := mediaprobe.ClassOf(err)
-		if reason == "" && (attempt.IsDelivery() || class == mediaprobe.ClassProbeFailed || class == mediaprobe.ClassProbeMalformed) {
+		if (attempt.IsDelivery() && reason == "") || (!attempt.IsDelivery() && inconclusiveBTProbe(err)) {
 			if ledger.SHA256 == nil {
 				ledger.SHA256 = stringPtr(digest)
 				if err := r.cfg.Store.UpsertAttemptEpisode(ctx, ledger); err != nil {
@@ -215,6 +215,11 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 			return r.rejectFile(ctx, job, attempt, ledger, reason, r.handoff == nil)
 		}
 		if reason != "" && !attempt.IsDelivery() && (candidate.Manifest || job.UpgradeFrom != nil) {
+			unplayable := verification.VideoStreams < 1 || verification.AudioStreams < 1 || verification.DecodedFrames < 1
+			if mediaprobe.ClassOf(err) == mediaprobe.ClassDecodeFailed ||
+				verification.Complete && verification.Bytes == selected.Size && unplayable {
+				reason = "invalid_media"
+			}
 			return r.rejectFile(ctx, job, attempt, ledger, reason, candidate.Manifest)
 		}
 		return r.failStep(ctx, job, "verification", err.Error())
@@ -226,6 +231,20 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 	}
 	out, err := r.transition(ctx, job, registry.JobIngesting, registry.JobTransition{})
 	return out, "ingesting", err
+}
+
+func inconclusiveBTProbe(err error) bool {
+	switch mediaprobe.ClassOf(err) {
+	case mediaprobe.ClassProbeFailed, mediaprobe.ClassProbeMalformed:
+		return true
+	case mediaprobe.ClassDecodeFailed:
+		// A command killed at its own deadline may report only the signal.
+		var exit *exec.ExitError
+		var start *os.PathError
+		return errors.Is(err, context.DeadlineExceeded) || errors.Is(err, context.Canceled) ||
+			errors.As(err, &start) || errors.As(err, &exit) && exit.ExitCode() < 0
+	}
+	return false
 }
 
 func (r *Runner) waitForVerifier(ctx context.Context, job registry.DownloadJob, cfg rules.DownloadRules) (registry.DownloadJob, string, error) {
