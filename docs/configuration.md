@@ -4,7 +4,7 @@
 
 `rk` 按顺序选择 `--config`、环境变量 `RK_CONFIG`、默认目录 `/var/lib/reelkeeper`。Docker 镜像将 `RK_CONFIG` 设为 `/config`。命令行参数只在当前进程生效。
 
-使用 [Compose 串流部署](compose.md)时，在 NAS 的部署目录编辑 `config/` 下的文件。它们会挂载到容器的 `/config`。其他指南中的 `rk` 命令可以在部署目录加上 `docker compose exec reelkeeper` 前缀。例如，检查当前配置可以运行下面的命令。
+使用 [Compose 模板](compose.md)时，宿主机的 `data/config/` 对应容器的 `/data/config`，由模板指定 `RK_CONFIG`。可以先在面板完成设置，按需调整下表中的文件。其他指南中的 `rk` 命令可以在部署目录加上 `docker compose exec reelkeeper` 前缀。例如，检查当前配置可以运行下面的命令。
 
 ```bash
 docker compose exec reelkeeper rk rules validate
@@ -21,6 +21,9 @@ docker compose exec reelkeeper rk rules validate
 | [selection.cms.yaml](../configs/selection.cms.example.yaml)、[selection.bt.yaml](../configs/selection.bt.example.yaml)、[selection.pan.yaml](../configs/selection.pan.example.yaml) | 各类来源的候选筛选规则。 |
 | `registry.db` | SQLite 登记库，记录作品、分集、文件、任务和事件。 |
 | `downloads/` | 下载任务的私有文件、暂存内容和升级前保留的视频。 |
+| `credentials/` | 服务私有凭据和工具账号。配置文件中仅引用标识。单独保护和备份此目录。 |
+| `agent/`、`control/` | 受限 Agent 和管理员各自的本地套接字。只向 Agent 分享前者。 |
+| `db-snapshots/`、`runtime-health/` | 自动快照和业务健康记录。 |
 
 `rk rules validate` 检查配置。警告不会改变退出码。缺少 `registry.db` 时，先核对配置目录和容器挂载。`rk db check` 只检查已有数据库，不创建或升级数据库。
 
@@ -65,10 +68,12 @@ rk episode fetch --source pan --tmdb-id 123 --season 1 --episodes 2 --instance p
 
 | `rk serve` 参数 | 默认值 | 行为 |
 | --- | --- | --- |
-| `--auto-interval` | `15m` | 定期处理作品，可能联网并写入媒体库。设为 `0` 关闭。配置了 `discover` 来源或指定 `--auto-discover` 时，每轮先拉取列表。 |
+| `--auto-interval` | `15m` | 定期处理作品，可能联网并写入媒体库。显式 `0` 还会暂停自动收藏同步和新建保存计划。配置了 `discover` 来源或指定 `--auto-discover` 时，每轮先拉取列表。 |
 | `--download-interval` | 读取持久设置 | 未开自动保存时默认停用。显式 `0` 停止保存规划和下载执行，正值覆盖执行周期。 |
 
-单次运行 `rk auto` 会推进作品状态。`--dry-run` 预览时仍可能联网。`--discover` 启用发现，`--download` 启用 BT 规划和执行。示例规则默认关闭下载。
+在面板开启定时保存后，`automation.enabled` 为真。默认每 15 分钟同步收藏、每 15 分钟规划、每分钟推进任务，可分别调整。关闭面板不会暂停服务。使用 `rk panel open` 检查实际周期、阻塞原因和受部署管理的字段。启动参数优先于面板。
+
+单次运行 `rk auto` 会推进作品状态。`--dry-run` 预览时仍可能联网。`--discover` 启用发现，`--download` 推进已获准的保存计划和任务。示例规则默认关闭下载。
 
 ## 飞牛连接和签名
 
