@@ -1,0 +1,256 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>设置向导 · ReelKeeper</title>
+  <link rel="icon" href="/reel.svg" type="image/svg+xml">
+  <link rel="stylesheet" href="/panel.css">
+  <script type="module" src="/app.js"></script>
+</head>
+<body>
+  <header>
+    <div class="bar">
+      <div class="brand"><img src="/reel.svg" width="34" height="34" alt="">ReelKeeper</div>
+      <span class="caption">设置向导</span>
+      <div id="session" class="actions" hidden>
+        <span class="paired">已配对</span>
+        <button id="close">完成并关闭</button>
+      </div>
+    </div>
+  </header>
+  <main>
+    <noscript>请允许此页面运行 JavaScript，然后重新打开设置向导。</noscript>
+    <section id="start" class="entry">
+      <div class="intro">
+        <div class="art" aria-hidden="true">
+          <div class="film"><i></i><i></i><i></i></div>
+          <div class="nas"><img src="/reel.svg" width="70" height="70" alt=""><span></span></div>
+        </div>
+        <h2>管理你的媒体库</h2>
+        <p>在这里设置播放、保存和授权。日常操作交给 Agent，关闭面板后后台仍会运行。</p>
+      </div>
+      <div class="access">
+        <h1 id="welcome" tabindex="-1">正在连接面板…</h1>
+        <p id="access-message" role="status"></p>
+        <div id="instructions" hidden>
+          <p>在 NAS 的容器终端运行</p>
+          <div class="command"><code>rk panel open</code><button id="copy">复制命令</button></div>
+          <p class="hint">请使用终端显示的最新入口和配对码。重新打开会让旧码和会话失效。</p>
+        </div>
+        <form id="pair" autocomplete="off" hidden>
+          <label>一次性配对码
+            <input id="code" type="password" inputmode="numeric" pattern="[0-9]{8}" required
+                   autocomplete="off" placeholder="输入 8 位数字" aria-describedby="pair-hint">
+          </label>
+          <p id="pair-hint" class="hint">配对码最长 5 分钟有效，只能用一次。</p>
+          <button type="submit" class="primary">配对并进入</button>
+        </form>
+        <button id="retry" class="primary" hidden>重新连接</button>
+        <p class="origin" id="origin"></p>
+      </div>
+    </section>
+    <div id="workspace" hidden></div>
+    <div id="busy" role="status" hidden></div>
+  </main>
+  <dialog id="modal" aria-labelledby="dialog-title">
+    <h2 id="dialog-title"></h2>
+    <div id="dialog-body" tabindex="0"></div>
+    <div class="actions">
+      <button id="cancel">返回修改</button>
+      <button class="primary" id="confirm">确认并应用</button>
+    </div>
+  </dialog>
+
+  <template id="wizard">
+    <aside>
+      <nav aria-label="设置步骤">
+        <button><span>1</span>用途与目录</button>
+        <button><span>2</span>资源与账号</button>
+        <button><span>3</span>保存规则</button>
+        <button><span>4</span>测试与应用</button>
+      </nav>
+      <div class="side-note">
+        <div id="version"></div>
+        <button class="link" id="refresh">刷新状态</button>
+        <p>连续 15 分钟没有请求，面板会自动关闭。重新打开请在终端运行 <code>rk panel open</code>。</p>
+      </div>
+    </aside>
+    <div class="sheet">
+      <div id="notice" role="alert" tabindex="-1" hidden></div>
+      <div id="editor">
+        <section>
+          <h1 tabindex="-1">想怎么用 ReelKeeper？</h1>
+          <p>可以多选。这里的选择只展开相关设置，不会停用已有服务。</p>
+          <div class="choices">
+            <label>
+              <input type="checkbox" id="watch">
+              <span class="symbol play" aria-hidden="true"></span>
+              <strong>在线播放</strong>
+              <span>生成播放链接，用播放器或媒体服务器观看。</span>
+            </label>
+            <label>
+              <input type="checkbox" id="keep">
+              <span class="symbol save" aria-hidden="true"></span>
+              <strong>保存到本地</strong>
+              <span>接收已完成的文件，或用网盘和 BT 保存正片。</span>
+            </label>
+          </div>
+          <div id="media">
+            <h2>媒体目录</h2>
+            <label>媒体库根目录
+              <input name="media_root" data-path autocomplete="off" placeholder="/media/library">
+            </label>
+            <p class="hint">填写 ReelKeeper 能访问的绝对路径。请与配置目录、下载目录分开。</p>
+          </div>
+          <details id="metadata">
+            <summary>作品识别 <span>TMDB · 按需授权</span></summary>
+            <p>识别新作品、补充播出日期时使用。已有完整资料可跳过。</p>
+            <div class="credentials"></div>
+          </details>
+        </section>
+
+        <section hidden>
+          <h1 tabindex="-1">资源与账号</h1>
+          <p>只添加会用到的服务。凭据保存在服务私有目录，留空保留原值，失效后在这里更新。</p>
+          <div id="purpose-help" class="note" hidden>在第 1 步选择用途，或直接展开下面需要的设置。</div>
+          <details id="playback">
+            <summary>在线播放 <span>播放地址与 CMS</span></summary>
+            <label>播放器可访问的服务地址
+              <input name="serve_url" type="url" autocomplete="off" placeholder="https://play.example">
+            </label>
+            <p class="hint">使用播放器能访问的地址，不要填本机回环地址。请在播放器上另行验证播放。</p>
+            <div id="cms" class="instances"></div>
+          </details>
+          <div id="local-help" hidden>
+            <h2>接收文件</h2>
+            <p>已有完整文件可让 Agent 按集交接。使用网盘客户端时，在下方添加交接目录。</p>
+          </div>
+          <div id="legacy" class="note" hidden>
+            <label class="check"><input type="checkbox" name="migrate_bt">迁移旧版 BT 配置</label>
+            <p></p>
+          </div>
+          <details id="devices">
+            <summary>BT 下载器 <span>未添加</span></summary>
+            <p>交种子只需下载器。默认值只影响新任务，在途任务仍由原实例处理。更换服务地址请新增实例。</p>
+            <div id="downloaders" class="instances"></div>
+          </details>
+          <details id="catalogs">
+            <summary>BT 索引器 <span>按剧名搜索</span></summary>
+            <p>自动搜索 BT 时添加。可用 Prowlarr 或支持 Torznab 的服务，例如 Jackett。</p>
+            <div id="indexers" class="instances"></div>
+          </details>
+          <details id="cloud">
+            <summary>网盘交接 <span>未添加</span></summary>
+            <p>每个账号使用独立目录。客户端完成下载后再交接，原件保留。换目录或账号时新增实例。</p>
+            <div id="drives" class="instances"></div>
+          </details>
+          <details id="search">
+            <summary>内置网盘搜索 <span>按来源授权</span></summary>
+            <label class="check"><input type="checkbox" name="builtin_search">启用内置搜索</label>
+            <p>只搜索你有权访问的来源。搜索无需登录网盘，也不会自动转存。</p>
+            <label>筛选来源或粘贴 ID
+              <input type="search" id="filter" autocomplete="off" placeholder="多个 ID 用逗号或空格隔开">
+            </label>
+            <div class="row">
+              <label class="check"><input type="checkbox" id="selected">只看已选</label>
+              <span class="hint" id="selection" role="status"></span>
+            </div>
+            <div id="source-list"></div>
+            <label id="approval" class="check note" hidden>
+              <input type="checkbox">我已逐项核对所选来源，允许自动访问
+            </label>
+          </details>
+          <details id="library">
+            <summary>飞牛影视 <span>同步收藏与观看状态</span></summary>
+            <p>跟随收藏需要授权飞牛影视，与飞牛下载的授权分开。更换地址需重新填写登录和签名凭据。</p>
+            <label>飞牛影视地址
+              <input type="url" name="base" required autocomplete="off" placeholder="https://library.example">
+            </label>
+            <div class="credentials"></div>
+            <label class="check"><input type="checkbox" name="sync">同步收藏与观看状态</label>
+          </details>
+        </section>
+
+        <section hidden>
+          <h1 tabindex="-1">什么时候保存？</h1>
+          <p>自动保存默认关闭。你可以只设置播放、搜索或交接目录，跳过这一步。</p>
+          <div id="saving">
+            <label class="check"><input type="checkbox" name="manual">允许手动指定作品、季或单集</label>
+            <label class="check"><input type="checkbox" name="intent">自动补齐已授权的保存计划</label>
+            <label class="check"><input type="checkbox" name="follow">跟随飞牛影视新增收藏</label>
+            <div id="follow-options" class="inset" hidden>
+              <p>首次同步只记下原有收藏。以后只补选定季中已播出的缺集，保留已有正片和播放链接。</p>
+              <label>要跟随的季号
+                <input name="seasons" data-numbers placeholder="例如 2 或 1, 2" autocomplete="off">
+              </label>
+              <label class="check"><input type="checkbox" name="future_seasons">也跟随未来新增的季</label>
+              <button class="link" id="go-library">检查飞牛影视授权</button>
+            </div>
+            <div id="save-options" hidden>
+              <h2>渠道和画质</h2>
+              <label>允许使用的渠道
+                <select name="kinds">
+                  <option value="">请选择渠道</option>
+                  <option value="bt">仅 BT</option>
+                  <option value="pan">仅网盘</option>
+                  <option value="pan,bt">先网盘，找不到再用 BT</option>
+                  <option value="bt,pan">先 BT，找不到再用网盘</option>
+                </select>
+              </label>
+              <div id="skip" hidden>
+                <label class="check"><input type="checkbox" name="skip_failed_sources">提交前，首选渠道故障时允许跳过</label>
+                <p class="hint">默认等待。已提交或结果不明时只向原服务核对，不重复提交。</p>
+              </div>
+              <div class="grid">
+                <label>优先画质<select name="preferred"></select></label>
+                <label>最低画质<select name="minimum"></select></label>
+              </div>
+              <p class="hint">低于下限不会入库。达标后不会为了更高画质反复下载。</p>
+              <label class="check"><input type="checkbox" name="packs">允许从合集中只选需要的集</label>
+            </div>
+          </div>
+          <div id="schedule">
+            <h2>后台检查</h2>
+            <label class="check"><input type="checkbox" name="enabled">定时同步、制定计划并推进下载</label>
+            <p class="hint" id="schedule-hint"></p>
+            <details>
+              <summary>时区与间隔 <span>可选</span></summary>
+              <label>时区<input name="time_zone" autocomplete="off" placeholder="默认使用服务时区，例如 Asia/Shanghai"></label>
+              <div class="grid three">
+                <label>同步间隔（秒）<input type="number" name="sync_seconds" min="1" max="86400" placeholder="900"></label>
+                <label>计划间隔（秒）<input type="number" name="plan_seconds" min="1" max="86400" placeholder="900"></label>
+                <label>下载间隔（秒）<input type="number" name="download_seconds" min="1" max="86400" placeholder="60"></label>
+              </div>
+              <p class="hint">留空沿用原值。部署时明确关闭的定时器需在部署中调整。</p>
+            </details>
+          </div>
+        </section>
+
+        <section hidden>
+          <h1 tabindex="-1">测试与应用</h1>
+          <div id="pending"></div>
+          <div class="test-area">
+            <p>测试会连接已配置的服务并检查目录，不会提交下载。未确认或受阻的项目不影响保存其他设置。</p>
+            <label class="check"><input type="checkbox" id="test-paths">本次允许在专用测试目录创建并清理文件，检查硬链接、锁和扩展属性</label>
+            <div class="actions">
+              <button id="test">测试连接与环境</button>
+              <button class="primary" id="preview">预览更改</button>
+            </div>
+          </div>
+          <div id="checks"></div>
+          <div id="running"></div>
+          <div id="favorites"></div>
+          <p class="hint">要查看某一集的进度、暂停或重试任务，请交给 Agent。</p>
+          <div id="mobile-session"></div>
+        </section>
+      </div>
+      <footer>
+        <button class="link" id="reset">撤销更改</button>
+        <button id="back">上一步</button>
+        <button id="next" class="primary">下一步</button>
+      </footer>
+    </div>
+  </template>
+</body>
+</html>

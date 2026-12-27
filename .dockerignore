@@ -4,6 +4,12 @@
 !go.sum
 !cmd/rk/**/*.go
 !internal/**/*.go
+!internal/panel/static/index.html
+!internal/panel/static/panel.css
+!internal/panel/static/app.js
+!internal/panel/static/editor.js
+!internal/panel/static/report.js
+!internal/panel/static/reel.svg
 !internal/source/pan/panwire/sources.tsv
 !LICENSE
 !THIRD_PARTY.md
