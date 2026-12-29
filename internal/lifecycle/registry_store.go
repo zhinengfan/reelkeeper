@@ -24,7 +24,7 @@ import (
 // normal state, and prune treats it conservatively (it skips the title).
 type UserStateStore interface {
 	GetUserState(ctx context.Context, tmdbID int64) (registry.UserState, bool, error)
-	PutUserState(ctx context.Context, state *registry.UserState) error
+	SyncUserStates(ctx context.Context, states []registry.UserState, replaceFavorites bool) error
 }
 
 // ArtifactStore lists the materialized files of one title. The engine needs the
@@ -143,28 +143,48 @@ func (r *RegistryStore) PutUserState(ctx context.Context, state *registry.UserSt
 	if state.TMDBID == 0 {
 		return errors.New("lifecycle: put user_state: tmdb_id is zero")
 	}
-	// A display-only response may arrive after enrollment. Check ownership
-	// in the same statement as the write, including the first insert.
-	favorite := "?"
-	if r.favoriteSchema && state.Favorited != nil {
-		favorite = "CASE WHEN NOT EXISTS (SELECT 1 FROM favorite_sync WHERE closed_at IS NULL) THEN ? END"
+	return r.SyncUserStates(ctx, []registry.UserState{*state}, false)
+}
+
+// Apply removals and additions together. A display-only request may finish
+// after follow was enabled, in which case it only owns playback progress.
+func (r *RegistryStore) SyncUserStates(ctx context.Context, states []registry.UserState, replaceFavorites bool) error {
+	if !replaceFavorites && len(states) == 0 {
+		return nil
 	}
-	_, err := r.db.ExecContext(ctx, `
+	tx, err := r.db.BeginTx(ctx, nil)
+	if err != nil {
+		return err
+	}
+	defer tx.Rollback()
+	var following bool
+	if r.favoriteSchema {
+		if err := tx.QueryRowContext(ctx, `SELECT EXISTS (SELECT 1 FROM favorite_sync WHERE closed_at IS NULL)`).Scan(&following); err != nil {
+			return err
+		}
+	}
+	if replaceFavorites && !following {
+		if _, err := tx.ExecContext(ctx, `UPDATE user_state SET favorited=0 WHERE favorited=1`); err != nil {
+			return err
+		}
+	}
+	for _, state := range states {
+		if following {
+			state.Favorited = nil
+		}
+		_, err := tx.ExecContext(ctx, `
 INSERT INTO user_state (tmdb_id, favorited, watched_to, last_seen)
-VALUES (?, `+favorite+`, ?, ?)
+VALUES (?, ?, ?, ?)
 ON CONFLICT(tmdb_id) DO UPDATE SET
   favorited  = COALESCE(excluded.favorited, user_state.favorited),
   watched_to = COALESCE(excluded.watched_to, user_state.watched_to),
   last_seen  = COALESCE(excluded.last_seen, user_state.last_seen)`,
-		state.TMDBID,
-		nullableBool(state.Favorited),
-		nullableInt(state.WatchedTo),
-		nullableInt64(state.LastSeen),
-	)
-	if err != nil {
-		return fmt.Errorf("put user_state %d: %w", state.TMDBID, err)
+			state.TMDBID, nullableBool(state.Favorited), nullableInt(state.WatchedTo), nullableInt64(state.LastSeen))
+		if err != nil {
+			return fmt.Errorf("put user_state %d: %w", state.TMDBID, err)
+		}
 	}
-	return nil
+	return tx.Commit()
 }
 
 // FavoriteTitleIDs returns the tmdb_ids the user_state table marks as favorited — the

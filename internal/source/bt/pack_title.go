@@ -44,14 +44,29 @@ func MatchesSeasonReleaseTitle(release string, trusted []string, season int) boo
 		return false
 	}
 	marker := packSeasonMarker.FindStringSubmatchIndex(release)
-	if episode := episodeReleasePrefix(release); episode != "" && episode != trimReleaseSeparators(release[:marker[1]]) {
+	if episode := episodeReleasePrefix(release); episode != "" && trimReleaseSeparators(episode) != trimReleaseSeparators(release[:marker[1]]) {
 		return MatchesEpisodeReleaseTitle(release, trusted)
 	}
 	start := marker[2]
 	if start < 0 {
 		start = marker[0]
 	}
-	prefix := strings.TrimSpace(release[:start])
+	return matchesWorkPrefix(release[:start], trusted)
+}
+
+var batchMarker = regexp.MustCompile(`(?i)(?:^|[\s._(【\[-])(?:batch|complete|全集|合集)(?:$|[\s._)】\]-])`)
+
+// A batch name can justify inspecting a manifest, but cannot establish its season or files.
+func MatchesBatchReleaseTitle(release string, trusted []string) bool {
+	if HasEpisodeRange(release) && MatchesEpisodeReleaseTitle(release, trusted) {
+		return true
+	}
+	marker := batchMarker.FindStringIndex(release)
+	return marker != nil && matchesWorkPrefix(release[:marker[0]], trusted)
+}
+
+func matchesWorkPrefix(prefix string, trusted []string) bool {
+	prefix = strings.TrimSpace(prefix)
 	for prefix != "" {
 		for work := trimReleaseSeparators(prefix); work != ""; {
 			identity := selector.Normalize(work)

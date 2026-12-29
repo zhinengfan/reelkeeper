@@ -824,6 +824,13 @@ func TestCandidatePolicyVersionedEpisodes(t *testing.T) {
 		{"Test Show S01E01-1080p", ""},
 		{"Test Show S01E01-720p", ""},
 		{"Test Show S01E01v2Origins 1080p", "wrong_title"},
+		{"[Group] Test Show - 01v2 [1080p]", ""},
+		{"[Group] Test Show - 02 [1080p]", "wrong_coordinates"},
+		{"[Group] Test Show [01-12] [1080p]", "not_single_episode"},
+		{"[Group] Test Show - 01-12 [1080p]", "not_single_episode"},
+		{"[Group] Test Show [Batch] [1080p]", "not_single_episode"},
+		{"Test Show S01 Complete 1080p", "not_single_episode"},
+		{"Test Show Origins [Batch] [1080p]", "wrong_title"},
 	} {
 		candidate := Candidate{Title: tc.title, Size: 1 << 30, Seeders: 5, Quality: bt.ReleaseResolution(tc.title)}
 		reason := candidateFilterReason(candidate, []string{"Test Show"}, nil, 1, 1, rules.QualityPolicy{Minimum: "720p"}, rules.DownloadRules{})

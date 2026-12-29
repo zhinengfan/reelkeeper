@@ -720,6 +720,25 @@ func TestExistingForeignPackDoesNotBlockOtherSources(t *testing.T) {
 	}
 }
 
+func TestBatchNameRequiresPackGrantAndManifest(t *testing.T) {
+	f, a := packFixture(t)
+	hash := a.addPack(t, f, "A", 1, 3)
+	a.candidates[0].Title = "[Team] Test Show [Batch] [1080p]"
+	req := ManualRequest{TMDBID: 101, Season: 1, Episodes: []int{2}, DryRun: true}
+	f.policy.cfg.AllowPack = rules.PackOff
+	off, err := f.runner(t).PlanEpisodes(f.ctx, f.now, req)
+	if err != nil || len(off.Candidates) != 1 || off.Candidates[0].Reason != "not_single_episode" || a.hydrate != 0 {
+		t.Fatalf("pack off: %+v %v", off, err)
+	}
+	f.policy.cfg.AllowPack = rules.PackManual
+	ids := packJobs(t, f, 2)
+	packStep(t, f, ids, 0)
+	j := packStep(t, f, ids, 0)
+	if j.State != registry.JobDownloading || a.submit != 1 || !slices.Equal(a.selected(hash), []int{2}) {
+		t.Fatalf("job=%s adds=%d selected=%v", j.State, a.submit, a.selected(hash))
+	}
+}
+
 func TestSingleModeRequiresAnExactManifest(t *testing.T) {
 	for _, tc := range []struct{ file, reason string }{
 		{"magnet", "manifest_unavailable"},

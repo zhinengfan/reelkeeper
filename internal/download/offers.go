@@ -104,7 +104,7 @@ func (r *Runner) findSources(ctx context.Context, needs []searchNeed, titles []s
 	}
 	sortCandidates(candidates, first.auth.quality)
 	eligible := plan.filterCandidates(needs, titles, candidates)
-	if err := r.assignFiles(searchCtx, &plan, needs, candidates, eligible, rejected); err != nil {
+	if err := r.assignFiles(searchCtx, &plan, needs, titles, candidates, eligible, rejected); err != nil {
 		return plan, err
 	}
 	plan.conclude(needs)
@@ -153,11 +153,22 @@ func (p *searchPlan) filterCandidates(needs []searchNeed, titles []string, candi
 	return eligible
 }
 
-func (r *Runner) assignFiles(ctx context.Context, p *searchPlan, needs []searchNeed, candidates []Candidate, eligible []int, rejected []store.RejectedDownload) error {
+type manifestChecks struct {
+	titles             []string
+	selectionSupported func() bool
+	firstSeasonOnly    func() (bool, error)
+}
+
+func (r *Runner) assignFiles(ctx context.Context, p *searchPlan, needs []searchNeed, titles []string, candidates []Candidate, eligible []int, rejected []store.RejectedDownload) error {
 	var offers []pack.Offer
 	positions := map[string]int{}
 	manifests := map[string][]pack.File{}
-	selectionSupported := sync.OnceValue(func() bool {
+	checks := manifestChecks{titles: titles}
+	checks.firstSeasonOnly = sync.OnceValues(func() (bool, error) {
+		episodes, err := r.cfg.Store.ListAllEpisodes(ctx, needs[0].job.TMDBID, 0)
+		return len(episodes) > 0 && episodes[len(episodes)-1].Season == 1, err
+	})
+	checks.selectionSupported = sync.OnceValue(func() bool {
 		driver, ok := r.cfg.Adapter.(FileSelector)
 		if !ok {
 			return false
@@ -219,7 +230,7 @@ func (r *Runner) assignFiles(ctx context.Context, p *searchPlan, needs []searchN
 			}
 			continue
 		}
-		offer, err := r.manifestOffer(ctx, needs, &c, files, d, rejected, selectionSupported)
+		offer, err := r.manifestOffer(ctx, needs, &c, files, d, rejected, checks)
 		if errors.Is(err, context.DeadlineExceeded) {
 			d.Reason = "search_budget"
 			p.round.Partial = true
@@ -240,7 +251,7 @@ func (r *Runner) assignFiles(ctx context.Context, p *searchPlan, needs []searchN
 	return nil
 }
 
-func (r *Runner) manifestOffer(ctx context.Context, needs []searchNeed, c *Candidate, files []pack.File, d *decision.Candidate, rejected []store.RejectedDownload, selectionSupported func() bool) (pack.Offer, error) {
+func (r *Runner) manifestOffer(ctx context.Context, needs []searchNeed, c *Candidate, files []pack.File, d *decision.Candidate, rejected []store.RejectedDownload, checks manifestChecks) (pack.Offer, error) {
 	var offer pack.Offer
 	first := needs[0]
 	if len(files) != 1 && !first.packs() {
@@ -257,6 +268,25 @@ func (r *Runner) manifestOffer(ctx context.Context, needs []searchNeed, c *Candi
 	if err != nil {
 		d.Reason = "invalid_manifest"
 		return offer, nil
+	}
+	// A short release number alone cannot establish the file's work or season.
+	if len(files) == 1 && bt.ExpandEpisodeNumbers(c.Title) != c.Title {
+		name := path.Base(files[0].Name)
+		if reason := candidateTitleFilterReason(Candidate{Title: name}, checks.titles, first.auth.title.Year); reason != "" {
+			d.Reason = reason
+			return offer, nil
+		}
+		_, ep, _ := bt.ReleaseCoordinates(c.Title)
+		if *first.job.Season == 1 && invalid[ep] == "missing_season" && bt.ExpandEpisodeNumbers(name) != name {
+			only, err := checks.firstSeasonOnly()
+			if err != nil {
+				return offer, err
+			}
+			if only {
+				identified[ep] = files[0]
+				delete(invalid, ep)
+			}
+		}
 	}
 	d.Confirmed = make([]int, 0, len(identified))
 	for ep := range identified {
@@ -319,7 +349,7 @@ func (r *Runner) manifestOffer(ctx context.Context, needs []searchNeed, c *Candi
 			d.Reasons[ep] = reason
 		case previous != "":
 			d.Reasons[ep] = previous
-		case c.Selective && !selectionSupported():
+		case c.Selective && !checks.selectionSupported():
 			d.Reasons[ep] = "file_selection_unavailable"
 		default:
 			offer.Files[ep] = file
@@ -401,7 +431,7 @@ func releaseReason(c Candidate, titles []string, n searchNeed) string {
 	if season, ok := bt.PackSeason(c.Title); !ok || (season != 0 && season != *j.Season) {
 		return "wrong_coordinates"
 	}
-	if !bt.MatchesSeasonReleaseTitle(c.Title, titles, *j.Season) {
+	if !bt.MatchesSeasonReleaseTitle(c.Title, titles, *j.Season) && !bt.MatchesBatchReleaseTitle(c.Title, titles) {
 		return candidateFilterReason(c, titles, a.title.Year, *j.Season, *j.Episode, a.quality, a.config)
 	}
 	if reason := candidateYearReason(c, titles, a.title.Year); reason != "" {

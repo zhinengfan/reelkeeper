@@ -258,6 +258,9 @@ func TestTrimIDStrictParsing(t *testing.T) {
 		{"tt + digits", "tt900001", 900001, true},
 		{"trimmed", " tt900001 ", 900001, true},
 		{"upper case tt", "TT900001", 900001, true},
+		{"movie", "tm900002", 900002, true},
+		{"signed", "tm+42", 0, false},
+		{"overflow", "tm9223372036854775808", 0, false},
 		{"leading zeroes", "tt0900001", 900001, true},
 		{"empty", "", 0, false},
 		{"no prefix", "900001", 0, false},
@@ -270,9 +273,9 @@ func TestTrimIDStrictParsing(t *testing.T) {
 	}
 	for _, testCase := range cases {
 		t.Run(testCase.name, func(t *testing.T) {
-			id, ok := tmdbIDFromTrimID(testCase.raw)
+			id, _, ok := parseTrimID(testCase.raw)
 			if id != testCase.want || ok != testCase.ok {
-				t.Fatalf("tmdbIDFromTrimID(%q) = (%d, %v), want (%d, %v)",
+				t.Fatalf("parseTrimID(%q) = (%d, %v), want (%d, %v)",
 					testCase.raw, id, ok, testCase.want, testCase.ok)
 			}
 		})

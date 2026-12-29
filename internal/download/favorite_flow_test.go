@@ -4,9 +4,11 @@ import (
 	"context"
 	"errors"
 	"os"
+	"path/filepath"
 	"testing"
 	"time"
 
+	"github.com/zhinengfan/reelkeeper/internal/download/decision"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
@@ -149,6 +151,72 @@ func TestFavoriteToRegisteredFile(t *testing.T) {
 	}
 	if search, submit, _, _, _, _, _ := f.adapter.counts(); search != 1 || submit != 1 {
 		t.Fatalf("search=%d submit=%d", search, submit)
+	}
+}
+
+func TestFavoriteNumberedRelease(t *testing.T) {
+	const release = "[Team] Test Show - 01v2 [WebRip 1080p HEVC-10bit AAC]"
+	for _, tc := range []struct {
+		name, file          string
+		multiSeason, accept bool
+	}{
+		{"dash", release + ".mkv", false, true},
+		{"brackets", "[Team][测试剧][Test Show][01][WebRip][1080P].mkv", false, true},
+		{"explicit season", "Test Show S01E01 [1080p].mkv", true, true},
+		{"wrong work", "[Team] Other Show - 01 [1080p].mkv", false, false},
+		{"wrong work with season", "Other Show S01E01 [1080p].mkv", false, false},
+		{"wrong number", "[Team] Test Show - 02 [1080p].mkv", false, false},
+		{"ambiguous season", release + ".mkv", true, false},
+		{"conflicting season", "Test Show S02 - 01 [1080p].mkv", false, false},
+		{"range", "[Team] Test Show [01-13] [1080p].mkv", false, false},
+		{"split", "[Team] Test Show - 01 Part1 [1080p].mkv", false, false},
+		{"two numbers", "[Team] Test Show [01][02][1080p].mkv", false, false},
+		{"wrong year", "Test Show 2001 - 01 [1080p].mkv", false, false},
+		{"sample", "[Team] Test Show - 01 [1080p] sample.mkv", false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, read, _ := followedFixture(t)
+			f.cfg.Adapter = tracedSearch{f.adapter}
+			if tc.multiSeason {
+				if err := f.st.UpsertEpisode(f.ctx, &registry.Episode{TMDBID: 101, Season: 2, Episode: 1, AirDate: stringPtr("20210101")}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			c := &f.adapter.candidates[0]
+			original := c.ExternalID
+			c.Title = release
+			c.ExternalID, c.Payload = singleTorrent(t, tc.file, c.Size)
+			files := f.adapter.fileMap[original]
+			files[0].Name = tc.file
+			f.adapter.fileMap[c.ExternalID] = files
+			f.adapter.states[c.ExternalID] = f.adapter.states[original]
+			if err := os.Rename(f.sourcePath, filepath.Join(f.savePath, tc.file)); err != nil {
+				t.Fatal(err)
+			}
+			if plan := f.plan(t); len(plan.Created) != 1 {
+				t.Fatalf("plan=%+v", plan)
+			}
+			if !tc.accept {
+				f.runUntil(t, f.runner(t), registry.JobWaiting, 4)
+				if f.adapter.submit != 0 {
+					t.Fatal("unproven file submitted")
+				}
+				return
+			}
+			f.runUntil(t, f.runner(t), registry.JobCompleted, 12)
+			search, err := decision.Read(f.ctx, f.st, decision.Filter{TMDBID: 101, Season: 1, Episode: 1, Limit: 1})
+			if err != nil || len(search.Rounds) != 1 || !search.Rounds[0].Partial {
+				t.Fatalf("missing partial result after another source timed out: %+v %v", search, err)
+			}
+			f.reopen(t)
+			if _, err := f.st.ReconcileFavorites(f.ctx, read); err != nil {
+				t.Fatal(err)
+			}
+			rows, err := f.st.ListArtifactsFiltered(f.ctx, store.ArtifactFilter{TMDBID: 101, Kind: "mp4"})
+			if err != nil || len(rows) != 1 || f.adapter.submit != 1 || len(f.plan(t).Created) != 0 {
+				t.Fatalf("registration count=%d submits=%d err=%v", len(rows), f.adapter.submit, err)
+			}
+		})
 	}
 }
 

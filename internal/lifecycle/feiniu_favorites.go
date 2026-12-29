@@ -14,12 +14,81 @@ import (
 
 type favoritePage struct {
 	registry.FavoriteAccount
-	Total      *int              `json:"total"`
-	List       []json.RawMessage `json:"list"`
-	Page       *int              `json:"page"`
-	PageSize   *int              `json:"page_size"`
-	TotalPages *int              `json:"total_pages"`
-	HasMore    *bool             `json:"has_more"`
+	Total      *int            `json:"total"`
+	List       json.RawMessage `json:"list"`
+	Page       *int            `json:"page"`
+	PageSize   *int            `json:"page_size"`
+	TotalPages *int            `json:"total_pages"`
+	HasMore    *bool           `json:"has_more"`
+}
+
+func decodeFavoritePage(raw []byte) (favoritePage, []json.RawMessage, error) {
+	var reply struct {
+		Code  *int            `json:"code"`
+		Msg   json.RawMessage `json:"msg"`
+		Data  *favoritePage   `json:"data"`
+		Total *int            `json:"total"`
+		List  json.RawMessage `json:"list"`
+	}
+	// Unknown fields in either envelope could describe an omitted page.
+	decoder := json.NewDecoder(bytes.NewReader(raw))
+	decoder.DisallowUnknownFields()
+	if !json.Valid(raw) || decoder.Decode(&reply) != nil || reply.Code == nil || (*reply.Code != 0 && *reply.Code != 200) {
+		return favoritePage{}, nil, store.ErrFavoriteIncomplete
+	}
+	data := reply.Data
+	if data == nil {
+		data = &favoritePage{Total: reply.Total, List: reply.List}
+	} else if reply.Total != nil || reply.List != nil {
+		return favoritePage{}, nil, store.ErrFavoriteIncomplete
+	}
+	// fnOS sends an explicit null for zero favorites. An absent list is not evidence of removal.
+	var rows []json.RawMessage
+	if data.Total == nil || *data.Total < 0 || json.Unmarshal(data.List, &rows) != nil || rows == nil && *data.Total != 0 {
+		return favoritePage{}, nil, store.ErrFavoriteIncomplete
+	}
+	return *data, rows, nil
+}
+
+func (p favoritePage) validPage(n, size, count int, more bool) bool {
+	if p.HasMore != nil && *p.HasMore != more {
+		return false
+	}
+	if p.Page != nil || p.PageSize != nil || n > 1 || more {
+		if p.Page == nil || *p.Page != n || size <= 0 || p.PageSize == nil || *p.PageSize != size ||
+			count > size || more && count != size {
+			return false
+		}
+	}
+	pages := 1
+	if size > 0 && *p.Total > 0 {
+		pages = 1 + (*p.Total-1)/size
+	}
+	return p.TotalPages == nil || *p.TotalPages == pages
+}
+
+// Older display-only replies may update individual flags but cannot prove absence.
+func completeDisplayFavorites(body []byte, records []WatchRecord) bool {
+	page, rows, err := decodeFavoritePage(body)
+	if err != nil || len(rows) != *page.Total || len(rows) != len(records) {
+		return false
+	}
+	size := 0
+	if page.PageSize != nil {
+		size = *page.PageSize
+	}
+	if !page.validPage(1, size, len(rows), false) {
+		return false
+	}
+	seen := make(map[string]bool, len(rows))
+	for i, row := range rows {
+		entry, ok := decodeFavoriteEntry(row)
+		if !ok || entry.TMDBID == 0 || entry.TMDBID != records[i].TMDBID || seen[entry.EntryID] {
+			return false
+		}
+		seen[entry.EntryID] = true
+	}
+	return true
 }
 
 // FetchFavoriteSnapshot requires stable server and user identifiers. Some
@@ -76,20 +145,9 @@ func (c *FeiniuClient) favoritePages(ctx context.Context, account registry.Favor
 			}
 			return registry.FavoriteSnapshot{}, store.ErrFavoriteUnavailable
 		}
-		var reply struct {
-			Code *int            `json:"code"`
-			Msg  json.RawMessage `json:"msg"`
-			Data favoritePage    `json:"data"`
-		}
-		// Unknown fields in either envelope could describe an omitted page.
-		decoder := json.NewDecoder(bytes.NewReader(raw))
-		decoder.DisallowUnknownFields()
-		if !json.Valid(raw) || decoder.Decode(&reply) != nil || reply.Code == nil || (*reply.Code != 0 && *reply.Code != 200) {
-			return registry.FavoriteSnapshot{}, store.ErrFavoriteIncomplete
-		}
-		data := reply.Data
-		if data.Total == nil || *data.Total < 0 || data.List == nil {
-			return registry.FavoriteSnapshot{}, store.ErrFavoriteIncomplete
+		data, rows, err := decodeFavoritePage(raw)
+		if err != nil {
+			return registry.FavoriteSnapshot{}, err
 		}
 		if data.FavoriteAccount == (registry.FavoriteAccount{}) {
 			switch {
@@ -115,10 +173,10 @@ func (c *FeiniuClient) favoritePages(ctx context.Context, account registry.Favor
 				pageSize = *data.PageSize
 			}
 		}
-		if *data.Total != snapshot.Total || len(data.List) > snapshot.Total-len(snapshot.Entries) {
+		if *data.Total != snapshot.Total || len(rows) > snapshot.Total-len(snapshot.Entries) {
 			return registry.FavoriteSnapshot{}, store.ErrFavoriteIncomplete
 		}
-		for _, row := range data.List {
+		for _, row := range rows {
 			entry, ok := decodeFavoriteEntry(row)
 			if !ok || seen[entry.EntryID] {
 				return registry.FavoriteSnapshot{}, store.ErrFavoriteIncomplete
@@ -127,23 +185,8 @@ func (c *FeiniuClient) favoritePages(ctx context.Context, account registry.Favor
 			snapshot.Entries = append(snapshot.Entries, entry)
 		}
 		more := len(snapshot.Entries) < snapshot.Total
-		if data.HasMore != nil && *data.HasMore != more {
+		if !data.validPage(n, pageSize, len(rows), more) {
 			return registry.FavoriteSnapshot{}, store.ErrFavoriteIncomplete
-		}
-		if data.Page != nil || data.PageSize != nil || n > 1 || more {
-			if data.Page == nil || *data.Page != n || pageSize <= 0 || data.PageSize == nil || *data.PageSize != pageSize ||
-				len(data.List) > pageSize || more && len(data.List) != pageSize {
-				return registry.FavoriteSnapshot{}, store.ErrFavoriteIncomplete
-			}
-		}
-		if data.TotalPages != nil {
-			pages := 1
-			if pageSize > 0 && snapshot.Total > 0 {
-				pages = 1 + (snapshot.Total-1)/pageSize
-			}
-			if *data.TotalPages != pages {
-				return registry.FavoriteSnapshot{}, store.ErrFavoriteIncomplete
-			}
 		}
 		if !more {
 			if account.Valid() {
@@ -187,9 +230,13 @@ func decodeFavoriteEntry(raw json.RawMessage) (registry.FavoriteEntry, bool) {
 	entry := registry.FavoriteEntry{EntryID: row.GUID, Name: row.Title, MediaType: strings.ToLower(row.Type)}
 	if row.TrimID != "" {
 		var ok bool
-		entry.TMDBID, ok = tmdbIDFromTrimID(row.TrimID)
-		if !ok {
+		var media string
+		entry.TMDBID, media, ok = parseTrimID(row.TrimID)
+		if !ok || (entry.MediaType == "tv" || entry.MediaType == "movie") && entry.MediaType != media {
 			return registry.FavoriteEntry{}, false
+		}
+		if media == "movie" {
+			entry.MediaType = media
 		}
 	}
 	if row.TMDBID != nil {

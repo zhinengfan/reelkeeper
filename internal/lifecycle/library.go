@@ -90,58 +90,60 @@ func SyncLibrary(ctx context.Context, engine *Engine, client *FeiniuClient) (*Sy
 	// Missing = records that even the name lookup could not place. They are
 	// counted and reported instead of being written with tmdb_id 0.
 	missing := 0
-	kept := records[:0]
+	states := make([]registry.UserState, 0, len(records))
+	type watchUpdate struct {
+		title    *registry.Title
+		progress int
+	}
+	var watching []watchUpdate
 	for _, record := range records {
 		if record.TMDBID <= 0 {
 			missing++
 			continue
 		}
-		kept = append(kept, record)
+		title, err := engine.store.GetTitle(ctx, record.TMDBID)
+		switch {
+		case errors.Is(err, store.ErrNotFound):
+			result.Skipped++
+			result.Warnings = append(result.Warnings,
+				fmt.Sprintf("FNTV tmdb_id=%d (%s) absent from registry, updated user_state only",
+					record.TMDBID, recordLabel(record)))
+		case err != nil:
+			return result, fmt.Errorf("library sync: read title %d: %w", record.TMDBID, err)
+		case record.favoriteMedia != "" && title.MediaType != record.favoriteMedia:
+			result.Skipped++
+			continue
+		case record.WatchedTo != nil && *record.WatchedTo > 0:
+			watching = append(watching, watchUpdate{title, *record.WatchedTo})
+		}
+		states = append(states, registry.UserState{
+			TMDBID:    record.TMDBID,
+			Favorited: record.Favorited,
+			WatchedTo: record.WatchedTo,
+			LastSeen:  record.LastSeen,
+		})
 	}
-	records = kept
 	if missing > 0 {
 		result.Skipped += missing
 		result.Warnings = append(result.Warnings,
 			fmt.Sprintf("skipped %d FNTV records without tmdb_id (missing favorite trim_id or unmatched playback title)", missing))
 	}
+	if err := engine.userStates.SyncUserStates(ctx, states, fetched.replaceFavorites); err != nil {
+		return result, fmt.Errorf("library sync: write user_state: %w", err)
+	}
+	result.UserStates = len(states)
 
-	for _, record := range records {
-		state := &registry.UserState{
-			TMDBID:    record.TMDBID,
-			Favorited: record.Favorited,
-			WatchedTo: record.WatchedTo,
-			LastSeen:  record.LastSeen,
-		}
-		if err := engine.userStates.PutUserState(ctx, state); err != nil {
-			return result, fmt.Errorf("library sync: write user_state %d: %w", record.TMDBID, err)
-		}
-		result.UserStates++
-
-		title, err := engine.store.GetTitle(ctx, record.TMDBID)
-		if errors.Is(err, store.ErrNotFound) {
-			result.Skipped++
-			result.Warnings = append(result.Warnings,
-				fmt.Sprintf("FNTV tmdb_id=%d (%s) absent from registry, updated user_state only",
-					record.TMDBID, recordLabel(record)))
-			continue
-		}
-		if err != nil {
-			return result, fmt.Errorf("library sync: read title %d: %w", record.TMDBID, err)
-		}
-
-		if record.WatchedTo == nil || *record.WatchedTo <= 0 {
-			continue // Favorites and "never played" do not mean Watching.
-		}
-
+	for _, update := range watching {
+		title := update.title
 		switch title.State {
 		case registry.StateAvailable:
 			// A progress sync may advance viewing state, never run a save planner.
-			step := engine.transition(ctx, title, registry.StateWatching, ActionWatch, fmt.Sprintf("watched_to=%d", *record.WatchedTo))
+			step := engine.transition(ctx, title, registry.StateWatching, ActionWatch, fmt.Sprintf("watched_to=%d", update.progress))
 			engine.logStep(ctx, step)
 			if step.Action == ActionBlocked {
 				result.Skipped++
 				result.Warnings = append(result.Warnings,
-					fmt.Sprintf("title %d has progress but cannot advance from Available to Watching: %v", record.TMDBID, step.Err))
+					fmt.Sprintf("title %d has progress but cannot advance from Available to Watching: %v", title.TMDBID, step.Err))
 				continue
 			}
 			if step.To == registry.StateWatching {
@@ -151,12 +153,12 @@ func SyncLibrary(ctx context.Context, engine *Engine, client *FeiniuClient) (*Sy
 			// Already there; no transition and no event needed.
 		case registry.StateFinished, registry.StateDropped, registry.StateStale, registry.StatePruned:
 			result.Warnings = append(result.Warnings,
-				fmt.Sprintf("title %d already in %s, saved progress in user_state only", record.TMDBID, title.State))
+				fmt.Sprintf("title %d already in %s, saved progress in user_state only", title.TMDBID, title.State))
 		default:
 			result.Skipped++
 			result.Warnings = append(result.Warnings,
 				fmt.Sprintf("title %d cannot transition directly from %s to Watching, saved progress in user_state only",
-					record.TMDBID, title.State))
+					title.TMDBID, title.State))
 		}
 	}
 

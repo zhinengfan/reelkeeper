@@ -6,7 +6,6 @@ import (
 	"unicode"
 
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
-	selector "github.com/zhinengfan/reelkeeper/internal/select"
 )
 
 var releaseMetadata = regexp.MustCompile(`(?i)(?:^|[\s._()[\]【】（）-])(?:(?:19|20)\d{2}年?|第\s*\d{1,2}\s*季|season[ ._-]*\d{1,2}|[24]k|uhd|(?:2160|1080|720|576|480)[pi]|web[ ._-]?(?:dl|rip)|blu-?ray|bdrip|brrip|hdtv|remux|x26[45]|h[ .]?26[45]|hevc|avc|av1|aac|ddp(?:[ .]?[257]\.[01])?|atmos|hdr10\+?|hdr|10bit|repack|proper)$`)
@@ -15,36 +14,13 @@ var releaseMetadata = regexp.MustCompile(`(?i)(?:^|[\s._()[\]【】（）-])(?:(
 // episode marker. Technical labels can follow the name, including before the
 // coordinate. Unrecognized words in that position stay part of the name.
 func MatchesEpisodeReleaseTitle(release string, trusted []string) bool {
-	release = strings.TrimSpace(release)
-	// Preserve bracketed work titles while also accepting leading tracker tags.
-	for release != "" {
-		if prefix := episodeReleasePrefix(release); prefix != "" {
-			for prefix != "" {
-				identity := selector.Normalize(prefix)
-				for _, name := range trusted {
-					if identity != "" && identity == selector.Normalize(name) {
-						return true
-					}
-				}
-				marker := releaseMetadata.FindStringIndex(prefix)
-				if marker == nil {
-					break
-				}
-				prefix = trimReleaseSeparators(prefix[:marker[0]])
-			}
-		}
-		group := reSquareAside.FindStringIndex(release)
-		if group == nil || group[0] != 0 {
-			break
-		}
-		release = strings.TrimLeft(release[group[1]:], " \t._-")
-	}
-	return false
+	return matchesWorkPrefix(episodeReleasePrefix(release), trusted)
 }
 
 var episodeBoundary = regexp.MustCompile(`(?i)^` + episodeVersion + `(?:[^\pL\pN]|$)`)
 
 func episodeReleasePrefix(release string) string {
+	release = ExpandEpisodeNumbers(release)
 	first := len(release)
 	if span := reEpisodeRange.FindStringSubmatchIndex(release); span != nil {
 		first = span[2] // Start of the first episode marker in a chain.
@@ -63,7 +39,7 @@ func episodeReleasePrefix(release string) string {
 	if first == len(release) {
 		return ""
 	}
-	return trimReleaseSeparators(release[:first])
+	return strings.TrimSpace(release[:first])
 }
 
 func trimReleaseSeparators(value string) string {
@@ -87,6 +63,12 @@ func ReleaseCoordinates(title string) (season, episode int, ok bool) {
 		return 0, info.Episode, false
 	}
 	return info.Season, info.Episode, true
+}
+
+// FileCoordinates also accepts a bare number in a torrent directory.
+func FileCoordinates(name string) (season, episode int, numbered bool) {
+	info := parseEpisodeFileName(name)
+	return info.Season, info.Episode, info.HasEpisode
 }
 
 // ReleaseResolution returns the advertised resolution label, or "".

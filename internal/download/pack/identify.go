@@ -52,7 +52,7 @@ func Identify(season int, files []File) (byEpisode map[int]File, rejected map[in
 			reason = "sample_or_extra"
 		case !ok || s != 0 && s != season:
 			reason = "season_mismatch"
-		case s == 0:
+		case s == 0 && reason == "":
 			reason = "missing_season"
 		}
 		if reason != "" {
@@ -119,6 +119,7 @@ var (
 )
 
 func episodes(base string) (first, last int, reason string) {
+	base = bt.ExpandEpisodeNumbers(base)
 	// Fold fullwidth ASCII and spaces only when checking for multiple episodes.
 	label := strings.Map(func(r rune) rune {
 		if '！' <= r && r <= '～' {
