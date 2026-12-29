@@ -84,6 +84,9 @@ func (r *Runner) importTorrent(ctx context.Context, now time.Time, req ManualReq
 	}
 	chosen := map[int]bool{}
 	for _, c := range batch.Candidates {
+		if len(files) == 1 && len(c.Confirmed) == 1 {
+			byName[files[0].Name] = c.Confirmed[0]
+		}
 		for _, ep := range c.Selected {
 			chosen[ep] = true
 		}

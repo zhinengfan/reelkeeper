@@ -6,8 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"regexp"
-	"strconv"
 	"strings"
 	"time"
 
@@ -138,14 +136,6 @@ func (r *Runner) advanceDownloading(ctx context.Context, job registry.DownloadJo
 	return out, "verifying", err
 }
 
-var (
-	reSeasonEpisode  = regexp.MustCompile(`(?i)(^|[^a-z0-9])s([0-9]{1,2})[ ._-]*e[ ._-]?([0-9]{1,3})`)
-	reCrossEpisode   = regexp.MustCompile(`(?i)(^|[^a-z0-9])([0-9]{1,2})x([0-9]{1,3})([^0-9]|$)`)
-	reEpisodeOnly    = regexp.MustCompile(`(?i)(^|[^a-z0-9])e(p)?[ ._-]?([0-9]{1,3})([^0-9]|$)`)
-	reChineseEpisode = regexp.MustCompile(`第\s*([0-9]{1,3})\s*集`)
-	reBareEpisode    = regexp.MustCompile(`^[0-9]{1,3}$`)
-)
-
 func selectEpisodeFile(files []ExternalFile, root string, season, episode int) (ExternalFile, error) {
 	if strings.TrimSpace(root) == "" || !filepath.IsAbs(root) {
 		return ExternalFile{}, ErrInvalidFile
@@ -171,9 +161,9 @@ func selectEpisodeFile(files []ExternalFile, root string, season, episode int) (
 		if bt.HasEpisodeRange(base) || bt.HasEpisodeRange(clean) {
 			return ExternalFile{}, fmt.Errorf("%w: multi-episode range %q", ErrInvalidFile, file.Name)
 		}
-		fileSeason, fileEpisode, known := coordinatesInName(base)
+		fileSeason, fileEpisode, known := bt.FileCoordinates(base)
 		if !known {
-			fileSeason, fileEpisode, known = coordinatesInName(clean)
+			fileSeason, fileEpisode, known = bt.FileCoordinates(clean)
 		}
 		if !known {
 			unnumbered = append(unnumbered, file)
@@ -195,30 +185,4 @@ func selectEpisodeFile(files []ExternalFile, root string, season, episode int) (
 		return unnumbered[0], nil
 	}
 	return ExternalFile{}, fmt.Errorf("%w: no exact episode file", ErrInvalidFile)
-}
-
-func coordinatesInName(name string) (int, int, bool) {
-	if match := reSeasonEpisode.FindStringSubmatch(name); match != nil {
-		season, _ := strconv.Atoi(match[2])
-		episode, _ := strconv.Atoi(match[3])
-		return season, episode, true
-	}
-	if match := reCrossEpisode.FindStringSubmatch(name); match != nil {
-		season, _ := strconv.Atoi(match[2])
-		episode, _ := strconv.Atoi(match[3])
-		return season, episode, true
-	}
-	if match := reEpisodeOnly.FindStringSubmatch(name); match != nil {
-		episode, _ := strconv.Atoi(match[3])
-		return 0, episode, true
-	}
-	if match := reChineseEpisode.FindStringSubmatch(name); match != nil {
-		episode, _ := strconv.Atoi(match[1])
-		return 0, episode, true
-	}
-	if reBareEpisode.MatchString(strings.TrimSpace(name)) {
-		episode, _ := strconv.Atoi(strings.TrimSpace(name))
-		return 0, episode, episode > 0
-	}
-	return 0, 0, false
 }

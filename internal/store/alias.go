@@ -21,6 +21,13 @@ ON CONFLICT(raw) DO UPDATE SET tmdb_id = excluded.tmdb_id, note = excluded.note`
 	return nil
 }
 
+// A translated work can share its original title with another registry entry.
+func (s *Store) AddOriginalName(ctx context.Context, raw string, tmdbID int64) error {
+	_, err := s.db.ExecContext(ctx, `INSERT INTO alias (raw,tmdb_id,note)
+VALUES (?,?,'tmdb original_name') ON CONFLICT(raw) DO NOTHING`, raw, tmdbID)
+	return err
+}
+
 // GetAlias looks up the TMDB ID of a raw title. found is false when the alias
 // does not exist or exists without a TMDB ID.
 func (s *Store) GetAlias(ctx context.Context, raw string) (int64, bool, error) {

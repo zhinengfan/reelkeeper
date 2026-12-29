@@ -45,14 +45,55 @@ var (
 	// S01 with no episode, e.g. a season pack.
 	reSeasonShort = regexp.MustCompile(`(?i)(?:^|[^a-z0-9])s([0-9]{1,2})([^0-9]|$)`)
 	// A bare numeric file name: 05.mkv, 012.mp4.
-	reBareEpisode = regexp.MustCompile(`^[0-9]{1,3}$`)
+	reBareEpisode     = regexp.MustCompile(`^[0-9]{1,3}$`)
+	reNumberedEpisode = regexp.MustCompile(`(?i)([ \t]+-[ \t]+|\[|【)([0-9]{2,3})` + episodeVersion + `(?:[ \t]*[-–~至][ \t]*([0-9]{2,3})` + episodeVersion + `)?(\]|】)?`)
+	reNumberSuffix    = regexp.MustCompile(`(?i)^(?:$|[ \t\[【(（]|\.(?:[a-z]|$))`)
 )
+
+// ExpandEpisodeNumbers turns " - 01" and "[01]" into E01 for the existing
+// title and file parsers. It supplies no season and never changes a stored path.
+func ExpandEpisodeNumbers(name string) string {
+	var out strings.Builder
+	end := 0
+	for _, m := range reNumberedEpisode.FindAllStringSubmatchIndex(name, -1) {
+		if !reNumberSuffix.MatchString(name[m[1]:]) {
+			continue
+		}
+		open := name[m[2]:m[3]]
+		if open == "[" || open == "【" {
+			if m[8] < 0 || (open == "[") != (name[m[8]:m[9]] == "]") {
+				continue
+			}
+		} else if m[8] >= 0 {
+			continue
+		}
+		first := name[m[4]:m[5]]
+		switch first {
+		case "00", "000", "360", "480", "540", "576", "720", "900":
+			continue
+		}
+		out.WriteString(name[end:m[0]])
+		out.WriteString(" E")
+		out.WriteString(first)
+		if m[6] >= 0 {
+			out.WriteString("-E")
+			out.WriteString(name[m[6]:m[7]])
+		}
+		out.WriteByte(' ')
+		end = m[1]
+	}
+	if end == 0 {
+		return name
+	}
+	out.WriteString(name[end:])
+	return out.String()
+}
 
 // parseEpisode extracts season/episode coordinates from a release or file
 // name. Callers pass a base name (no extension) or a full title; directory
 // components are not special.
 func parseEpisode(text string) episodeInfo {
-	text = strings.TrimSpace(text)
+	text = strings.TrimSpace(ExpandEpisodeNumbers(text))
 	if text == "" {
 		return episodeInfo{}
 	}
@@ -131,6 +172,7 @@ func HasEpisodeRange(title string) bool {
 }
 
 func explicitEpisodeRange(title string) (count int, found bool) {
+	title = ExpandEpisodeNumbers(title)
 	if groups := reEpisodeRange.FindStringSubmatch(title); groups != nil {
 		first, _ := strconv.Atoi(groups[2])
 		last, _ := strconv.Atoi(groups[4])

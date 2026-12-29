@@ -36,6 +36,16 @@ func TestImportTorrentPreviewsThenSelectsOnlyTheRequestedEpisode(t *testing.T) {
 	}
 }
 
+func TestImportNumberedEpisodePreview(t *testing.T) {
+	f := newFixture(t)
+	_, raw := singleTorrent(t, "[Team] Test Show - 01 [1080p].mkv", 100)
+	req := ManualRequest{TMDBID: 101, Season: 1, Episodes: []int{1}, Torrent: raw, DryRun: true}
+	preview, err := f.runner(t).PlanEpisodes(f.ctx, f.now, req)
+	if err != nil || len(preview.Files) != 1 || preview.Files[0].Episode != 1 || !preview.Files[0].Selected || len(f.jobs(t)) != 0 {
+		t.Fatalf("files=%+v candidates=%+v err=%v", preview.Files, preview.Candidates, err)
+	}
+}
+
 func TestImportRejectsMagnetAndMissingSelectionCapability(t *testing.T) {
 	f, a := packFixture(t)
 	a.addPack(t, f, "A", 11, 14)

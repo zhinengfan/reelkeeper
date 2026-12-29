@@ -15,11 +15,67 @@ import (
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
 	"github.com/zhinengfan/reelkeeper/internal/fntv"
+	"github.com/zhinengfan/reelkeeper/internal/lifecycle"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 	"github.com/zhinengfan/reelkeeper/internal/setup"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
+
+func TestFollowFromEmptyLibrary(t *testing.T) {
+	ctx := context.Background()
+	app, st, _ := agentFixture(t)
+	const empty = `{"code":0,"msg":"","data":{"total":0,"list":null}}`
+	var favorites atomic.Value
+	favorites.Store(empty)
+	tv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/v/api/v1/server/info":
+			fmt.Fprint(w, `{"code":0,"data":{"guid":"screen"}}`)
+		case "/v/api/v1/user/info":
+			fmt.Fprint(w, `{"code":0,"data":{"guid":"viewer"}}`)
+		case "/v/api/v1/favorite/list":
+			fmt.Fprint(w, favorites.Load())
+		case "/v/api/v1/mediadb/sum", "/v/api/v1/play/list":
+			fmt.Fprint(w, `{"code":0,"data":[]}`)
+		default:
+			http.NotFound(w, r)
+		}
+	}))
+	defer tv.Close()
+	t.Setenv(fntv.BaseEnv, tv.URL)
+	applySetup(t, app, changeSetup(t, app, "enable", setup.Draft{
+		Library: &setup.Library{Base: tv.URL, Sync: true, Token: "fixture-session", Salt: "fixture-salt", Key: setup.Key{APIKey: "fixture-key"}},
+		Saving:  &setup.Saving{Follow: true, Kinds: []string{"bt"}, Preferred: "1080p", Minimum: "1080p", Seasons: []int{2}},
+	}))
+	sync := func(count int, want bool) {
+		t.Helper()
+		out, err := runCLI(t, "library", "sync", "--config", app.dir, "--json")
+		var report lifecycle.SyncResult
+		if err != nil || json.Unmarshal([]byte(out), &report) != nil || !report.FavoritesRead || report.Favorites == nil || report.Favorites.Count != count {
+			t.Fatalf("sync count=%d report=%+v err=%v", count, report.Favorites, err)
+		}
+		fav, err := st.IsFavorited(ctx, 52)
+		if err != nil || fav != want {
+			t.Fatalf("favorite=%v, want %v, err=%v", fav, want, err)
+		}
+		plans, err := st.ListSaveIntents(ctx, 52, false)
+		if err != nil || (len(plans) == 1) != want || len(plans) > 1 {
+			t.Fatalf("plans=%+v, want active=%v err=%v", plans, want, err)
+		}
+	}
+	sync(0, false)
+	favorites.Store(`{"code":0,"data":{"total":1,"list":[{"guid":"film","type":"Movie","trim_id":"tm52"}]}}`)
+	sync(1, false)
+	favorites.Store(`{"code":0,"data":{"total":2,"list":[{"guid":"film","type":"Movie","trim_id":"tm52"},{"guid":"series","type":"TV","trim_id":"tt52"}]}}`)
+	sync(2, true)
+	favorites.Store(empty)
+	sync(0, false)
+	plans, err := st.ListSaveIntents(ctx, 52, true)
+	if err != nil || len(plans) != 1 || plans[0].EndReason != "favorite_removed" {
+		t.Fatalf("history=%+v err=%v", plans, err)
+	}
+}
 
 func TestFollowLoginChange(t *testing.T) {
 	ctx := context.Background()

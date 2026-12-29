@@ -201,6 +201,7 @@ func (m *Matcher) Run(ctx context.Context, rawTitle string, year int) (*Outcome,
 		if len(best.Result.Origin) > 0 {
 			origin = best.Result.Origin[0]
 		}
+		query.original = best.Result.OriginalName
 		link, err := m.linkTitle(ctx, query, best.Result.ID, mediaType, best.Result.Name,
 			best.Result.Year, origin, best.Result.Popularity)
 		if err != nil {
@@ -241,8 +242,8 @@ func (m *Matcher) search(ctx context.Context, mediaType, title string, year int)
 }
 
 type titleQuery struct {
-	name string
-	year int
+	name, original string
+	year           int
 }
 
 func (m *Matcher) lookupAlias(ctx context.Context, query titleQuery, mediaType string) (int64, error) {
@@ -331,6 +332,11 @@ func (m *Matcher) linkTitle(
 		return outcome, err
 	}
 	outcome.Created = created
+	if original := strings.TrimSpace(query.original); original != "" && !strings.EqualFold(original, query.name) && !strings.EqualFold(original, name) {
+		if err := m.store.AddOriginalName(ctx, original, tmdbID); err != nil {
+			return outcome, fmt.Errorf("store original title: %w", err)
+		}
+	}
 
 	current, err = m.store.GetTitle(ctx, tmdbID)
 	if err != nil {
@@ -507,6 +513,14 @@ func (m *Matcher) Confirm(ctx context.Context, opts ConfirmOptions) (*ConfirmOut
 
 	// 1/3 Update the title and advance it to Matched.
 	query := titleQuery{name: rawTitle, year: payload.Year}
+	if payload.MediaType == "" || payload.MediaType == mediaType {
+		for _, candidate := range payload.Candidates {
+			if candidate.ID == opts.TMDBID {
+				query.original = candidate.OriginalName
+				break
+			}
+		}
+	}
 	link, err := m.linkTitle(ctx, query, opts.TMDBID, mediaType, rawTitle, payload.Year, "", 0)
 	if err != nil {
 		return nil, fmt.Errorf("match confirm: update title %d: %w", opts.TMDBID, err)

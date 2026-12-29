@@ -18,6 +18,7 @@ import (
 const (
 	favoriteAccountFields = `"server_id":"screen","subject_id":"viewer",`
 	emptyFavorites        = `{"code":0,"data":{` + favoriteAccountFields + `"total":0,"list":[]}}`
+	nullFavorites         = `{"code":0,"data":{` + favoriteAccountFields + `"total":0,"list":null}}`
 	firstFavorite         = `{"guid":"series","type":"TV","trim_id":"tt123","title":"Example","is_favorite":1}`
 	showFavorites         = `{"code":0,"data":{` + favoriteAccountFields + `"total":1,"list":[` + firstFavorite + `]}}`
 	noPlayback            = `{"code":0,"data":[]}`
@@ -100,7 +101,7 @@ func TestSyncLibrarySeparatesProofAndPlayback(t *testing.T) {
 	if failed.Favorites == nil || failed.Favorites.Reason != store.ErrFavoriteIdentity.Error() {
 		t.Fatalf("accepted a list without identity: %+v", failed)
 	}
-	base := run(feiniuFavorites(t, "session-one", noPlayback, emptyFavorites, emptyFavorites))
+	base := run(feiniuFavorites(t, "session-one", noPlayback, nullFavorites, emptyFavorites))
 	if base.Favorites.Count != 0 || base.Favorites.Created != 0 {
 		t.Fatalf("baseline=%+v", base.Favorites)
 	}
@@ -144,7 +145,7 @@ func TestSyncLibrarySeparatesProofAndPlayback(t *testing.T) {
 			t.Fatalf("unverified change lost favorite %v %v", yes, err)
 		}
 	}
-	if r := run(feiniuFavorites(t, "session-two", noPlayback, emptyFavorites, showFavorites)); r.Favorites.Reason != store.ErrFavoriteUnconfirmed.Error() {
+	if r := run(feiniuFavorites(t, "session-two", noPlayback, nullFavorites, showFavorites)); r.Favorites.Reason != store.ErrFavoriteUnconfirmed.Error() {
 		t.Fatalf("inconsistent empty=%+v", r)
 	}
 	if r := run(feiniuFavorites(t, "session-two", noPlayback, showFavorites)); r.Favorites.Created != 0 || r.Favorites.Reason != "" {
@@ -153,7 +154,7 @@ func TestSyncLibrarySeparatesProofAndPlayback(t *testing.T) {
 	if r := run(NewFeiniuClient(FeiniuConfig{})); r.Favorites.Reason != store.ErrFavoriteIdentity.Error() {
 		t.Fatalf("no token=%+v", r)
 	}
-	if r := run(feiniuFavorites(t, "session-three", noPlayback, emptyFavorites, emptyFavorites)); r.Favorites.Ended != 1 {
+	if r := run(feiniuFavorites(t, "session-three", noPlayback, nullFavorites, nullFavorites)); r.Favorites.Ended != 1 {
 		t.Fatalf("empty=%+v", r.Favorites)
 	}
 	user, found, err = env.aux.GetUserState(ctx, 123)
@@ -181,7 +182,10 @@ func TestFeiniuFavoriteSnapshotRequiresCompletePages(t *testing.T) {
 	}{
 		{"login", []string{strings.Replace(showFavorites, `"code":0`, `"code":401`, 1)}, store.ErrFavoriteIncomplete},
 		{"missing code", []string{strings.Replace(showFavorites, `"code":0,`, "", 1)}, store.ErrFavoriteIncomplete},
-		{"absent array", []string{strings.Replace(emptyFavorites, "[]", "null", 1)}, store.ErrFavoriteIncomplete},
+		{"absent array", []string{strings.Replace(emptyFavorites, `,"list":[]`, "", 1)}, store.ErrFavoriteIncomplete},
+		{"nonempty null", []string{strings.Replace(nullFavorites, `"total":0`, `"total":1`, 1)}, store.ErrFavoriteIncomplete},
+		{"empty but more pages", []string{strings.Replace(nullFavorites, `"total":0`, `"total":0,"has_more":true`, 1)}, store.ErrFavoriteIncomplete},
+		{"movie as TV", []string{strings.Replace(showFavorites, "tt123", "tm123", 1)}, store.ErrFavoriteIncomplete},
 		{"ambiguous shape", []string{strings.Replace(emptyFavorites, `"list":[]`, `"list":[],"items":[{}]`, 1)}, store.ErrFavoriteIncomplete},
 		{"outer paging", []string{strings.Replace(emptyFavorites, `"code":0`, `"code":0,"has_more":true`, 1)}, store.ErrFavoriteIncomplete},
 		{"extra envelope", []string{emptyFavorites + showFavorites}, store.ErrFavoriteIncomplete},
@@ -206,6 +210,100 @@ func TestFeiniuFavoriteSnapshotRequiresCompletePages(t *testing.T) {
 			}
 		})
 	}
+}
+
+func TestFavoriteMovieAndTV(t *testing.T) {
+	setTestAuthX(t)
+	ctx := context.Background()
+	env := newTestEnv(t, defaultRules)
+	env.seedTitle(t, 123, registry.StateAvailable, "Example")
+	env.seedEpisode(t, 123, 1, 1, "materialized")
+	followSeason(t, env, 1)
+	const film = `{"guid":"film","type":"Movie","trim_id":"tm456","title":"Sample Film"}`
+	const movie = `{"code":0,"data":{` + favoriteAccountFields + `"total":1,"list":[` + film + `]}}`
+	const mixed = `{"code":0,"data":{` + favoriteAccountFields + `"total":2,"list":[` + film + `,` + firstFavorite + `]}}`
+	one, err := feiniuFavorites(t, "session", noPlayback, movie).FetchFavoriteSnapshot(ctx)
+	if err != nil || !one.Complete || len(one.Entries) != 1 || one.Entries[0].MediaType != "movie" || one.Entries[0].TMDBID != 456 {
+		t.Fatalf("movie=%+v err=%v", one, err)
+	}
+	engine := env.newEngine()
+	if got, err := SyncLibrary(ctx, engine, feiniuFavorites(t, "session", noPlayback, movie)); err != nil || !got.FavoritesRead || got.Favorites.Created != 0 {
+		t.Fatalf("movie baseline=%+v err=%v", got, err)
+	}
+	got, err := SyncLibrary(ctx, engine, feiniuFavorites(t, "session", noPlayback, mixed))
+	if err != nil || !got.FavoritesRead || got.Favorites.Count != 2 || got.Favorites.Created != 1 {
+		t.Fatalf("mixed favorites=%+v err=%v", got, err)
+	}
+	if plans, err := env.st.ListSaveIntents(ctx, 123, true); err != nil || len(plans) != 1 {
+		t.Fatalf("TV plans=%+v err=%v", plans, err)
+	}
+}
+
+func TestSyncLibraryPlaybackSurvivesFavoriteIDCollision(t *testing.T) {
+	setTestAuthX(t)
+	ctx := context.Background()
+	env := newTestEnv(t, defaultRules)
+	title := &registry.Title{TMDBID: 123, NameZH: stringPtr("示例电影"), MediaType: "movie", State: registry.StateAvailable}
+	if err := env.st.CreateTitle(ctx, title); err != nil {
+		t.Fatal(err)
+	}
+	env.putUserState(t, 123, boolPtr(true), intPtr(1), int64Ptr(12345))
+	const play = `{"code":0,"data":[{"guid":"play","title":"示例电影","watched_to":4,"watched_ts":12346}]}`
+	report, err := SyncLibrary(ctx, env.newEngine(), feiniuFavorites(t, "session", play, showFavorites))
+	if err != nil || !report.FavoritesRead || !report.PlaybackRead || report.Watching != 1 {
+		t.Fatalf("sync=%+v err=%v", report, err)
+	}
+	state, found, err := env.aux.GetUserState(ctx, 123)
+	if err != nil || !found || state.Favorited == nil || *state.Favorited ||
+		state.WatchedTo == nil || *state.WatchedTo != 4 || state.LastSeen == nil || *state.LastSeen != 12346 {
+		t.Fatalf("movie progress=%+v err=%v", state, err)
+	}
+}
+
+func TestSyncLibraryWithoutFollowReconcilesRemovals(t *testing.T) {
+	setTestAuthX(t)
+	ctx := context.Background()
+	env := newTestEnv(t, defaultRules)
+	engine := env.newEngine()
+	env.seedTitle(t, 123, registry.StateMatched, "Series")
+	env.putUserState(t, 456, boolPtr(true), intPtr(4), int64Ptr(12345))
+	sync := func(page string) {
+		t.Helper()
+		result, err := SyncLibrary(ctx, engine, feiniuFavorites(t, "session", noPlayback, page))
+		if err != nil || !result.OK || result.Favorites != nil {
+			t.Fatalf("sync=%+v err=%v", result, err)
+		}
+	}
+	check := func(id int64, want bool) {
+		t.Helper()
+		state, found, err := env.aux.GetUserState(ctx, id)
+		if err != nil || !found || state.Favorited == nil || *state.Favorited != want {
+			t.Fatalf("id=%d expected favorite=%v, got %+v %v", id, want, state, err)
+		}
+		if id == 456 && (state.WatchedTo == nil || *state.WatchedTo != 4 || state.LastSeen == nil || *state.LastSeen != 12345) {
+			t.Fatalf("lost playback progress %+v", state)
+		}
+	}
+	for _, page := range []string{
+		"unavailable", `{"code":0,"data":{"total":0}}`,
+		`{"code":0,"data":{"total":1,"list":null}}`,
+		`{"code":0,"data":{"total":0,"list":[],"has_more":true}}`,
+		strings.Replace(showFavorites, `"total":1`, `"total":2`, 1),
+		strings.Replace(showFavorites, "tt123", "tt-invalid", 1),
+	} {
+		sync(page)
+		check(456, true)
+	}
+	sync(showFavorites)
+	check(456, false)
+	check(123, true)
+	sync(`{"code":0,"total":1,"list":[{"guid":"film","trim_id":"tm123"}]}`)
+	check(123, false)
+	sync(showFavorites)
+	check(123, true)
+	sync(`{"code":0,"data":{"total":0,"list":null}}`)
+	check(123, false)
+	check(456, false)
 }
 
 func TestFeiniuFavoriteErrorsHideEndpointAndBody(t *testing.T) {

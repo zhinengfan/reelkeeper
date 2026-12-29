@@ -291,8 +291,47 @@ func TestTMDBExactMatchAutoAccepts(t *testing.T) {
 		t.Errorf("alias = %d found=%v err=%v", tmdbID, found, err)
 	}
 	aliases, err := p.store.ListAliasesByTitle(ctx, 94796)
-	if err != nil || len(aliases) != 1 || aliases[0].Kind != store.AliasKindAccepted {
-		t.Errorf("automatic alias = %+v, err = %v, want accepted", aliases, err)
+	if err != nil || len(aliases) != 2 || aliases[0].Kind != store.AliasKindAccepted || aliases[1].Kind != store.AliasKindAccepted {
+		t.Errorf("automatic aliases = %+v, err = %v, want accepted", aliases, err)
+	}
+	if id, found, err := p.store.GetAlias(ctx, "사랑의 불시착"); err != nil || !found || id != 94796 {
+		t.Errorf("original title alias = %d found=%v err=%v", id, found, err)
+	}
+}
+
+func TestOriginalNameDoesNotOverrideConfirmedAlias(t *testing.T) {
+	ctx := context.Background()
+	p := newPipeline(t, emptyCorrections, `{"results":[{"id":301,"name":"示例剧","original_name":"Sample Show","first_air_date":"2024-01-12"}]}`)
+	if err := p.store.PutAlias(ctx, "Sample Show", 101, "confirmed"); err != nil {
+		t.Fatal(err)
+	}
+	outcome, err := p.matcher.Run(ctx, "示例剧", 2024)
+	if err != nil || outcome.Source != SourceTMDB || outcome.TmdbID != 301 {
+		t.Fatalf("match=%+v err=%v", outcome, err)
+	}
+	if id, found, err := p.store.GetAlias(ctx, "Sample Show"); err != nil || !found || id != 101 {
+		t.Errorf("old alias = %d found=%v err=%v", id, found, err)
+	}
+}
+
+func TestConfirmKeepsOnlyChosenOriginalName(t *testing.T) {
+	ctx := context.Background()
+	p := newPipeline(t, emptyCorrections, `{"results":[]}`)
+	id, err := p.store.PushDecision(ctx, KindMatchAmbiguous, QueuePayload{
+		RawTitle: "示例剧", MediaType: "tv", Year: 2024,
+		Candidates: []QueueCandidate{{ID: 101, OriginalName: "Other Show"}, {ID: 102, OriginalName: "Test Show"}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.matcher.Confirm(ctx, ConfirmOptions{QueueID: id, TMDBID: 102}); err != nil {
+		t.Fatal(err)
+	}
+	if id, found, err := p.store.GetAlias(ctx, "Test Show"); err != nil || !found || id != 102 {
+		t.Errorf("chosen alias = %d found=%v err=%v", id, found, err)
+	}
+	if _, found, err := p.store.GetAlias(ctx, "Other Show"); err != nil || found {
+		t.Errorf("unconfirmed alias found=%v err=%v", found, err)
 	}
 }
 

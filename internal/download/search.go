@@ -381,6 +381,10 @@ func (r *Runner) searchFailure(ctx context.Context, job registry.DownloadJob, cl
 // automatic search step and the manual read-only dry-run. An empty reason means
 // the candidate is eligible; anything else names the gate that rejected it.
 func candidateFilterReason(candidate Candidate, titles []string, year *int, season, episode int, quality rules.QualityPolicy, cfg rules.DownloadRules) string {
+	releaseSeason, releaseEpisode, explicit := bt.ReleaseCoordinates(candidate.Title)
+	if bt.MatchesBatchReleaseTitle(candidate.Title, titles) || releaseEpisode == 0 && bt.MatchesSeasonReleaseTitle(candidate.Title, titles, season) {
+		return "not_single_episode"
+	}
 	if reason := candidateTitleFilterReason(candidate, titles, year); reason != "" {
 		return reason
 	}
@@ -390,15 +394,8 @@ func candidateFilterReason(candidate Candidate, titles []string, year *int, seas
 	if bt.ReleaseEpisodeCount(candidate.Title) != 1 {
 		return "not_single_episode"
 	}
-	releaseSeason, releaseEpisode, explicit := bt.ReleaseCoordinates(candidate.Title)
-	if explicit {
-		if releaseSeason != season || releaseEpisode != episode {
-			return "wrong_coordinates"
-		}
-	} else {
-		if releaseEpisode == 0 || releaseEpisode != episode {
-			return "wrong_coordinates"
-		}
+	if releaseEpisode == 0 || releaseEpisode != episode || explicit && releaseSeason != season {
+		return "wrong_coordinates"
 	}
 	return quality.Rejection(candidate.Quality)
 }
@@ -587,7 +584,8 @@ func (r *Runner) authorizeAttemptForPath(ctx context.Context, job registry.Downl
 	if err != nil {
 		return auth, Candidate{}, err
 	}
-	seasonMatch := candidate.Manifest && bt.MatchesSeasonReleaseTitle(candidate.Title, titles, *job.Season) && candidateYearReason(candidate, titles, auth.title.Year) == ""
+	seasonMatch := candidate.Manifest && (bt.MatchesSeasonReleaseTitle(candidate.Title, titles, *job.Season) ||
+		bt.MatchesBatchReleaseTitle(candidate.Title, titles)) && candidateYearReason(candidate, titles, auth.title.Year) == ""
 	if !seasonMatch {
 		if reason := candidateTitleFilterReason(candidate, titles, auth.title.Year); reason != "" {
 			return auth, Candidate{}, fmt.Errorf("%w: candidate %s", ErrAuthorization, reason)

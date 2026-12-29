@@ -114,14 +114,15 @@ func (c *FeiniuClient) Summary(ctx context.Context) (*FeiniuSummary, error) {
 // not say", which PutUserState stores as COALESCE(NULL, old). GUID and Season are kept
 // only so a record that cannot be resolved to a TMDB id can be reported by name.
 type WatchRecord struct {
-	TMDBID    int64  `json:"tmdb_id"`
-	Name      string `json:"name,omitempty"`
-	GUID      string `json:"guid,omitempty"`
-	Year      int    `json:"year,omitempty"`
-	Season    int    `json:"season,omitempty"`
-	Favorited *bool  `json:"favorited,omitempty"`
-	WatchedTo *int   `json:"watched_to,omitempty"`
-	LastSeen  *int64 `json:"last_seen,omitempty"`
+	favoriteMedia string
+	TMDBID        int64  `json:"tmdb_id"`
+	Name          string `json:"name,omitempty"`
+	GUID          string `json:"guid,omitempty"`
+	Year          int    `json:"year,omitempty"`
+	Season        int    `json:"season,omitempty"`
+	Favorited     *bool  `json:"favorited,omitempty"`
+	WatchedTo     *int   `json:"watched_to,omitempty"`
+	LastSeen      *int64 `json:"last_seen,omitempty"`
 }
 
 type UserStateFeeds struct {
@@ -134,10 +135,11 @@ type UserStateFeeds struct {
 // like failures; Warnings are records that could not be used.
 type FetchResult struct {
 	UserStateFeeds
-	Records   []WatchRecord `json:"records,omitempty"`
-	Warnings  []string      `json:"warnings,omitempty"`
-	Notes     []string      `json:"notes,omitempty"`
-	Reachable bool          `json:"reachable"`
+	replaceFavorites bool
+	Records          []WatchRecord `json:"records,omitempty"`
+	Warnings         []string      `json:"warnings,omitempty"`
+	Notes            []string      `json:"notes,omitempty"`
+	Reachable        bool          `json:"reachable"`
 }
 
 // FetchUserState reads favorites (POST favorite/list) and watch progress (GET
@@ -171,7 +173,7 @@ func (c *FeiniuClient) fetchUserState(ctx context.Context, following bool, favor
 
 	var favorites []WatchRecord
 	if !following {
-		favorites, favoriteErr = c.fetchFavorites(ctx)
+		favorites, result.replaceFavorites, favoriteErr = c.fetchFavorites(ctx)
 	}
 	if favoriteErr == nil {
 		result.FavoritesRead = true
@@ -206,20 +208,20 @@ func (c *FeiniuClient) fetchUserState(ctx context.Context, following bool, favor
 	return result, nil
 }
 
-func (c *FeiniuClient) fetchFavorites(ctx context.Context) ([]WatchRecord, error) {
+func (c *FeiniuClient) fetchFavorites(ctx context.Context) ([]WatchRecord, bool, error) {
 	body, err := c.do(ctx, http.MethodPost, "/v/api/v1/favorite/list", []byte(`{}`))
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	yes := true
 	records, err := decodeWatchRecords(body, &yes)
 	if err != nil {
-		return nil, errors.New("invalid favorite/list response")
+		return nil, false, errors.New("invalid favorite/list response")
 	}
 	for i := range records {
 		records[i].WatchedTo, records[i].LastSeen = nil, nil
 	}
-	return records, nil
+	return records, completeDisplayFavorites(body, records), nil
 }
 
 func (c *FeiniuClient) fetchPlays(ctx context.Context) ([]WatchRecord, []string, error) {
@@ -361,14 +363,14 @@ func decodeWatchRecords(body []byte, defaultFavorited *bool) ([]WatchRecord, err
 
 // recordShape is how one 飞牛 endpoint spells the shared field names; the two user-state
 // endpoints reuse the same keys for different things, so a single field list cannot be right
-// for both. favorite/list: title = the show name, episode_number = 0, trim_id = tt+TMDB id.
+// for both. favorite/list: title = the work name, episode_number = 0, trim_id = tt/tm + TMDB id.
 // play/list: title = the episode name, tv_title = the show, trim_id = null. The shape also
 // decides which name key wins and whether trim_id may be read as a TMDB id.
 type recordShape struct {
 	defaultFavorited *bool    // applied when the payload omits the flag
 	nameKeys         []string // first non-empty value is the show name
 	watchedKeys      []string // keys that carry watch progress; nil = none
-	useTrimID        bool     // only favorite/list: trim_id is tt+tmdb_id
+	useTrimID        bool     // only favorite/list
 	skipSeasonAbove  int      // > 0: records of later seasons are skipped with a note
 	notes            *[]string
 }
@@ -535,16 +537,21 @@ func recordFromMap(record map[string]any, shape recordShape) (WatchRecord, bool)
 	out.Year = int(firstInt(record, "year", "release_year", "releaseYear"))
 	out.Season = int(firstInt(record, "season_number", "seasonNumber", "season"))
 
-	if out.TMDBID == 0 && shape.useTrimID {
-		// favorite/list identifies a title as trim_id = "tt" + tmdb_id. The same
-		// payload also carries imdb_id (tt00000001), which is an IMDb id and must
-		// never be read as a TMDB id — only trim_id is.
+	if shape.useTrimID {
+		// The similarly formatted imdb_id is not a TMDB identifier.
 		rawTrim := strings.TrimSpace(stringValue(record["trim_id"]))
-		if parsed, ok := tmdbIDFromTrimID(rawTrim); ok {
-			out.TMDBID = parsed
-		} else if rawTrim != "" && shape.notes != nil {
+		switch media := strings.ToLower(firstString(record, "type")); media {
+		case "movie", "tv":
+			out.favoriteMedia = media
+		}
+		if parsed, media, ok := parseTrimID(rawTrim); ok {
+			if out.TMDBID != 0 && out.TMDBID != parsed || out.favoriteMedia != "" && out.favoriteMedia != media {
+				return WatchRecord{}, false
+			}
+			out.TMDBID, out.favoriteMedia = parsed, media
+		} else if out.TMDBID == 0 && rawTrim != "" && shape.notes != nil {
 			*shape.notes = append(*shape.notes, fmt.Sprintf(
-				"favorite %q (guid=%s) has invalid trim_id=%q (expected tt and digits), treating TMDB ID as missing",
+				"favorite %q (guid=%s) has invalid trim_id=%q (expected tt or tm and digits), treating TMDB ID as missing",
 				out.Name, out.GUID, rawTrim))
 		}
 	}
@@ -576,25 +583,25 @@ func recordFromMap(record map[string]any, shape recordShape) (WatchRecord, bool)
 	return out, true
 }
 
-// tmdbIDFromTrimID parses 飞牛's trim_id, which is "tt" + the TMDB id (tt900001 ↔ tmdb
-// 900001). It is deliberately strict: anything other than "tt" followed by digits is
-// "no id", never a guess.
-func tmdbIDFromTrimID(raw string) (int64, bool) {
+func parseTrimID(raw string) (int64, string, bool) {
 	trimmed := strings.TrimSpace(raw)
-	if len(trimmed) <= 2 || !strings.EqualFold(trimmed[:2], "tt") {
-		return 0, false
+	if len(trimmed) <= 2 {
+		return 0, "", false
 	}
-	digits := trimmed[2:]
-	for _, r := range digits {
-		if r < '0' || r > '9' {
-			return 0, false
-		}
+	var media string
+	switch strings.ToLower(trimmed[:2]) {
+	case "tt":
+		media = "tv"
+	case "tm":
+		media = "movie"
+	default:
+		return 0, "", false
 	}
-	id, err := strconv.ParseInt(digits, 10, 64)
-	if err != nil || id <= 0 {
-		return 0, false
+	id, err := strconv.ParseUint(trimmed[2:], 10, 63)
+	if err != nil || id == 0 {
+		return 0, "", false
 	}
-	return id, true
+	return int64(id), media, true
 }
 
 // mergeWatchRecords unions records by TMDB id, or by normalized name when the
@@ -651,6 +658,11 @@ func mergeWatchRecords(groups ...[]WatchRecord) []WatchRecord {
 // otherwise the normalized show name (play/list has no id at all).
 func watchRecordKey(record WatchRecord) string {
 	if record.TMDBID > 0 {
+		// TMDB movie and TV numbers overlap. Keep movie favorites separate
+		// until the registry resolves the media type for this number.
+		if record.favoriteMedia == "movie" {
+			return "movie:" + strconv.FormatInt(record.TMDBID, 10)
+		}
 		return "id:" + strconv.FormatInt(record.TMDBID, 10)
 	}
 	if name := match.Normalize(record.Name); name != "" {
