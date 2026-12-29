@@ -13,7 +13,7 @@ import (
 
 // StageDownload pins a completed download under a job-owned name. Cleanup
 // always unlinks that name, never the downloader's path.
-func StageDownload(ctx context.Context, root, source, dest string, size int64) (PreparedFile, error) {
+func StageDownload(ctx context.Context, root, source, dest string, size int64) (_ PreparedFile, err error) {
 	if err := ctx.Err(); err != nil {
 		return PreparedFile{}, err
 	}
@@ -32,6 +32,15 @@ func StageDownload(ctx context.Context, root, source, dest string, size int64) (
 	}
 
 	staged, expected, err := stageFile(ctx, src, original, source, dest)
+	if errors.Is(err, os.ErrExist) {
+		staged, expected, err = retainedStage(ctx, src, original, dest)
+	} else if err == nil {
+		defer func() {
+			if err != nil {
+				removeIfSame(dest, staged)
+			}
+		}()
+	}
 	if err != nil {
 		return PreparedFile{}, err
 	}
@@ -56,19 +65,20 @@ func stageFile(ctx context.Context, src *os.File, original os.FileInfo, source, 
 	// A link would inherit the download's mode. Never chmod a seeding file.
 	if original.Mode().Perm()&0444 == 0444 {
 		err := linkFile(source, dest)
-		switch {
-		case err == nil:
+		if err == nil {
+			// The source name can be replaced between open and link.
+			if !unchanged(dest, original) {
+				current, _ := os.Lstat(source)
+				removeIfSame(dest, current)
+				return nil, "", ErrSourceInvalid
+			}
 			return original, "", nil
-		case errors.Is(err, os.ErrExist):
-			return retainedStage(ctx, src, original, dest)
-		case !linkUnavailable(err):
+		}
+		if !linkUnavailable(err) {
 			return nil, "", err
 		}
 	}
 	out, err := os.OpenFile(dest, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0600)
-	if errors.Is(err, os.ErrExist) {
-		return retainedStage(ctx, src, original, dest)
-	}
 	if err != nil {
 		return nil, "", err
 	}

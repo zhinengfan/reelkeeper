@@ -97,6 +97,24 @@ func TestBTStagingRejectsRedirectBeforeSubmit(t *testing.T) {
 	}
 }
 
+func TestBTStagingRejectsReplacedJobDirectory(t *testing.T) {
+	f := newFixture(t)
+	f.plan(t)
+	r := f.runner(t)
+	job := f.runUntil(t, r, registry.JobVerifying, 8)
+	redirect := t.TempDir()
+	if err := os.Symlink(redirect, filepath.Join(f.stagingDir, "job-1-attempt-1")); err != nil {
+		t.Fatal(err)
+	}
+	got, step, err := r.AdvanceJob(f.ctx, job.ID)
+	if err != nil || got.State != registry.JobFailed || step.Reason != "staging" {
+		t.Fatalf("state=%s step=%s err=%v", got.State, step.Reason, err)
+	}
+	if files, err := os.ReadDir(redirect); err != nil || len(files) != 0 {
+		t.Fatal("wrote to redirected job directory")
+	}
+}
+
 func TestBTStagingRejectsUnrelatedBytes(t *testing.T) {
 	f := newFixture(t)
 	f.plan(t)

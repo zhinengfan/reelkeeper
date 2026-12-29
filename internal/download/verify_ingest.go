@@ -105,6 +105,9 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 	}
 	stageDir := filepath.Join(r.cfg.StagingDir, fmt.Sprintf("job-%d-attempt-%d", job.ID, attempt.ID))
 	if err := r.prepareStaging(stageDir); err != nil {
+		if errors.Is(err, errUpgradeChanged) {
+			return r.failStep(ctx, job, "staging", "staging directory is not private")
+		}
 		return r.waitForStaging(ctx, job)
 	}
 	stagePath := filepath.Join(stageDir, filepath.Base(selected.Name))

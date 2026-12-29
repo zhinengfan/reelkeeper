@@ -83,4 +83,51 @@ func TestStageDownloadRejectsChangedSource(t *testing.T) {
 	if _, err := StageDownload(context.Background(), f.staging, f.source, dest, int64(len(f.content))); !errors.Is(err, ErrSourceInvalid) {
 		t.Fatalf("replacement must not be published: %v", err)
 	}
+	if _, err := os.Lstat(dest); !os.IsNotExist(err) {
+		t.Fatal("left a link to the replaced source")
+	}
+}
+
+func TestStageDownloadCleansOnlyItsOwnNewLink(t *testing.T) {
+	for _, mode := range []string{"new", "retained", "replaced"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newPublishFixture(t)
+			if err := os.Chmod(f.source, 0644); err != nil {
+				t.Fatal(err)
+			}
+			dest := filepath.Join(t.TempDir(), "staged.mkv")
+			if mode == "retained" {
+				if err := os.Link(f.source, dest); err != nil {
+					t.Fatal(err)
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			original := linkFile
+			defer func() { linkFile = original }()
+			linkFile = func(from, to string) error {
+				err := original(from, to)
+				if mode == "replaced" {
+					if err := os.Remove(to); err != nil {
+						t.Fatal(err)
+					}
+					if err := os.WriteFile(to, []byte("other"), 0600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				cancel()
+				return err
+			}
+			if _, err := StageDownload(ctx, f.staging, f.source, dest, int64(len(f.content))); err == nil {
+				t.Fatal("staging completed after cancellation")
+			}
+			data, err := os.ReadFile(dest)
+			if mode == "new" && !os.IsNotExist(err) || mode == "retained" && string(data) != string(f.content) || mode == "replaced" && string(data) != "other" {
+				t.Fatal("incorrect cleanup of staged file", err)
+			}
+			if data, err = os.ReadFile(f.source); err != nil || string(data) != string(f.content) {
+				t.Fatal("original download changed", err)
+			}
+		})
+	}
 }
