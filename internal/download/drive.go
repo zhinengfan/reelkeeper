@@ -25,13 +25,23 @@ func validateDrives(cfg *Config) error {
 		}
 		return path
 	}
-	roots := []string{cfg.MediaRoot, cfg.StagingDir, cfg.PrivateDir, cfg.LockDir}
+	overlap := func(a, b string) bool {
+		return libraryfile.WithinRoot(a, b) || libraryfile.WithinRoot(b, a)
+	}
+	roots := []string{cfg.MediaRoot, cfg.PrivateDir, cfg.LockDir}
 	if cfg.Adapter != nil {
 		roots = append(roots, cfg.SavePath)
 	}
 	for _, inst := range cfg.Instances {
 		roots = append(roots, inst.SavePath)
 	}
+	staging := resolve(cfg.StagingDir)
+	for _, root := range roots {
+		if overlap(cfg.StagingDir, root) || overlap(staging, resolve(root)) {
+			return errors.New("download: staging must be separate from downloads, library and private data")
+		}
+	}
+	roots = append(roots, cfg.StagingDir)
 	for _, d := range cfg.Drives {
 		supported := drive.SupportsShareTransfer(d.Provider) || d.Provider == "aliyun" && !d.Official
 		if !supported || d.ID == "" || used[d.ID] || d.Identity == "" {
@@ -48,8 +58,7 @@ func validateDrives(cfg *Config) error {
 			return errors.New("download: a drive must use a real directory")
 		}
 		for _, root := range roots {
-			actual, other := resolve(d.Root), resolve(root)
-			if libraryfile.WithinRoot(d.Root, root) || libraryfile.WithinRoot(root, d.Root) || libraryfile.WithinRoot(actual, other) || libraryfile.WithinRoot(other, actual) {
+			if overlap(d.Root, root) || overlap(resolve(d.Root), resolve(root)) {
 				return errors.New("download: drive directories must be separate from each other, downloads, library and private data")
 			}
 		}

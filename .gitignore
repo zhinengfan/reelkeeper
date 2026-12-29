@@ -39,6 +39,7 @@ credentials/
 *.bak
 *.bak-*
 .rules-backups/
+.rk-staging/
 db-snapshots/
 runtime-health/
 data/

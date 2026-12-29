@@ -27,6 +27,8 @@ rk db maintenance verify --config ./backup --migration "$id" --json
 
 备份包含独立 SQLite 副本、配置、规则备份和 `downloads/`，其中可能有正片和敏感数据。新建时默认请求目录权限 `0700`、文件权限 `0600`。[共享权限](configuration.md#共享配置目录)本身不会导致备份验证失败。复制到其他磁盘时保留隐藏文件、权限和硬链接。清单记录凭据引用和摘要，凭据内容由单独的 `credentials/` 卷提供。如果飞牛影视地址由 `FNTV_BASE` 提供，执行维护命令时也请设置相同的地址，以便校验凭据归属。此备份不参与[日常快照轮换](operations.md)，请单独预留空间。
 
+媒体目录旁的 `.rk-staging` 在配置目录之外。停写后请连同媒体库单独备份，保留隐藏文件和硬链接关系。确认旧 `downloads/staging` 没有待处理任务或回退文件后，再按[挂载说明](compose.md)切换。
+
 ## 核对旧版 BT 配置
 
 如果 `sources.yaml` 里仍有 `bt[]`，升级前逐项检查。

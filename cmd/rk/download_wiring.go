@@ -149,7 +149,6 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 		return nil, result, fmt.Errorf("download wiring: resolve data directory: %w", err)
 	}
 	privateDir := filepath.Join(dataDir, "downloads", "private")
-	stagingDir := filepath.Join(dataDir, "downloads", "staging")
 	lockDir := filepath.Join(dataDir, "downloads", "locks")
 
 	vault := config.Credentials{DataDir: dataDir}
@@ -182,7 +181,7 @@ func buildDownloadRunner(deps downloadWiringDeps) (*download.Runner, downloadWir
 		ScanNotifier: scanAfterSave(dataDir, sources),
 		Location:     loc, RefreshDates: seasonDates(deps.Store, tmdb.Config{APIKey: tmdbKey(dataDir, sources, "")}),
 		Policy: deps.Policy, Store: deps.Store, Adapter: target.Driver, Drives: drives,
-		MediaRoot: targets.mediaRoot, PrivateDir: privateDir, StagingDir: stagingDir, LockDir: lockDir,
+		MediaRoot: targets.mediaRoot, PrivateDir: privateDir, StagingDir: download.StagingDir(targets.mediaRoot), LockDir: lockDir,
 		SavePath: target.SavePath, Category: target.Category, Instances: targets.instances,
 		LegacyDefault: len(sources.BT) > 0 && len(targets.instances) == 1, FFprobePath: "ffprobe", FFMpegPath: "ffmpeg", Logger: rklog.Default(),
 	}

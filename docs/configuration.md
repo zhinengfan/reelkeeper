@@ -20,7 +20,7 @@ docker compose exec reelkeeper rk rules validate
 | [hooks.yaml](../configs/hooks.example.yaml) | 事件通知的接收端。模板没有启用订阅。 |
 | [selection.cms.yaml](../configs/selection.cms.example.yaml)、[selection.bt.yaml](../configs/selection.bt.example.yaml)、[selection.pan.yaml](../configs/selection.pan.example.yaml) | 各类来源的候选筛选规则。 |
 | `registry.db` | SQLite 登记库，记录作品、分集、文件、任务和事件。 |
-| `downloads/` | 下载任务的私有文件、暂存内容和升级前保留的视频。 |
+| `downloads/` | 下载任务的私有文件和锁。待验片文件与视频升级回退文件放在[媒体目录旁的暂存区](bt.md#配置挂载)。 |
 | `credentials/` | 服务私有凭据和工具账号。配置文件中仅引用标识。单独保护和备份此目录。 |
 | `agent/`、`control/` | 受限 Agent 和管理员各自的本地套接字。只向 Agent 分享前者。 |
 | `db-snapshots/`、`runtime-health/` | 自动快照和业务健康记录。 |

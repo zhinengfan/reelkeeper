@@ -74,3 +74,30 @@ func TestCheckWriteDirectorySelection(t *testing.T) {
 		t.Fatal(r)
 	}
 }
+
+func TestCheckWritePublish(t *testing.T) {
+	data, config := t.TempDir(), t.TempDir()
+	media, staging := filepath.Join(data, "media"), filepath.Join(data, ".rk-staging")
+	if err := os.Mkdir(media, 0755); err != nil {
+		t.Fatal(err)
+	}
+	probe := func(ok bool) {
+		t.Helper()
+		out, _, err := runRoot(t, "library", "check-write", "--publish", "--json", "--config", config, "--media-root", media)
+		var report checkWriteReport
+		if (err == nil) != ok || json.Unmarshal([]byte(out), &report) != nil || !ok && report.Stage != "link from download staging" {
+			t.Fatalf("publish check: %v %s", err, out)
+		}
+	}
+	probe(true)
+	if _, err := os.Lstat(staging); !os.IsNotExist(err) {
+		t.Fatal("probe left an empty staging directory")
+	}
+	if err := os.Symlink(t.TempDir(), staging); err != nil {
+		t.Fatal(err)
+	}
+	probe(false)
+	if _, _, err := runRoot(t, "library", "check-write", "--config", config, "--media-root", media); err != nil {
+		t.Fatal("playback-only check should not need download storage", err)
+	}
+}

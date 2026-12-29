@@ -702,6 +702,9 @@ func (r *Runner) advanceQueued(ctx context.Context, job registry.DownloadJob) (r
 			return r.failStep(ctx, job, "invalid_manifest", "cannot verify bound files")
 		}
 	}
+	if err := r.checkPublication(); err != nil {
+		return r.waitForStaging(ctx, job)
+	}
 	capacity, err := r.transferCapacity(ctx, authorization.config, candidate.ExternalID)
 	if err != nil {
 		return job, "capacity", err

@@ -2,6 +2,7 @@ package main
 
 import (
 	"os"
+	"path/filepath"
 	"testing"
 
 	"github.com/zhinengfan/reelkeeper/internal/registry"
@@ -139,6 +140,9 @@ func TestV3AcceptanceTightenBeforePublish(t *testing.T) {
 	if err != nil || len(ingests) != 1 || ingests[0].State != registry.IngestPrepared ||
 		job.State != registry.JobWaiting || derefString(job.WaitReason) != "quality_policy_changed" {
 		t.Fatalf("tightened minimum: state=%s wait=%s ingests=%d err=%v", job.State, derefString(job.WaitReason), len(ingests), err)
+	}
+	if filepath.Dir(filepath.Dir(ingests[0].StagingPath)) != filepath.Join(filepath.Dir(f.media), ".rk-staging") {
+		t.Fatal("delivery was staged outside the media mount")
 	}
 	if got, err := os.ReadFile(ingests[0].StagingPath); err != nil || string(got) != body {
 		t.Fatal("missing staged bytes after quality hold", err)

@@ -14,6 +14,8 @@ rk library check-write --media-root /srv/media --json
 
 只检查某个已有子目录时，加 `--subdir 'tv/示例剧 (2024)'`。路径相对于媒体根。命令不建目录，也不回退到其他位置。
 
+排查下载入库时加 `--publish`。它还会从媒体根旁的 `.rk-staging` 向选定目录试建硬链接，结束后清理探针及本次新建的空暂存目录。
+
 ## 根据报告定位原因
 
 先看 `path`、`stage` 和 `cleanup`。失败时检查 `error`。若提示可能有残留，按路径核对临时文件和链接，不要批量删除。

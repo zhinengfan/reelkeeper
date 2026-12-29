@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
@@ -103,27 +104,8 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 		}
 	}
 	stageDir := filepath.Join(r.cfg.StagingDir, fmt.Sprintf("job-%d-attempt-%d", job.ID, attempt.ID))
-	if err := os.MkdirAll(stageDir, 0o700); err != nil {
-		return job, "staging", err
-	}
-	if err := r.checkPrivateStageDir(stageDir); err != nil {
-		if !errors.Is(err, errUpgradeChanged) {
-			return job, "staging", err
-		}
-		return r.failStep(ctx, job, "staging", "staging directory is not private")
-	}
-	mediaInfo, err := os.Stat(r.cfg.MediaRoot)
-	if err != nil {
-		return job, "staging_filesystem", err
-	}
-	stageInfo, err := os.Stat(stageDir)
-	if err != nil {
-		return job, "staging_filesystem", err
-	}
-	mediaDev, _, mediaOK := deviceInode(mediaInfo)
-	stageDev, _, stageOK := deviceInode(stageInfo)
-	if !mediaOK || !stageOK || mediaDev != stageDev {
-		return r.failStep(ctx, job, "staging_filesystem", "private staging and destination media root are on different filesystems")
+	if err := r.prepareStaging(stageDir); err != nil {
+		return r.waitForStaging(ctx, job)
 	}
 	stagePath := filepath.Join(stageDir, filepath.Base(selected.Name))
 	var dev, ino uint64
@@ -143,7 +125,9 @@ func (r *Runner) verifySource(ctx context.Context, job registry.DownloadJob, att
 		}
 		dev, ino, digest = receipt.Dev, receipt.Ino, receipt.Digest
 	} else {
-		_, dev, ino, digest, err = copyToStaging(ctx, source, stagePath, selected.Size)
+		var staged libraryfile.PreparedFile
+		staged, err = libraryfile.StageDownload(ctx, r.cfg.SavePath, source, stagePath, selected.Size)
+		dev, ino, digest = staged.Dev, staged.Ino, staged.SHA256
 	}
 	if errors.Is(err, os.ErrNotExist) {
 		return r.sourceFailure(ctx, job, err)
@@ -371,9 +355,7 @@ func (r *Runner) prepareIngest(ctx context.Context, job registry.DownloadJob, at
 		return r.failStep(ctx, job, "final_path", "final path is outside the configured media root")
 	}
 	if _, statErr := os.Lstat(finalPath); statErr == nil {
-		if job.UpgradeFrom != nil || verifyFileEvidence(finalPath, dev, ino, *ledger.Bytes, *ledger.SHA256) != nil {
-			return r.failStep(ctx, job, "destination_exists", "final path is occupied by another file")
-		}
+		return r.failStep(ctx, job, "destination_exists", "final path was occupied before preparation")
 	} else if !os.IsNotExist(statErr) {
 		return r.failStep(ctx, job, "destination_exists", statErr.Error())
 	}
@@ -474,6 +456,9 @@ func (r *Runner) publishIngest(ctx context.Context, job registry.DownloadJob, at
 				return job, "maintenance", err
 			}
 			if err := r.backupUpgrade(ctx, current, ingest); err != nil {
+				if errors.Is(err, syscall.EXDEV) {
+					return r.waitForStaging(ctx, job)
+				}
 				return r.ingestFailure(ctx, job, ingest, err)
 			}
 		}
@@ -493,6 +478,9 @@ func (r *Runner) publishIngest(ctx context.Context, job registry.DownloadJob, at
 	if err != nil {
 		if errors.Is(err, libraryfile.ErrDestinationExists) {
 			return r.holdRegistration(ctx, job, "destination_conflict")
+		}
+		if errors.Is(err, syscall.EXDEV) {
+			return r.waitForStaging(ctx, job)
 		}
 		return job, "publish", err
 	}

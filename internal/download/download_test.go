@@ -244,7 +244,7 @@ type fixture struct {
 
 func singleTorrent(t *testing.T, name string, size int64) (string, []byte) {
 	t.Helper()
-	payload := []byte(fmt.Sprintf("d4:infod6:lengthi%de4:name%d:%s12:piece lengthi16384e6:pieces20:01234567890123456789ee", size, len(name), name))
+	payload := []byte(fmt.Sprintf("d4:infod6:lengthi%de4:name%d:%s12:piece lengthi%de6:pieces20:01234567890123456789ee", size, len(name), name, max(16384, size)))
 	hash, err := bt.InfoHashV1(payload)
 	if err != nil {
 		t.Fatal(err)

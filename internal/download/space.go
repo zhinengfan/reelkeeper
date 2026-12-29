@@ -5,13 +5,12 @@ import (
 	"fmt"
 	"math"
 	"os"
-	"path/filepath"
 
 	"github.com/zhinengfan/reelkeeper/internal/rules"
 )
 
-// The library is a hard link to staging. The qB download may share that
-// filesystem, in which case its preallocation and the private copies add up.
+// Before the file exists, reserve for a copy even on one device. A read-only
+// bind or the source mode may prevent sharing the downloader's inode.
 func (r *Runner) transferCapacity(ctx context.Context, cfg rules.DownloadRules, hash string) (CapacityResult, error) {
 	download, stage, err := r.cfg.Store.DownloadReservations(ctx, r.cfg.AdapterKind, r.cfg.AdapterInstanceID, hash)
 	if err != nil {
@@ -22,16 +21,6 @@ func (r *Runner) transferCapacity(ctx context.Context, cfg rules.DownloadRules, 
 	}
 	root := r.cfg.MediaRoot
 	staging := r.cfg.StagingDir
-	for {
-		if _, err := os.Stat(staging); !os.IsNotExist(err) {
-			break
-		}
-		parent := filepath.Dir(staging)
-		if parent == staging {
-			break
-		}
-		staging = parent
-	}
 	devices := map[string]uint64{}
 	for _, path := range []string{r.cfg.SavePath, root, staging} {
 		info, err := os.Stat(path)

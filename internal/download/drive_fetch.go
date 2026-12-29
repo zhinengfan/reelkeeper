@@ -24,25 +24,6 @@ func (r *Runner) deliveryPath(j registry.DownloadJob, a registry.DownloadAttempt
 	return filepath.Join(r.cfg.StagingDir, fmt.Sprintf("job-%d-attempt-%d", j.ID, a.ID), deliveryName(s))
 }
 
-func (r *Runner) prepareDelivery(dir string) error {
-	if err := os.MkdirAll(dir, 0700); err != nil {
-		return errDeliveryFile
-	}
-	root, err := libraryfile.NewRootGuard(r.cfg.StagingDir)
-	if err != nil || root.Check() != nil || !libraryfile.WithinRoot(root.Lexical(), dir) {
-		return errDeliveryFile
-	}
-	if err := r.checkPrivateStageDir(dir); err != nil {
-		return errDeliveryFile
-	}
-	media, _, ok := libraryfile.DirectoryIdentity(r.cfg.MediaRoot)
-	stage, _, valid := libraryfile.DirectoryIdentity(dir)
-	if !ok || !valid || media != stage {
-		return errDeliveryFile
-	}
-	return nil
-}
-
 func stageEvidence(ctx context.Context, dst string, size int64, digest string) (stagedDelivery, error) {
 	info, dev, ino, err := regularIdentity(dst)
 	if err != nil || info.Size() != size || digest == "" {
@@ -108,8 +89,8 @@ func (r *Runner) advanceDelivery(ctx context.Context, j registry.DownloadJob) (r
 	}
 	dst := r.deliveryPath(j, a, spec)
 	dir := filepath.Dir(dst)
-	if r.prepareDelivery(dir) != nil {
-		return r.waitDelivery(ctx, j, "staging_filesystem", 1)
+	if err := r.prepareStaging(dir); err != nil {
+		return r.waitForStaging(ctx, j)
 	}
 	if j.State == registry.JobQueued && spec.Remote == nil {
 		out, err := r.transition(ctx, j, registry.JobDownloading, registry.JobTransition{})
