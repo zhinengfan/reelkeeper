@@ -239,6 +239,27 @@ func TestFavoriteMovieAndTV(t *testing.T) {
 	}
 }
 
+func TestSyncLibraryPlaybackSurvivesFavoriteIDCollision(t *testing.T) {
+	setTestAuthX(t)
+	ctx := context.Background()
+	env := newTestEnv(t, defaultRules)
+	title := &registry.Title{TMDBID: 123, NameZH: stringPtr("示例电影"), MediaType: "movie", State: registry.StateAvailable}
+	if err := env.st.CreateTitle(ctx, title); err != nil {
+		t.Fatal(err)
+	}
+	env.putUserState(t, 123, boolPtr(true), intPtr(1), int64Ptr(12345))
+	const play = `{"code":0,"data":[{"guid":"play","title":"示例电影","watched_to":4,"watched_ts":12346}]}`
+	report, err := SyncLibrary(ctx, env.newEngine(), feiniuFavorites(t, "session", play, showFavorites))
+	if err != nil || !report.FavoritesRead || !report.PlaybackRead || report.Watching != 1 {
+		t.Fatalf("sync=%+v err=%v", report, err)
+	}
+	state, found, err := env.aux.GetUserState(ctx, 123)
+	if err != nil || !found || state.Favorited == nil || *state.Favorited ||
+		state.WatchedTo == nil || *state.WatchedTo != 4 || state.LastSeen == nil || *state.LastSeen != 12346 {
+		t.Fatalf("movie progress=%+v err=%v", state, err)
+	}
+}
+
 func TestSyncLibraryWithoutFollowReconcilesRemovals(t *testing.T) {
 	setTestAuthX(t)
 	ctx := context.Background()

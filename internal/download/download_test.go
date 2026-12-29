@@ -827,6 +827,8 @@ func TestCandidatePolicyVersionedEpisodes(t *testing.T) {
 		{"[Group] Test Show - 01v2 [1080p]", ""},
 		{"[Group] Test Show - 02 [1080p]", "wrong_coordinates"},
 		{"[Group] Test Show [01-12] [1080p]", "not_single_episode"},
+		{"[Group] Test Show [01][02] [1080p]", "not_single_episode"},
+		{"[Group] Test Show [01]Origins [1080p]", "wrong_title"},
 		{"[Group] Test Show - 01-12 [1080p]", "not_single_episode"},
 		{"[Group] Test Show [Batch] [1080p]", "not_single_episode"},
 		{"Test Show S01 Complete 1080p", "not_single_episode"},

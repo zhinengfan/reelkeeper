@@ -111,9 +111,14 @@ func SyncLibrary(ctx context.Context, engine *Engine, client *FeiniuClient) (*Sy
 		case err != nil:
 			return result, fmt.Errorf("library sync: read title %d: %w", record.TMDBID, err)
 		case record.favoriteMedia != "" && title.MediaType != record.favoriteMedia:
-			result.Skipped++
-			continue
-		case record.WatchedTo != nil && *record.WatchedTo > 0:
+			// A play may have resolved to this id independently of the favorite.
+			record.Favorited = nil
+			if record.WatchedTo == nil && record.LastSeen == nil {
+				result.Skipped++
+				continue
+			}
+		}
+		if title != nil && record.WatchedTo != nil && *record.WatchedTo > 0 {
 			watching = append(watching, watchUpdate{title, *record.WatchedTo})
 		}
 		states = append(states, registry.UserState{

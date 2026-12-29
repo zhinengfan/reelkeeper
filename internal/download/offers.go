@@ -166,7 +166,9 @@ func (r *Runner) assignFiles(ctx context.Context, p *searchPlan, needs []searchN
 	checks := manifestChecks{titles: titles}
 	checks.firstSeasonOnly = sync.OnceValues(func() (bool, error) {
 		episodes, err := r.cfg.Store.ListAllEpisodes(ctx, needs[0].job.TMDBID, 0)
-		return len(episodes) > 0 && episodes[len(episodes)-1].Season == 1, err
+		return len(episodes) > 0 && !slices.ContainsFunc(episodes, func(e registry.Episode) bool {
+			return e.Season != 1
+		}), err
 	})
 	checks.selectionSupported = sync.OnceValue(func() bool {
 		driver, ok := r.cfg.Adapter.(FileSelector)

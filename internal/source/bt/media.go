@@ -56,12 +56,15 @@ func ExpandEpisodeNumbers(name string) string {
 	var out strings.Builder
 	end := 0
 	for _, m := range reNumberedEpisode.FindAllStringSubmatchIndex(name, -1) {
+		if !reNumberSuffix.MatchString(name[m[1]:]) {
+			continue
+		}
 		open := name[m[2]:m[3]]
 		if open == "[" || open == "【" {
 			if m[8] < 0 || (open == "[") != (name[m[8]:m[9]] == "]") {
 				continue
 			}
-		} else if m[8] >= 0 || !reNumberSuffix.MatchString(name[m[1]:]) {
+		} else if m[8] >= 0 {
 			continue
 		}
 		first := name[m[4]:m[5]]
