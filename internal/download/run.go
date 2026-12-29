@@ -469,6 +469,10 @@ func (r *Runner) removeUnpreparedStaging(ctx context.Context, job registry.Downl
 }
 
 func (r *Runner) resumeRecordedIngest(ctx context.Context, job registry.DownloadJob, attempt registry.DownloadAttempt, prev registry.LibraryIngest) error {
+	if job.State == registry.JobWaiting && job.WaitReason != nil && *job.WaitReason == "staging_filesystem" &&
+		job.NextAttemptAt != nil && *job.NextAttemptAt > r.now().Unix() {
+		return nil
+	}
 	unlock, err := r.lockJob(ctx, job)
 	if err != nil {
 		return err

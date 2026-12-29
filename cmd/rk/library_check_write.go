@@ -8,6 +8,7 @@ import (
 	"github.com/spf13/cobra"
 
 	"github.com/zhinengfan/reelkeeper/internal/config"
+	"github.com/zhinengfan/reelkeeper/internal/download"
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
 )
 
@@ -20,6 +21,7 @@ type checkWriteReport struct {
 
 func newCheckWriteCmd() *cobra.Command {
 	var root, sources, subdir string
+	var publish bool
 	cmd := &cobra.Command{
 		Use:   "check-write",
 		Short: "Test and remove a temporary file and hard link without changing the registry",
@@ -47,6 +49,11 @@ func newCheckWriteCmd() *cobra.Command {
 				}
 				policy := libraryfile.StrmPolicy{ZeroModeRoot: cfg.FNTv.StrmZeroModeRoot}
 				r.WriteCheck, err = policy.CheckWrite(r.Root, subdir)
+				if err == nil && publish {
+					if err = download.ProbePublication(r.Root, r.Path); err != nil {
+						r.Stage = "link from download staging"
+					}
+				}
 			}
 			if err != nil {
 				r.Error = err.Error()
@@ -70,5 +77,6 @@ func newCheckWriteCmd() *cobra.Command {
 	cmd.Flags().StringVar(&subdir, "subdir", "", "Existing relative directory under the media root (default tv, or root if tv is absent)")
 	cmd.Flags().StringVar(&root, "media-root", "", "Existing absolute media root (default fntv.media_root)")
 	cmd.Flags().StringVar(&sources, "sources", "", "Path to sources.yaml")
+	cmd.Flags().BoolVar(&publish, "publish", false, "Also test a hard link from the download staging directory into the library")
 	return cmd
 }

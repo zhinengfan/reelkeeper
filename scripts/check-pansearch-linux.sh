@@ -36,6 +36,13 @@ docker run "${limits[@]}" --entrypoint sh "$name:full" -ec '
 '
 RK_TEST_SETUP_IMAGE="$name:full" go test -mod=readonly -v -count=1 ./scripts -run '^TestContainerSetup$'
 chmod 755 "$work/check"
+mkdir -p "$work/config/downloads/staging" "$work/data"/{.rk-staging,download,media,seed}
+docker run "${limits[@]}" -e GOMAXPROCS=2 -e RK_TEST_PUBLISH_BINDS=1 \
+  --user "$(id -u):$(id -g)" -v "$work/check:/check:ro" -v "$work/data:/data" \
+  -v "$work/data/seed:/data/download:ro" -v "$work/config:/config" \
+  -v "$work/data/.rk-staging:/config/downloads/staging" \
+  --entrypoint /check/media "$name:full" -test.timeout=120s -test.v \
+  -test.run '^TestFFmpegBindPublication$'
 docker run "${limits[@]}" -e GOMAXPROCS=2 -v "$work/check:/check:ro" \
   --entrypoint /check/media "$name:full" -test.timeout=120s -test.v \
   -test.run '^TestFFmpegDriveHandoff$'

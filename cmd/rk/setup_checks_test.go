@@ -69,6 +69,11 @@ func TestSetupStorageChecks(t *testing.T) {
 	checks = storageChecks(context.Background(), dir, opts, cfg, setup.TestScope{Save: true, WritePaths: true})
 	requireSetupCheck(t, checks, "snapshot", "blocked")
 	requireSetupCheck(t, checks, "publish", "ok")
+	if err := os.Symlink(sync, filepath.Join(filepath.Dir(media), ".rk-staging")); err != nil {
+		t.Fatal(err)
+	}
+	checks = storageChecks(context.Background(), dir, opts, cfg, setup.TestScope{Save: true, WritePaths: true})
+	requireSetupCheck(t, checks, "publish", "blocked")
 }
 
 func TestSetupDeviceReadsCompletedFile(t *testing.T) {

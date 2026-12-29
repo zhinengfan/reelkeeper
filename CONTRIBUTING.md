@@ -40,7 +40,7 @@ make check
 go test -mod=readonly -tags ffmpeg -count=1 -run '^Test(FFmpegServeFavoriteFollow|FFmpegDriveHandoff)$' ./cmd/rk ./internal/download
 ```
 
-Linux 镜像检查还会在 amd64 和 arm64 容器中执行这两项测试。内置搜索的清单、许可和负载检查见[网盘搜索开发说明](docs/pansearch.md)。
+Linux 镜像检查还会在 amd64 和 arm64 容器中执行这两项测试。`scripts/check-pansearch-linux.sh` 另用临时挂载运行 `TestFFmpegBindPublication`，复现同一目录分开挂载时的跨设备错误，再检查从只读下载目录复制、验片和重启后入库。内置搜索的清单、许可和负载检查见[网盘搜索开发说明](docs/pansearch.md)。
 
 快照轮换的集成测试会占用较多临时空间。最大一组会同时保留一个 256 MiB 数据库和四份同等大小的副本。Linux CI 会单独执行这项检查。本机复测前请确认临时目录有足够空间。
 

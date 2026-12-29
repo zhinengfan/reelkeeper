@@ -39,23 +39,6 @@ func pendingCheck(kind, id, reason string) setupCheck {
 	return setupCheck{Kind: kind, ID: id, State: "pending", Reason: reason}
 }
 
-func existingAncestor(path string) (string, error) {
-	for {
-		info, err := os.Lstat(path)
-		if errors.Is(err, os.ErrNotExist) && filepath.Dir(path) != path {
-			path = filepath.Dir(path)
-			continue
-		}
-		if err != nil {
-			return "", err
-		}
-		if !info.IsDir() {
-			return "", setup.ErrInvalid
-		}
-		return path, nil
-	}
-}
-
 func storageChecks(ctx context.Context, dir string, opts *serveOptions, doc *config.Sources, scope setup.TestScope) []setupCheck {
 	media := strings.TrimSpace(opts.autoMediaRoot)
 	if media == "" {
@@ -87,17 +70,19 @@ func storageChecks(ctx context.Context, dir string, opts *serveOptions, doc *con
 	if !scope.Save {
 		return result
 	}
+	staging := download.StagingDir(media)
 	if mediaOK {
 		if scope.WritePaths {
-			staging, err := existingAncestor(filepath.Join(absolute, "downloads", "staging"))
-			result = append(result, checkResult("publish", "", "hardlink_unavailable", err == nil && download.ProbeHardlink(staging, media) == nil))
+			ok := !overlapFolders(absolute, staging) && download.ProbePublication(media, "") == nil
+			result = append(result, checkResult("publish", "", "hardlink_unavailable", ok))
 		} else {
 			result = append(result, pendingCheck("publish", "", "write_test_required"))
 		}
 	}
 	checkPath := func(kind, id, path string) {
 		guard, err := libraryfile.NewRootGuard(path)
-		ok := err == nil && dirErr == nil && !overlapFolders(actual, guard.Real()) && (!mediaOK || !overlapFolders(guard.Real(), root.Real()))
+		ok := err == nil && dirErr == nil && !overlapFolders(actual, guard.Real()) &&
+			(!mediaOK || !overlapFolders(guard.Real(), root.Real()) && !overlapFolders(guard.Lexical(), staging))
 		if ok {
 			f, e := os.Open(path)
 			if e != nil {

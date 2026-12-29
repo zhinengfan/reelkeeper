@@ -282,6 +282,9 @@ func (t *transfer) checkSpace(ctx context.Context, files []ExternalFile) error {
 	if total > cfg.MaxPackBytes() {
 		return selectionError("size_over_cap")
 	}
+	if err := t.runner.checkPublication(); err != nil {
+		return selectionError("staging_filesystem")
+	}
 	capacity, err := t.runner.transferCapacity(ctx, cfg, t.handle.ID)
 	if err != nil {
 		return err

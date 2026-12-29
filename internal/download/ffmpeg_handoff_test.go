@@ -7,10 +7,12 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"syscall"
 	"testing"
 	"time"
 
@@ -21,7 +23,20 @@ import (
 func writeFFmpegHandoff(t *testing.T, d Drive, size string) (completion, []byte) {
 	t.Helper()
 	row := completion{DriveID: d.ID, TMDBID: 101, Season: 1, Episode: 1, File: "Test Show S01E01 2160p.mkv", Quality: "2160p"}
-	path := filepath.Join(d.Root, row.File)
+	data := writeFFmpegVideo(t, filepath.Join(d.Root, row.File), size)
+	row.Bytes, row.SHA256 = int64(len(data)), fmt.Sprintf("%x", sha256.Sum256(data))
+	raw, err := json.Marshal(row)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(d.Root, ".rk-ready", "101-s1-e1.json"), raw, 0600); err != nil {
+		t.Fatal(err)
+	}
+	return row, data
+}
+
+func writeFFmpegVideo(t *testing.T, path, size string) []byte {
+	t.Helper()
 	ctx, cancel := context.WithTimeout(context.Background(), 30*time.Second)
 	defer cancel()
 	// Two frames and a silent track match the one-minute episode runtime.
@@ -36,15 +51,70 @@ func writeFFmpegHandoff(t *testing.T, d Drive, size string) (completion, []byte)
 	if err != nil {
 		t.Fatal(err)
 	}
-	row.Bytes, row.SHA256 = int64(len(data)), fmt.Sprintf("%x", sha256.Sum256(data))
-	raw, err := json.Marshal(row)
+	return data
+}
+
+// The Linux image check mounts the same staging directory twice and gives
+// the downloader a read-only alias. Both bind boundaries have the same st_dev.
+func TestFFmpegBindPublication(t *testing.T) {
+	if os.Getenv("RK_TEST_PUBLISH_BINDS") != "1" {
+		t.Skip("requires disposable mounts from check-pansearch-linux.sh")
+	}
+	const media, incoming, oldStage = "/data/media", "/data/download", "/config/downloads/staging"
+	legacy, err := os.Stat(oldStage)
 	if err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(d.Root, ".rk-ready", "101-s1-e1.json"), raw, 0600); err != nil {
+	stage, err := os.Stat(StagingDir(media))
+	if err != nil || !os.SameFile(legacy, stage) {
+		t.Fatal("expected aliases of the same staging directory")
+	}
+	if err := checkPublication(oldStage, media, "", true); !errors.Is(err, syscall.EXDEV) {
+		t.Fatalf("separate bind should fail a real link: %v", err)
+	}
+	if err := ProbePublication(media, ""); err != nil {
 		t.Fatal(err)
 	}
-	return row, data
+	f := newFixture(t)
+	f.mediaRoot, f.cfg.MediaRoot, f.cfg.StagingDir = media, media, StagingDir(media)
+	f.cfg.SavePath, f.adapter.savePath = incoming, incoming
+	f.cfg.Verifier = nil
+	if err := f.st.UpsertEpisode(f.ctx, &registry.Episode{TMDBID: 101, Season: 1, Episode: 1, RuntimeMinutes: intPtr(1)}); err != nil {
+		t.Fatal(err)
+	}
+	name := filepath.Base(f.sourcePath)
+	clip := writeFFmpegVideo(t, filepath.Join("/data/seed", name), "1920x1080")
+	src := filepath.Join(incoming, name)
+	original, err := os.Stat(src)
+	if err != nil || original.Mode().Perm()&0444 != 0444 {
+		t.Fatal("expected a readable download on the separate mount")
+	}
+	c := &f.adapter.candidates[0]
+	c.Size = int64(len(clip))
+	c.ExternalID, c.Payload = singleTorrent(t, name, c.Size)
+	c.PayloadSHA256 = fmt.Sprintf("%x", sha256.Sum256(c.Payload))
+	f.adapter.fileMap[c.ExternalID] = []ExternalFile{{Name: name, Size: c.Size, Completed: c.Size, Progress: 1, Priority: 1}}
+	f.adapter.states[c.ExternalID] = ExternalState{State: "uploading", SavePath: incoming, Category: f.cfg.Category, Size: c.Size, Downloaded: c.Size, Progress: 1, Complete: true}
+	f.plan(t)
+	f.runUntil(t, f.runner(t), registry.JobIngesting, 10)
+	f.runUntil(t, f.reopen(t), registry.JobCompleted, 10)
+	ingests, err := f.st.ListIngests(f.ctx, store.IngestFilter{})
+	if err != nil || len(ingests) != 1 || ingests[0].State != registry.IngestCommitted || ingests[0].CleanedAt == nil {
+		t.Fatalf("expected one committed, cleaned ingest: %v", err)
+	}
+	row := ingests[0]
+	final, dev, ino, err := regularIdentity(row.FinalPath)
+	if err != nil || os.SameFile(original, final) || int64(dev) != row.StagedDev || int64(ino) != row.StagedIno {
+		t.Fatal("expected an independent copy linked from staging into the library")
+	}
+	for _, path := range []string{src, row.FinalPath} {
+		if got, err := os.ReadFile(path); err != nil || !bytes.Equal(got, clip) {
+			t.Fatal("source or published video changed")
+		}
+	}
+	if _, adds, _, _, _, _, _ := f.adapter.counts(); adds != 1 || f.scan.count() != 1 {
+		t.Fatalf("adds=%d scans=%d", adds, f.scan.count())
+	}
 }
 
 func TestFFmpegDriveHandoff(t *testing.T) {

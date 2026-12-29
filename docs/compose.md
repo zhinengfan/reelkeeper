@@ -34,9 +34,12 @@ curl -fsS http://127.0.0.1:7570/health
 | --- | --- | --- |
 | `data/media` | `/data/media` | ReelKeeper 写入，媒体服务器读取。只将这个目录加入片库 |
 | `data/incoming` | `/data/incoming` | 按下载器或网盘建子目录。交付者写入自己的子目录，ReelKeeper 读取 |
-| `data/config` | `/data/config` | 服务私有。包含配置、凭据、数据库、暂存文件和快照 |
+| `data/.rk-staging` | 自动使用媒体目录旁的 `.rk-staging` | ReelKeeper 暂存待验片文件并保留视频升级时的回退文件。勿加入片库 |
+| `data/config` | `/data/config` | 服务私有。包含配置、凭据、数据库和快照 |
 
-保留 `./data:/data` 这一次挂载。暂存和媒体目录需要在同一可建立硬链接的本地文件系统内，分开挂载同一磁盘也可能失败。下载器只需挂载自己的子目录。不要将整个 `data` 交给媒体服务器、下载器或 Agent。更新源码时保留这个数据目录和部署文件。
+保留 `./data:/data`，让暂存区和媒体库共用这一次挂载。已有的独立配置挂载可以保留。若运行账号不能在 `data` 下创建目录，请预先建好可写的 `data/.rk-staging`。下载器只需挂载自己的子目录。不要将整个 `data` 交给媒体服务器、下载器或 Agent。更新源码时保留这个数据目录和部署文件。
+
+从旧版切换时，先核对下载队列、未结入库和旧 `downloads/staging`。有在途任务时先在原部署结清，保留回退文件。确认旧暂存挂载已空且无任务引用后，才移除这个额外挂载。新版本用 `docker compose exec reelkeeper rk library check-write --publish` [试写入库](bt.md#配置挂载)。
 
 ## 2. 打开设置面板
 

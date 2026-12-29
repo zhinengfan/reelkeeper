@@ -9,6 +9,7 @@ import (
 	"sync"
 	"testing"
 
+	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
 	"github.com/zhinengfan/reelkeeper/internal/registry"
 	"github.com/zhinengfan/reelkeeper/internal/store"
 )
@@ -269,7 +270,7 @@ func TestEventArtifactLedgerExactlyOnce(t *testing.T) {
 	}
 }
 
-func TestStagingCopiesInsteadOfLinkingQBFile(t *testing.T) {
+func TestPrivateQBFileIsCopiedWithoutPermissionChanges(t *testing.T) {
 	for _, where := range []string{"local", "/dev/shm"} {
 		t.Run(where, func(t *testing.T) {
 			dir := t.TempDir()
@@ -295,23 +296,23 @@ func TestStagingCopiesInsteadOfLinkingQBFile(t *testing.T) {
 			if err := os.Chmod(filepath.Dir(dst), 0777); err != nil {
 				t.Fatal(err)
 			}
-			staged, dev, ino, hash, err := copyToStaging(context.Background(), src, dst, 5)
+			staged, err := libraryfile.StageDownload(context.Background(), dir, src, dst, 5)
 			if err != nil {
 				t.Fatal(err)
 			}
 			if info, err := os.Stat(filepath.Dir(dst)); err != nil || info.Mode().Perm() != 0777 {
 				t.Fatal("staging changed directory permissions")
 			}
-			if where != "local" && srcDev == dev {
+			if where != "local" && srcDev == staged.Dev {
 				t.Skip("same filesystem")
 			}
-			if os.SameFile(original, staged) {
+			if info, err := os.Stat(dst); err != nil || os.SameFile(original, info) {
 				t.Fatal("qB file linked directly into staging")
 			}
 			if err := os.WriteFile(src, []byte("other"), 0600); err != nil {
 				t.Fatal(err)
 			}
-			if err := verifyFileEvidence(dst, dev, ino, 5, hash); err != nil {
+			if err := verifyFileEvidence(dst, staged.Dev, staged.Ino, 5, staged.SHA256); err != nil {
 				t.Fatal(err)
 			}
 		})

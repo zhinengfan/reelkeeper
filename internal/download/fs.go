@@ -9,7 +9,6 @@ import (
 	"strings"
 
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
-	rklog "github.com/zhinengfan/reelkeeper/internal/log"
 )
 
 func regularIdentity(path string) (os.FileInfo, uint64, uint64, error) {
@@ -50,71 +49,6 @@ func verifyFileEvidence(path string, dev, ino uint64, size int64, digest string)
 		return fmt.Errorf("file changed during verification: %s", path)
 	}
 	return nil
-}
-
-func copyToStaging(ctx context.Context, source, destination string, expectedSize int64) (os.FileInfo, uint64, uint64, string, error) {
-	if err := ctx.Err(); err != nil {
-		return nil, 0, 0, "", err
-	}
-	if err := os.MkdirAll(filepath.Dir(destination), 0o700); err != nil {
-		return nil, 0, 0, "", err
-	}
-	dir, err := os.Lstat(filepath.Dir(destination))
-	if err != nil {
-		return nil, 0, 0, "", err
-	}
-	if !dir.IsDir() {
-		return nil, 0, 0, "", ErrInvalidFile
-	}
-	rklog.WarnPermissions("staging", dir.Mode())
-	file, err := os.OpenFile(destination, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
-	if err == nil {
-		src, openErr := os.Open(source)
-		if openErr != nil {
-			_ = file.Close()
-			_ = os.Remove(destination)
-			return nil, 0, 0, "", openErr
-		}
-		_, copyErr := libraryfile.CopyContext(ctx, file, src)
-		closeSrcErr := src.Close()
-		if copyErr == nil {
-			copyErr = closeSrcErr
-		}
-		if copyErr == nil {
-			copyErr = file.Sync()
-		}
-		closeErr := file.Close()
-		if copyErr == nil {
-			copyErr = closeErr
-		}
-		if copyErr == nil {
-			copyErr = os.Chmod(destination, 0o644)
-		}
-		if copyErr == nil {
-			copyErr = libraryfile.SyncDir(filepath.Dir(destination))
-		}
-		if copyErr != nil {
-			_ = os.Remove(destination)
-			return nil, 0, 0, "", copyErr
-		}
-	} else if !os.IsExist(err) {
-		return nil, 0, 0, "", err
-	}
-	info, dev, ino, err := regularIdentity(destination)
-	if err != nil {
-		return nil, 0, 0, "", err
-	}
-	if info.Size() != expectedSize {
-		return nil, 0, 0, "", fmt.Errorf("staging copy has %d bytes, expected %d", info.Size(), expectedSize)
-	}
-	digest, bytes, err := libraryfile.HashLocalFile(ctx, destination)
-	if err != nil {
-		return nil, 0, 0, "", err
-	}
-	if bytes != expectedSize {
-		return nil, 0, 0, "", fmt.Errorf("staging hash read %d bytes, expected %d", bytes, expectedSize)
-	}
-	return info, dev, ino, digest, nil
 }
 
 func removeExactFile(path string, dev, ino uint64, size int64, digest string) error {

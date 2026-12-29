@@ -5,8 +5,10 @@ import (
 	"errors"
 	"os"
 	"path/filepath"
+	"time"
 
 	"github.com/zhinengfan/reelkeeper/internal/libraryfile"
+	"github.com/zhinengfan/reelkeeper/internal/registry"
 )
 
 var ErrPathUnverified = errors.New("no completed download to compare")
@@ -69,7 +71,70 @@ func FreeSpace(ctx context.Context, dir string) (int64, error) {
 	return result.FreeBytes, err
 }
 
-func ProbeHardlink(staging, root string) error {
+// StagingDir stays outside the scan tree but uses the same data mount.
+func StagingDir(media string) string {
+	return filepath.Join(filepath.Dir(filepath.Clean(media)), ".rk-staging")
+}
+
+// ProbePublication exercises the same path as saving without keeping a new directory.
+func ProbePublication(media, target string) error {
+	return checkPublication(StagingDir(media), media, target, false)
+}
+
+func (r *Runner) checkPublication() error {
+	return checkPublication(r.cfg.StagingDir, r.cfg.MediaRoot, "", true)
+}
+
+func (r *Runner) prepareStaging(dir string) error {
+	if err := r.checkPublication(); err != nil {
+		return err
+	}
+	if err := os.Mkdir(dir, 0700); err != nil && !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	return r.checkPrivateStageDir(dir)
+}
+
+func (r *Runner) waitForStaging(ctx context.Context, job registry.DownloadJob) (registry.DownloadJob, string, error) {
+	const reason = "staging_filesystem"
+	out, err := r.wait(ctx, job, reason, "check staging and media mounts with rk library check-write --publish", r.now().Add(max(time.Minute, r.policyConfig().PollInterval)))
+	return out, reason, err
+}
+
+func checkPublication(staging, media, target string, keep bool) error {
+	guard, err := libraryfile.NewRootGuard(media)
+	if err != nil {
+		return err
+	}
+	if target == "" {
+		target = filepath.Join(guard.Lexical(), "tv")
+		if _, err := os.Lstat(target); errors.Is(err, os.ErrNotExist) {
+			target = guard.Lexical()
+		}
+	}
+	if err := guard.CheckDir(target, nil); err != nil {
+		return err
+	}
+	if err := os.Mkdir(staging, 0700); err == nil {
+		if !keep {
+			defer os.Remove(staging)
+		}
+	} else if !errors.Is(err, os.ErrExist) {
+		return err
+	}
+	info, err := os.Lstat(staging)
+	if err != nil || !info.IsDir() {
+		return ErrPathMismatch
+	}
+	real, err := filepath.EvalSymlinks(staging)
+	if err != nil || libraryfile.WithinRoot(guard.Real(), real) || libraryfile.WithinRoot(real, guard.Real()) {
+		return ErrPathMismatch
+	}
+	// Two independent bind mounts can have identical device numbers yet reject link(2).
+	return probeHardlink(staging, target)
+}
+
+func probeHardlink(staging, root string) error {
 	src, err := os.MkdirTemp(staging, ".rk-test-*")
 	if err != nil {
 		return err
